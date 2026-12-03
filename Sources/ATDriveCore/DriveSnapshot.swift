@@ -126,10 +126,12 @@ public struct DriveSnapshot: Sendable {
     }
 
     /// A full listing (every collection) taken after `commit`, so at least as new as it. Its
-    /// records are read (and unsealed) by `drive`.
+    /// records are read (and unsealed) by `drive`. One that's exactly at `commit` (the whole repo
+    /// at once, `getRepo`) is checked against it here; any other is checked once the change feed
+    /// has caught it up (`apply`).
     init(
         listing: [(collection: String, rkey: String, cid: String, value: JSONValue?)], commit: RepoCommit,
-        listedAt: Date, reading drive: Drive
+        atCommit: Bool = false, listedAt: Date, reading drive: Drive
     ) {
         var repo = RepoState(revision: commit.rev, data: commit.data)
         var entries: [NodeEntry] = []
@@ -160,6 +162,12 @@ public struct DriveSnapshot: Sendable {
         self.listedAt = listedAt
         listedThisRun = true
         readState = drive.keys.value.readState
+        if atCommit {
+            verified = repo.check(commit)
+            if !verified {
+                mismatch = ChangeFeedGap(description: "the records don't match the drive's commit at \(commit.rev)")
+            }
+        }
     }
 
     /// Whether the next update should list the whole drive rather than follow the change feed.

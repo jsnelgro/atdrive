@@ -1,7 +1,8 @@
 import Foundation
 
 /// Typed wrappers for the parts of atproto spaces (`com.atproto.space.*`) ATDrive uses.
-/// The spaces API is alpha and changes weekly; keep every call to it in this file.
+/// The spaces API changed weekly in the alpha (it's in public beta since Dec 2026); keep every
+/// call to it in this file.
 extension XRPCClient {
     /// A space's address as ATDrive writes it: `at://<authority-did>/space/<space-type>/<space-key>`,
     /// the spaces alpha's first form. It's in what ATDrive stores (mounts, invites, links, this
@@ -141,27 +142,42 @@ extension XRPCClient {
         return spaces
     }
 
-    /// Every repo written to a space, with its revision: asked of the space's host (with a
-    /// credential, or the authority's own session). Writers taken out of the space are left out.
+    /// Every repo written to a space, with its revision: asked of the space's host, with a
+    /// credential (even by its authority: the host takes no session). Writers taken out of the
+    /// space are left out.
     public func listWriters(space: String) async throws -> [SpaceWriter] {
+        try await writerChanges(space: space, since: nil).writers
+    }
+
+    /// How a space's writer set changed after the space revision `since` (`nil`: all of it):
+    /// each repo written or taken out since, as it is now, and the revision to ask from next
+    /// time. The host keeps one entry per repo, under the space revision of its last change, so
+    /// asking from the last one returns nothing when nothing changed. Asked of the space's host
+    /// with a credential, like `listWriters`.
+    public func writerChanges(space: String, since: String?) async throws -> WriterChanges {
         let method = "com.atproto.space.listWriters"
-        var writers: [String: SpaceWriter] = [:]
-        var cursor: String?
-        repeat {
+        var changes = WriterChanges(since: since)
+        var cursor = since
+        while true {
             let output = try await queryJSON(method, ["space": Self.wire(space), "cursor": cursor, "limit": "1000"])
             guard let items = output["repos"]?.array else { throw Self.malformed(method) }
             for item in items {
-                guard let did = item["repo"]?.string else { throw Self.malformed(method) }
+                guard let did = item["repo"]?.string, let spaceRev = item["spaceRev"]?.string else {
+                    throw Self.malformed(method)
+                }
                 // Oldest first: a later entry for the same repo replaces an earlier one.
                 if let rev = item["repoRev"]?.string {
-                    writers[did] = SpaceWriter(did: did, rev: rev)
+                    changes.changed[did] = rev
                 } else {
-                    writers[did] = nil  // `repoRemoved`
+                    changes.changed[did] = .some(nil)  // `repoRemoved`
                 }
+                changes.spaceRev = max(changes.spaceRev ?? spaceRev, spaceRev)
             }
-            cursor = items.isEmpty ? nil : output["cursor"]?.string
-        } while cursor != nil
-        return writers.values.sorted { $0.did < $1.did }
+            // A full page may not be the last.
+            guard items.count == 1000, let next = output["cursor"]?.string, next != cursor else { break }
+            cursor = next
+        }
+        return changes
     }
 
     /// A space type's title from its declaration (`"AtmoBoards Forum"`), resolved by the PDS
@@ -328,16 +344,17 @@ extension XRPCClient {
     }
 
     /// One page of records as stored, of any shape: a collection's, or every collection's when
-    /// `collection` is `nil`.
+    /// `collection` is `nil`. `excludeValues`: their keys and CIDs only, every `value` `nil`.
     public func listRawSpaceRecords(
-        space: String, repo: String, collection: String?, cursor: String? = nil, limit: Int = 1000
+        space: String, repo: String, collection: String?, cursor: String? = nil, limit: Int = 1000,
+        excludeValues: Bool = false
     ) async throws -> SpaceRecordPage<JSONValue> {
         let method = "com.atproto.space.listRecords"
         let output = try await queryJSON(
             method,
             [
                 "space": Self.wire(space), "repo": repo, "collection": collection, "cursor": cursor,
-                "limit": String(limit),
+                "limit": String(limit), "excludeValues": excludeValues ? "true" : nil,
             ])
         guard let items = output["records"]?.array else { throw Self.malformed(method) }
         return SpaceRecordPage(
@@ -346,9 +363,23 @@ extension XRPCClient {
                     throw Self.malformed(method)
                 }
                 return .init(
-                    collection: item["collection"]?.string, rkey: rkey, cid: cid, value: item["value"].unlessNull)
+                    collection: item["collection"]?.string, rkey: rkey, cid: cid,
+                    value: excludeValues ? nil : item["value"].unlessNull)
             },
             cursor: output["cursor"]?.string)
+    }
+
+    /// The keys of every record in a collection, all pages, without their values.
+    public func listSpaceRecordKeys(space: String, repo: String, collection: String) async throws -> [String] {
+        var rkeys: [String] = []
+        var cursor: String?
+        repeat {
+            let page = try await listRawSpaceRecords(
+                space: space, repo: repo, collection: collection, cursor: cursor, excludeValues: true)
+            rkeys += page.records.map(\.rkey)
+            cursor = page.records.isEmpty ? nil : page.cursor
+        } while cursor != nil
+        return rkeys
     }
 
     /// Creates or replaces a record. Returns its new CID.
@@ -450,6 +481,33 @@ extension XRPCClient {
         } catch let error as XRPCError where error.error == "RepoNotFound" || error.error == "SpaceNotFound" {
             return nil
         }
+    }
+
+    /// The whole repo at its current commit, in one request (a STAR archive, `RepoArchive`): the
+    /// records and the commit they're at, together, so there's nothing to catch up on. Each
+    /// record's CID is computed from its bytes; compare `setHash` with the commit. With a space
+    /// credential the commit comes with its MAC (`SpaceCredentials.committing`). A repo never
+    /// written to is `RepoNotFound`.
+    public func getSpaceRepo(space: String, repo: String) async throws -> RepoArchive {
+        let method = "com.atproto.space.getRepo"
+        let data = try await queryBytes(method, ["space": Self.wire(space), "repo": repo])
+        let archive: RepoArchive
+        do { archive = try RepoArchive(reading: data) } catch {
+            throw ATDriveError.unexpectedResponse("\(method): \(error)")
+        }
+        guard archive.commit.repo == repo, archive.commit.space.map({ Self.local($0) == Self.local(space) }) ?? false
+        else { throw ATDriveError.unexpectedResponse("\(method): the commit of another repo") }
+        return archive
+    }
+
+    /// Whether `getSpaceRepo` failed in a way that listing the repo instead may not: the host
+    /// doesn't have the method, or sent something unreadable.
+    public static func cantGetRepo(_ error: Error) -> Bool {
+        if let error = error as? XRPCError {
+            return error.status == 501 || error.status == 404 || error.error == "MethodNotImplemented"
+        }
+        if case .unexpectedResponse? = error as? ATDriveError { return true }
+        return false
     }
 
     /// One page of the repo's change feed: the writes after `since` (or after `cursor`, which
@@ -702,6 +760,25 @@ public struct SpaceView: Sendable, Equatable, Decodable {
 public struct SpaceWriter: Sendable, Equatable {
     public var did: String
     public var rev: String
+}
+
+/// How a space's writer set changed after a space revision (`writerChanges`).
+public struct WriterChanges: Sendable, Equatable {
+    /// The repos written or taken out since: their revision now, `nil` for one taken out.
+    public var changed: [String: String?] = [:]
+    /// Where to ask from next time: the last change's space revision, or the one asked from if
+    /// nothing changed.
+    public var spaceRev: String?
+
+    init(since: String?) { spaceRev = since }
+
+    /// The repos written since, with their revisions (taken-out ones left out), by DID.
+    public var writers: [SpaceWriter] {
+        changed.compactMap { did, rev in rev.map { SpaceWriter(did: did, rev: $0) } }.sorted { $0.did < $1.did }
+    }
+
+    /// The repos taken out of the writer set since.
+    public var removed: Set<String> { Set(changed.filter { $0.value == nil }.keys) }
 }
 
 /// An entry in a `memberspace` space's member list.

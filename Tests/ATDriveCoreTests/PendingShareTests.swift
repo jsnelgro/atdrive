@@ -62,6 +62,29 @@ import Testing
         await #expect(throws: (any Error).self) { _ = try await theirs.client.listWriters(space: inbox) }
     }
 
+    /// Checking again reads only the senders whose invites changed since: with nothing new, the
+    /// inbox costs one request.
+    @Test func checkingAgainReadsOnlyWhatsNew() async throws {
+        let inbox = XRPCClient.inbox(of: bobDID)
+        let photos = try await sharedPhotos()
+        try await owner.addMembers([bobDID], to: photos)
+        #expect(try await bob.pendingShares().count == 1)
+
+        pds.resetCounts()
+        #expect(try await bob.pendingShares().count == 1)
+        #expect(pds.count("com.atproto.space.listWriters", in: inbox) == 1)
+        #expect(pds.count("com.atproto.space.listRecords", in: inbox) == 0, "no invite read again")
+        #expect(pds.count("com.atproto.space.authorizeSpaceSync", in: inbox) == 0, "the credential is kept")
+
+        // Carol shares something too: only her invites are read.
+        let carols = try await carol.createFolder(named: "notes", in: nil)
+        let shared = try await carol.share(carols)
+        try await carol.addMembers([bobDID], to: shared)
+        pds.resetCounts()
+        #expect(try await bob.pendingShares().count == 2)
+        #expect(pds.count("com.atproto.space.listRecords", in: inbox) == 1)
+    }
+
     @Test func sharingWithSomeoneLeavesThemAPendingShare() async throws {
         #expect(try await bob.pendingShares().isEmpty)
         let mount = try await sharedPhotos()

@@ -249,7 +249,9 @@ Checked against the reference branch at `704b9e2` (2026-11-05):
     replaces `getLatestCommit`.
 - **Gaps:**
   - Each op's `prev` must equal the CID we hold for that record (none for a create). A mismatch, an
-    error, or no saved revision means a full listing, as today.
+    error, or no saved revision means a full listing. Where the host has `getRepo` that's one
+    request, the records exactly at a commit, so there's nothing to catch up on; otherwise it's
+    `listRecords` page by page, then the change feed from the commit it started at.
   - After the last page, check our copy against the commit. Its `data` is an LtHash over every
     record in the repo (`RepoSetHash` in `LtHash.swift`, on `BLAKE3.swift`). A mismatch means a
     full listing.
@@ -647,7 +649,12 @@ Checked against the proposal and the reference branch on 2026-11-17:
   1. Your own PDS signs a delegation token (`getDelegationToken`). It takes a `read` grant for the
      space, under any authority (`authority=*`). Skipped for a public space.
   2. The owner's PDS trades it for a credential (`authorizeSpaceSync`), bound to a P-256 key made
-     fresh for each credential. Credentials last about 10 minutes.
+     fresh for each credential. Credentials last about 10 minutes, and **nothing revokes one**
+     on the reference PDS (beta, Dec 2026): a member removed, a link turned off or a space
+     deleted still reads with a credential already issued until it expires (a deleted space's
+     records are gone, so its owner's repo reads as missing). Getting a new one is refused. So a
+     reader asks for a new one before taking in anything new (`SpaceCredentials.confirm`, in
+     `JoinedDrive` and `SpaceData`): once per change, not per poll.
   3. Each read carries `Authorization: Atproto-Space-Credential <credential>` and
      `Atproto-Space-Audience` (the repo's DID), signed per RFC 9421 (`ecdsa-p256-sha256`, raw
      `r || s`, tag `atproto-space-credential`).
@@ -793,6 +800,9 @@ a link to pass along (`Invites.swift`, `docs/FORMAT.md`).
 - **It's only a pointer:** it names the share, nothing else, so an encrypted share's name stays
   sealed. Being a member is what gives access. Invites to anyone's share but their writer's are
   ignored, and a share that says you aren't a member (any more) isn't pending.
+- **Checking again is cheap:** `pendingShares` keeps the inbox's credential and where its writer
+  set was read up to (`JoinedDrive.inboxState`), and reads again only the senders whose repo
+  moved since: with nothing new, the inbox costs one request.
 - **Pending shares** (`pendingShares`): the inbox's writers (`listWriters`, with a credential for
   your own space), each one's invites, minus shares already mounted (anywhere in the drive) and
   declined ones, each opened for its name, newest first. **Accepting** mounts it at the top, as a
@@ -887,9 +897,13 @@ the drive.
   folder whose root is locked too (`ReadOnlyFolders`, with no copies kept): what's edited,
   added, deleted, moved or renamed there is put back at the next sync. Finder gives its items
   read-only capabilities (`SharingRole.spaces`), and no sharing actions.
-- **Refreshing:** a repo whose revision (`repoRev`, or the writer's from `listWriters`) hasn't
+- **Refreshing:** the writer set is followed from the space revision it was read up to
+  (`listWriters` with that as its cursor, `writerChanges`): with nothing new, one request per space
+  and an empty answer. A writer that changed but couldn't be read keeps the space where it was,
+  so it's asked about again. A repo whose revision (`repoRev`, or the writer's) hasn't
   moved is reused. One that moved follows `listRepoOps` from the last revision; a gap (an op whose
-  `prev` isn't what's held, or a value never seen) lists it again in full.
+  `prev` isn't what's held, or a value never seen) reads it again in full: one `getRepo`,
+  checked against its commit (a repo that doesn't match is an error, and asked about again).
 - **Unreadable spaces:** `AppNotAuthorized`, `SpaceNotFound` and the like keep your own records
   and drop everyone else's; the space's folder is marked (`SpaceTree.Item.unreadable`): a badge
   in Finder, the reason in `atdrive spaces`. Network trouble keeps what was read last time.
@@ -903,10 +917,40 @@ the drive.
   carry `com.apple.metadata:kMDItemSupportFileType = MDSystemFile`, which keeps them out of
   Spotlight's results. It's deprecated and undocumented, so check it on a real Mac.
 
-## Protocol notes (alpha, as of 2026-11-17)
+## Protocol notes (public beta, as of 2026-12-03)
 
-- **Reference implementation:** `bluesky-social/atproto`, branch `permissioned-data-alpha`.
-  Bluesky updates the hosted PDS on Thursdays.
+- **The public beta** (2026-12-01, https://atproto.com/blog/the-spaces-public-beta-is-now-live):
+  spaces are on by default on Bluesky's and other PDSes (no separate alpha host). Checked against
+  `bluesky-social/atproto` `main` and the npm packages it published that day (`@atproto/pds`
+  0.6.1, `@atproto/space` 0.1.0, `@atproto/api` 0.32.11): the `com.atproto.space.*`,
+  `memberspace.*` and `personalspace.*` lexicons are the same as `permissioned-data-alpha`'s,
+  and so are the credential signature, the commit MAC (HPKE export, `atproto-mac`) and the
+  LtHash. What differed from `FakePDS`, and is now as the reference:
+  - Credentials aren't revoked (see "Reading someone else's space").
+  - `listWriters` takes a space credential only (audience: the authority), not the authority's
+    session; a writer whose write access is taken away is listed as `repoRemoved`.
+  - Credential errors are 401s named `MissingJwt`, `BadJwt`, `JwtExpired`, `BadSpaceSignature`,
+    `BadSpaceAudience` or `CredentialRevoked`.
+  - `listSpaces` filters by `spaceDid`, and (with OAuth) checks the filters against the scope:
+    an unfiltered listing needs a `space:*?authority=*` grant.
+  - New, and used here:
+    - `listWriters`' cursor (a space revision): a poll asks for the writers that changed since
+      the last one (`XRPCClient.writerChanges`).
+    - `excludeValues` on `listRecords`, where only the keys are wanted
+      (`listSpaceRecordKeys`).
+    - `getRepo`: a whole repo in one request, as a STAR archive (`RepoArchive`, with the
+      DAG-CBOR it needs in `DagCBOR.swift`): the commit as its metadata (MAC'd for a
+      credential), then each record, `<collection>/<rkey>` → its DAG-CBOR, in path order. Each
+      record's CID is computed from its bytes and the set checked against the commit. A full
+      listing is this one request where the host has it (`Drive.listEverything`,
+      `SpaceData.readRepo`); a host without it (501) is listed page by page as before.
+  - New and unused here: `getRecord` (with a record MAC), `importRepo`, `listBlobs`,
+    `removeWriter`, `exportSpaceMeta`/`importSpaceMeta` (account migration), `managedspace`,
+    `authorizeSpaceSync`'s `notify` (push notifications to a service) and
+    `clientAttestation`, `excludeValues` on `listRepoOps`, and `memberspace`'s `publishPolicy`
+    and `publishMembers`.
+- **Reference implementation:** `bluesky-social/atproto` `main` (the alpha branch,
+  `permissioned-data-alpha`, has the same space lexicons).
 - **Limits:**
   - Records: at most 1 MiB.
   - `applyWrites`: at most 200 writes.
