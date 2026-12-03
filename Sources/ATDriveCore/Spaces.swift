@@ -1,7 +1,8 @@
 import Foundation
 
 /// Typed wrappers for the parts of atproto spaces (`com.atproto.space.*`) ATDrive uses.
-/// The spaces API is alpha and changes weekly; keep every call to it in this file.
+/// The spaces API changed weekly in the alpha (it's in public beta since Dec 2026); keep every
+/// call to it in this file.
 extension XRPCClient {
     /// A space's address as ATDrive writes it: `at://<authority-did>/space/<space-type>/<space-key>`,
     /// the spaces alpha's first form. It's in what ATDrive stores (mounts, invites, links, this
@@ -141,8 +142,9 @@ extension XRPCClient {
         return spaces
     }
 
-    /// Every repo written to a space, with its revision: asked of the space's host (with a
-    /// credential, or the authority's own session). Writers taken out of the space are left out.
+    /// Every repo written to a space, with its revision: asked of the space's host, with a
+    /// credential (even by its authority: the host takes no session). Writers taken out of the
+    /// space are left out.
     public func listWriters(space: String) async throws -> [SpaceWriter] {
         let method = "com.atproto.space.listWriters"
         var writers: [String: SpaceWriter] = [:]

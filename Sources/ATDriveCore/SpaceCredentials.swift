@@ -17,6 +17,10 @@ import Foundation
 ///
 /// A credential the host stops taking (expired, or revoked) is renewed once; if that fails too,
 /// the error is the host's (`SpaceNotFound` for a non-member, `SpaceDeleted` for a deleted space).
+///
+/// Nothing revokes a credential on the reference PDS (the Spaces beta, Dec 2026): one already
+/// issued keeps working until it expires, after its holder is removed, a link turned off or the
+/// space deleted. So a reader asks again before taking in anything new (`confirm(since:)`).
 public actor SpaceCredentials {
     public let space: String
     /// The space's authority: the account that owns it.
@@ -28,7 +32,9 @@ public actor SpaceCredentials {
     let resolver: IdentityResolver
     let transport: any HTTPTransport
     private var current: (credential: String, signer: SpaceRequestSigner, expires: Date)?
-    private var renewing: Task<(String, SpaceRequestSigner, Date), Error>?
+    /// When the host last said yes: when `current` was asked for.
+    private var confirmed: Date?
+    private var renewing: Task<Issued, Error>?
     private var kemKeys: [String: P256.KeyAgreement.PublicKey] = [:]
 
     public init(
@@ -58,7 +64,7 @@ public actor SpaceCredentials {
         if !renew, let current, current.expires.timeIntervalSinceNow > 30 {
             return (current.credential, current.signer)
         }
-        let task: Task<(String, SpaceRequestSigner, Date), Error>
+        let task: Task<Issued, Error>
         if let renewing {
             task = renewing
         } else {
@@ -66,19 +72,39 @@ public actor SpaceCredentials {
             let delegation = delegation
             let client = XRPCClient(service: host, transport: transport)
             task = Task {
+                let asked = Date()
                 // A new key for each credential (0016, "Credential key binding").
                 let signer = SpaceRequestSigner()
                 let token = try await delegation?(space)
                 let credential = try await client.authorizeSpaceSync(
                     space: space, credentialKey: signer.didKey, delegationToken: token)
-                return (credential, signer, Self.expiry(of: credential))
+                return Issued(
+                    credential: credential, signer: signer, expires: Self.expiry(of: credential), asked: asked)
             }
             renewing = task
         }
         defer { renewing = nil }
-        let (credential, signer, expires) = try await task.value
-        current = (credential, signer, expires)
-        return (credential, signer)
+        let issued = try await task.value
+        current = (issued.credential, issued.signer, issued.expires)
+        confirmed = max(confirmed ?? issued.asked, issued.asked)
+        return (issued.credential, issued.signer)
+    }
+
+    private struct Issued: Sendable {
+        var credential: String
+        var signer: SpaceRequestSigner
+        var expires: Date
+        /// When it was asked for: the host said yes as of then.
+        var asked: Date
+    }
+
+    /// Makes sure the space's host still lets this reader in, as of `date` or later: unless it
+    /// said so since, asks it for a new credential, which throws the host's refusal
+    /// (`SpaceAccessProblem`: `SpaceNotFound` once removed, `SpaceDeleted` once deleted). A
+    /// credential already issued would still read until it expires.
+    public func confirm(since date: Date) async throws {
+        // A renewal already under way may have been asked for before `date`: then another.
+        while confirmed.map({ $0 < date }) ?? true { _ = try await credential(renew: true) }
     }
 
     /// When a credential (a JWT) expires: its `exp`, or 10 minutes from now if it doesn't say.
@@ -104,8 +130,14 @@ public actor SpaceCredentials {
     /// Errors that mean the credential wasn't taken, so a new one may help.
     static func isCredentialRefused(_ error: XRPCError) -> Bool {
         error.status == 401
-            || ["InvalidCredential", "ExpiredCredential", "CredentialRevoked", "InvalidToken", "ExpiredToken"]
-                .contains(error.error ?? "")
+            || [
+                // The reference PDS's (Dec 2026); all but `InvalidCredential` (a credential for
+                // another space) come as 401s.
+                "MissingJwt", "BadJwt", "BadJwtIss", "BadJwtSub", "JwtExpired", "BadSpaceSignature", "BadSpaceAudience",
+                "CredentialRevoked", "InvalidCredential",
+                // Earlier alpha names.
+                "ExpiredCredential", "InvalidToken", "ExpiredToken",
+            ].contains(error.error ?? "")
     }
 
     /// Methods whose responses carry a commit, and so a MAC.

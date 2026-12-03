@@ -503,6 +503,7 @@ public final class JoinedDrive: Sendable {
         var state = previous ?? MountState(info: info, readOnly: readOnly)
         state.info = info
         state.readOnly = readOnly
+        let started = Date()
         do {
             var drive = try await open(id, info, sharingKeys: sharingKeys)
             var snapshot = try await drive.update(state.snapshot, now: now)
@@ -514,6 +515,16 @@ public final class JoinedDrive: Sendable {
                 opened.update { $0[id] = nil }
                 drive = try await open(id, info, sharingKeys: sharingKeys)
                 snapshot = try await drive.update(nil, now: now)
+            }
+            if readOnly, let credentials = drive.client.credentials,
+                snapshot.revision == nil || snapshot.revision != state.snapshot?.revision
+            {
+                // Something new, or nothing at all: taken only if the host still lets this reader
+                // in. A credential isn't revoked when its holder is removed, the link is turned
+                // off or the space is deleted; it reads until it expires (up to 10 minutes). So
+                // the host is asked again (`SpaceDeleted`, `SpaceNotFound`), unless it said yes
+                // during this update.
+                try await credentials.confirm(since: started)
             }
             state.mode = drive.mode
             if readOnly, let mismatch = snapshot.mismatch {

@@ -323,7 +323,7 @@ Reviewed by the same hands that wrote it, as above: not an independent audit.
 | Whoever runs the owner's PDS | Reads everything, as with a plain drive | Can't read it. Sees the member list, when members read, and the same metadata as for an encrypted drive |
 | Whoever runs a member's PDS | Can read it, through the member's own credentials | Can't, unless the member's drive is plain (their sharing key is readable there): the owner is warned when adding them, and `share ls` marks them |
 | Someone with the link | Reads it | Reads it: the key is in the link's `#fragment`, which never reaches a server, but anyone the link reaches has it |
-| A removed member, or a link turned off | Keeps what they downloaded; the PDS refuses them from then on (credentials are revoked, or expire within minutes) | Same, and what's written afterwards is sealed with a new key they never get |
+| A removed member, or a link turned off | Keeps what they downloaded. A credential they already hold still reads until it expires (up to 10 minutes: the PDS doesn't revoke it), what's new included, though ATDrive itself asks for a new one before taking in anything new and stops there. After that the PDS refuses them | Same, and what's written afterwards is sealed with a new key they never get |
 
 **What protects an encrypted share's keys**
 

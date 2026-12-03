@@ -221,7 +221,13 @@ import Testing
         #expect(before.spaces[kitchen]?.repos[carol] != nil)
 
         try await pds.client(as: carol).removeMembers(kitchen, dids: [me])
-        let after = try await spaces.update(before, settings: settings)
+        // The credential still reads (it's only refused once it expires), so nothing changes
+        // until there's something new: then the host is asked again.
+        let unchanged = try await spaces.update(before, settings: settings)
+        #expect(unchanged.spaces[kitchen]?.repos[carol] != nil)
+        #expect(unchanged.spaces[kitchen]?.problem == nil)
+        try await put(["text": "eggs"], rkey: "n2", in: kitchen, as: carol)
+        let after = try await spaces.update(unchanged, settings: settings)
         let space = try #require(after.spaces[kitchen])
         #expect(space.repos.isEmpty)
         #expect(space.problem == .access(.notShared))
@@ -229,6 +235,7 @@ import Testing
         let folder = try #require(try tree.locate(DrivePath("\(Self.app)/@carol.test kitchen")))
         #expect(folder.unreadable != nil)
         #expect(tree.children(of: folder.id).isEmpty)
+        #expect(space.repos[carol]?.records["my.bulletin.note/n2"] == nil, "nothing new was taken")
         let changes = tree.changes(since: before.tree)
         #expect(changes.deleted.contains { $0.hasPrefix("r|") })
         #expect(changes.updated.contains { $0.id == folder.id })

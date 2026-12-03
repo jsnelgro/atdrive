@@ -1,8 +1,8 @@
 # ATDrive
 
-A Dropbox-style drive stored in atproto spaces (permissioned data, alpha). Pure Swift: one
-SwiftPM package, no .xcodeproj. The CLI runs on macOS and Linux. The Finder integration
-(menu-bar app + File Provider extension) is macOS only.
+A Dropbox-style drive stored in atproto spaces (permissioned data, public beta since Dec 2026).
+Pure Swift: one SwiftPM package, no .xcodeproj. The CLI runs on macOS and Linux. The Finder
+integration (menu-bar app + File Provider extension) is macOS only.
 
 ## Commands
 
@@ -65,8 +65,8 @@ SwiftPM package, no .xcodeproj. The CLI runs on macOS and Linux. The Finder inte
     the TOML subset in `TOML.swift`), shared by the CLI and the Mac app. **Never put a secret in
     `config.toml` or `~/.config`**: people keep that in version control. The drive's own settings
     are a record in the drive (`DriveSettings`), not local config.
-  - `Spaces.swift`: **every** `com.atproto.space.*` call. The alpha API changes weekly, so keep it
-    contained here. Space addresses: ATDrive stores and seals with `at://<did>/space/<type>/<key>`
+  - `Spaces.swift`: **every** `com.atproto.space.*` call. The API changed weekly in the alpha,
+    so keep it contained here. Space addresses: ATDrive stores and seals with `at://<did>/space/<type>/<key>`
     (`spaceURI`; changing it would break encrypted drives, see docs/FORMAT.md), and the PDS takes
     `at:space/<did>/<type>/<key>`: calls send `XRPCClient.wire(space)` and read spaces back with
     `local`. `FakePDS` refuses the old form in parameters, as the PDS does.
@@ -146,5 +146,7 @@ SwiftPM package, no .xcodeproj. The CLI runs on macOS and Linux. The Finder inte
   says what changed and why. Merge with a merge commit (not squash or fast-forward), so each
   feature stays one chunk in `main`'s history. Open the PR and leave merging to the repo owner
   unless asked to merge.
-- Reference implementation for the spaces protocol: `bluesky-social/atproto`, branch
-  `permissioned-data-alpha` (lexicons in `lexicons/com/atproto/space/`).
+- Reference implementation for the spaces protocol: `bluesky-social/atproto`, `main` (the
+  public beta; lexicons in `lexicons/com/atproto/space/`, the PDS in `packages/pds`, the
+  primitives in `packages/space`). `FakePDS` follows it; PLAN.md's "Protocol notes" says where
+  it was last checked.

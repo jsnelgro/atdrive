@@ -647,7 +647,12 @@ Checked against the proposal and the reference branch on 2026-11-17:
   1. Your own PDS signs a delegation token (`getDelegationToken`). It takes a `read` grant for the
      space, under any authority (`authority=*`). Skipped for a public space.
   2. The owner's PDS trades it for a credential (`authorizeSpaceSync`), bound to a P-256 key made
-     fresh for each credential. Credentials last about 10 minutes.
+     fresh for each credential. Credentials last about 10 minutes, and **nothing revokes one**
+     on the reference PDS (beta, Dec 2026): a member removed, a link turned off or a space
+     deleted still reads with a credential already issued until it expires (a deleted space's
+     records are gone, so its owner's repo reads as missing). Getting a new one is refused. So a
+     reader asks for a new one before taking in anything new (`SpaceCredentials.confirm`, in
+     `JoinedDrive` and `SpaceData`): once per change, not per poll.
   3. Each read carries `Authorization: Atproto-Space-Credential <credential>` and
      `Atproto-Space-Audience` (the repo's DID), signed per RFC 9421 (`ecdsa-p256-sha256`, raw
      `r || s`, tag `atproto-space-credential`).
@@ -903,10 +908,29 @@ the drive.
   carry `com.apple.metadata:kMDItemSupportFileType = MDSystemFile`, which keeps them out of
   Spotlight's results. It's deprecated and undocumented, so check it on a real Mac.
 
-## Protocol notes (alpha, as of 2026-11-17)
+## Protocol notes (public beta, as of 2026-12-03)
 
-- **Reference implementation:** `bluesky-social/atproto`, branch `permissioned-data-alpha`.
-  Bluesky updates the hosted PDS on Thursdays.
+- **The public beta** (2026-12-01, https://atproto.com/blog/the-spaces-public-beta-is-now-live):
+  spaces are on by default on Bluesky's and other PDSes (no separate alpha host). Checked against
+  `bluesky-social/atproto` `main` and the npm packages it published that day (`@atproto/pds`
+  0.6.1, `@atproto/space` 0.1.0, `@atproto/api` 0.32.11): the `com.atproto.space.*`,
+  `memberspace.*` and `personalspace.*` lexicons are the same as `permissioned-data-alpha`'s,
+  and so are the credential signature, the commit MAC (HPKE export, `atproto-mac`) and the
+  LtHash. What differed from `FakePDS`, and is now as the reference:
+  - Credentials aren't revoked (see "Reading someone else's space").
+  - `listWriters` takes a space credential only (audience: the authority), not the authority's
+    session; a writer whose write access is taken away is listed as `repoRemoved`.
+  - Credential errors are 401s named `MissingJwt`, `BadJwt`, `JwtExpired`, `BadSpaceSignature`,
+    `BadSpaceAudience` or `CredentialRevoked`.
+  - `listSpaces` filters by `spaceDid`, and (with OAuth) checks the filters against the scope:
+    an unfiltered listing needs a `space:*?authority=*` grant.
+  - New and unused here: `getRecord` (with a record MAC), `getRepo` and `importRepo` (STAR
+    archives), `listBlobs`, `removeWriter`, `exportSpaceMeta`/`importSpaceMeta` (account
+    migration), `managedspace`, `authorizeSpaceSync`'s `notify` (push notifications to a
+    service) and `clientAttestation`, `excludeValues` on `listRecords` and `listRepoOps`, and
+    `memberspace`'s `publishPolicy` and `publishMembers`.
+- **Reference implementation:** `bluesky-social/atproto` `main` (the alpha branch,
+  `permissioned-data-alpha`, has the same space lexicons).
 - **Limits:**
   - Records: at most 1 MiB.
   - `applyWrites`: at most 200 writes.

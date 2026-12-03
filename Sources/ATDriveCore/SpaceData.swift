@@ -295,9 +295,16 @@ public actor SpaceData {
             }
         }
         // Everyone else's repos, through the space's host.
+        let started = Date()
         do {
             let credentials = try await credentials(for: uri)
-            for writer in try await credentials.client.listWriters(space: uri) where writer.did != account {
+            let writers = try await credentials.client.listWriters(space: uri).filter { $0.did != account }
+            if writers.contains(where: { previous?.repos[$0.did]?.rev != $0.rev }) {
+                // Something new: read only if the host still lets this account in. A credential
+                // outlives its holder's removal (it isn't revoked, only expires).
+                try await credentials.confirm(since: started)
+            }
+            for writer in writers {
                 do {
                     let reader = try await client(for: writer.did, credentials: credentials)
                     space.repos[writer.did] = try await Self.readRepo(

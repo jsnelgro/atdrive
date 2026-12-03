@@ -26,7 +26,10 @@ import Testing
 /// `publicWrite` (which lets anyone write their repo in it: invites, #68). Other
 /// accounts read them as the protocol says: a delegation token from their own PDS, a credential
 /// from `authorizeSpaceSync`, then reads that carry it with a request signature (checked), and
-/// MACs on commits. A member removed, or a space deleted, has its credentials revoked at once.
+/// MACs on commits. As on the reference PDS (the Spaces beta, Dec 2026), nothing revokes a
+/// credential: one already issued keeps working until it expires (`credentialLifetime`, 10
+/// minutes), after a member is removed, a link turned off or the space deleted. Getting a new one
+/// is what's refused (`expireCredentials` fast-forwards to then).
 ///
 /// Blobs are garbage-collected as a PDS does: a blob lives while a record references it, and
 /// goes when the last one does; one never referenced goes after a few commits (`blobGrace`). So
@@ -308,7 +311,6 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             spaces[space]?.deleted = true
             spaces[space]?.members = [:]
             for key in repos.keys where key.space == space { repos[key] = nil }
-            credentials = credentials.filter { $0.value.space != space }
             collectGarbage()
             return json([:])
 
@@ -319,7 +321,6 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let new = policy(body["policy"])
             if Self.type(of: new) != Self.type(of: state.policy) { spaces[space]?.members = [:] }
             spaces[space]?.policy = new
-            revokeCredentials(in: space)
             return json([:])
 
         case "com.atproto.space.getSpace":
@@ -336,7 +337,8 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let owned = spaces.filter { !$0.value.deleted && $0.value.authority == caller }.map(\.key)
             let written = repos.keys.filter { $0.did == caller }.map(\.space)
             let all = Set(owned + written).sorted().filter { uri in
-                query["spaceType"].map { XRPCClient.spaceParts(uri)?.type == $0 } ?? true
+                (query["spaceType"].map { XRPCClient.spaceParts(uri)?.type == $0 } ?? true)
+                    && (query["spaceDid"].map { XRPCClient.spaceParts(uri)?.authority == $0 } ?? true)
             }
             return json([
                 "spaces": all.map { uri -> [String: Any] in
@@ -347,27 +349,20 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             ])
 
         case "com.atproto.space.listWriters":
+            // As the reference: a space credential only (the authority's own session is refused),
+            // whose audience is the authority.
             guard let state = spaces[space], !state.deleted else { return error(400, "SpaceNotFound") }
-            if let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
-                authorization.hasPrefix("Atproto-Space-Credential ")
-            {
-                let token = String(authorization.dropFirst("Atproto-Space-Credential ".count))
-                guard let credential = credentials[token], credential.space == space else {
-                    return error(401, "CredentialRevoked")
-                }
-                guard credential.expires > Date() else { return error(401, "ExpiredCredential") }
-                guard SpaceRequestSigner.verify(headers, key: credential.key) else {
-                    return error(401, "InvalidCredential")
-                }
-                guard canRead(credential.reader, state) else { return error(401, "CredentialRevoked") }
-            } else if caller != state.authority {
-                return error(400, "SpaceNotFound")
+            if let refused = refusal(of: headers, space: space, audience: state.authority) { return refused }
+            // Oldest first. A writer whose write access was taken away is listed as removed.
+            let writers = repos.filter { $0.key.space == space && $0.value.rev != nil }.sorted {
+                $0.value.rev! < $1.value.rev!
             }
-            let writers = repos.filter { $0.key.space == space && $0.value.rev != nil && tracks($0.key.did, state) }
-                .sorted { $0.value.rev! < $1.value.rev! }
             return json([
                 "repos": writers.map { key, repo -> [String: Any] in
-                    [
+                    guard tracks(key.did, state) else {
+                        return ["$type": "com.atproto.space.defs#repoRemoved", "repo": key.did, "spaceRev": repo.rev!]
+                    }
+                    return [
                         "$type": "com.atproto.space.defs#repoWrite", "repo": key.did, "repoRev": repo.rev!,
                         "spaceRev": repo.rev!,
                         "data": [
@@ -392,10 +387,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                 }
                 return json([:])
             case "com.atproto.memberspace.removeMembers":
-                for did in body["dids"] as! [String] {
-                    spaces[space]?.members[did] = nil
-                    credentials = credentials.filter { !($0.value.space == space && $0.value.reader == did) }
-                }
+                for did in body["dids"] as! [String] { spaces[space]?.members[did] = nil }
                 return json([:])
             default:
                 return json([
@@ -494,17 +486,8 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             if let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
                 authorization.hasPrefix("Atproto-Space-Credential ")
             {
-                let token = String(authorization.dropFirst("Atproto-Space-Credential ".count))
-                guard let credential = credentials[token], credential.space == space else {
-                    return error(401, "CredentialRevoked")
-                }
-                guard credential.expires > Date() else { return error(401, "ExpiredCredential") }
-                guard SpaceRequestSigner.verify(headers, key: credential.key),
-                    headers.first(where: { $0.key.lowercased() == "atproto-space-audience" })?.value == repo
-                else { return error(401, "InvalidCredential") }
-                guard let state = spaces[space], !state.deleted, canRead(credential.reader, state) else {
-                    return error(401, "CredentialRevoked")
-                }
+                // Membership isn't checked again: the credential stands for it until it expires.
+                if let refused = refusal(of: headers, space: space, audience: repo) { return refused }
                 if method == "com.atproto.space.getBlob", let cid = query["cid"],
                     !(repos[key]?.records.values.contains { $0.blobs.contains(cid) } ?? false)
                 {
@@ -544,9 +527,27 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
         return false
     }
 
-    private func revokeCredentials(in space: String) {
-        guard let state = spaces[space] else { return }
-        credentials = credentials.filter { $0.value.space != space || canRead($0.value.reader, state) }
+    /// Why a request made with a space credential is refused, if it is: as the reference checks
+    /// it, the credential (for this space, not expired) and its signature, over `audience`.
+    private func refusal(of headers: [String: String], space: String, audience: String) -> (Data, HTTPURLResponse)? {
+        guard let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
+            authorization.hasPrefix("Atproto-Space-Credential ")
+        else { return error(401, "MissingJwt") }
+        let token = String(authorization.dropFirst("Atproto-Space-Credential ".count))
+        guard let credential = credentials[token], credential.space == space else { return error(401, "BadJwt") }
+        guard credential.expires > Date() else { return error(401, "JwtExpired") }
+        guard SpaceRequestSigner.verify(headers, key: credential.key) else { return error(401, "BadSpaceSignature") }
+        guard headers.first(where: { $0.key.lowercased() == "atproto-space-audience" })?.value == audience else {
+            return error(401, "BadSpaceAudience")
+        }
+        return nil
+    }
+
+    /// Every credential issued so far expires now: what's 10 minutes later, for a reader.
+    func expireCredentials() {
+        lock.withLock {
+            for token in credentials.keys { credentials[token]?.expires = .distantPast }
+        }
     }
 
     private func policy(_ value: Any?) -> SpacePolicy {
