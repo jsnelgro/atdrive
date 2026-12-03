@@ -31,13 +31,6 @@ final class AppModel {
         case signedIn(handle: String)
     }
 
-    /// While waiting for approval: this Mac's code with a device that has the keys.
-    struct PairingLine: Identifiable, Equatable {
-        var name: String
-        var code: String
-        var id: String { name + code }
-    }
-
     private(set) var state: State = .signedOut
     private(set) var busy = false
     private(set) var message: String?
@@ -47,9 +40,10 @@ final class AppModel {
     private(set) var lastChecked: Date?
     var handle = ""
 
-    /// Waiting for another device to approve this Mac, with this Mac's codes.
+    /// Waiting for another device to approve this Mac, with this Mac's code
+    /// (`Drive.requestCode`), which the approving device shows too.
     private(set) var waitingForApproval = false
-    private(set) var pairingCodes: [PairingLine] = []
+    private(set) var requestCode: String?
     /// A keyring that arrived: its sender's code, for the user to compare before it's taken.
     private(set) var arrived: ArrivedKeyring?
     var recoveryKeyText = ""
@@ -305,19 +299,15 @@ final class AppModel {
         Task { await finishOpening(handle: handle) }
     }
 
-    /// Asks for the drive's keys, shows this Mac's codes, and waits for a device to approve it.
+    /// Asks for the drive's keys, shows this Mac's code, and waits for a device to approve it.
     func waitForApproval() {
-        guard let drive, let me = drive.identity else { return }
+        guard let drive, drive.identity != nil else { return }
         message = nil
         approval?.cancel()
         approval = Task {
             do {
                 if (try? await drive.arrivedKeyring()) == nil { try await drive.requestAccess() }
-                var lines: [PairingLine] = []
-                for device in try await drive.devices() where device.approved && !device.isThisDevice {
-                    lines.append(PairingLine(name: device.name, code: try device.pairingCode(with: me)))
-                }
-                pairingCodes = lines
+                requestCode = drive.requestCode
                 waitingForApproval = true
                 while !Task.isCancelled {
                     do {

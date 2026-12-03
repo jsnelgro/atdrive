@@ -145,8 +145,8 @@ Ordered by how much they matter. None is new on this branch unless it says so.
   readable only while it waits to be approved (the approving device shows it beside the pairing
   code, which is what's compared). Records written before keep theirs until the next change of
   keys rewrites them.
-- **Pairing codes are 16 digits compared by eye.** Sound (see `PairingCode`), but people skip
-  comparing. The recovery key path avoids it.
+- **Pairing codes are compared by eye**, and people skip comparing. The recovery key path avoids
+  it. (This said the 16-digit code was sound. It wasn't: see *Independent review* below.)
 - **Turning encryption off publishes every key the drive has had.** That's the design. Once
   shared folders exist, that would expose the keyrings of encrypted shares too, so switching a
   drive's encryption either way ends its sharing first (the sharing plan, #27).
@@ -162,6 +162,97 @@ Ordered by how much they matter. None is new on this branch unless it says so.
   and read by anyone. Not reachable as far as we can tell: a device only takes a keyring from a
   sender it trusts (itself, or a device whose pairing code it compared), and a low-order key
   can't be either. Now refused at the layer underneath too, both ways (`KeyWrapping.isContributory`).
+
+## Independent review (December 2026)
+
+A second reviewer, working adversarially from the code rather than from the earlier reviews,
+across the whole crypto surface: key generation, wrapping and replacing keys, `KeyTrust` and the
+roster, chunks, nonces and associated data, sealing, every parser of untrusted input, error
+paths, and downgrades and rollbacks. Still not an outside audit: only one of those can give real
+assurance (#41).
+
+**Fixed**
+
+1. **High: a PDS could get an encrypted drive's keys during any device approval.** Both devices
+   read each other's public key from the PDS, and each showed one code over both keys (pairing
+   code v2). A PDS that swaps both (the approver sees `M2` for the new device, the new device
+   sees `M1` for the approver) needs only `code(A, M2) == code(M1, N)`, with `M1` and `M2` its
+   own choice: a collision, about 2^27 tries for 16 digits, which takes seconds. The approver
+   then wraps the drive's keys for `M2`, and the new device takes a keyring from `M1`, whose
+   code matches. The design note had considered a PDS swapping one key (a second preimage), not
+   both. Now there are two codes, each with a side the PDS can't choose: a request code over the
+   new device's key alone (shown by it while it waits, and by the approver before approving),
+   and an approval code over the approver's key and the new device's, in that order (shown by
+   the approver after approving, and by the new device for the keyring's sender). 20 digits
+   each. (`PairingCode`; `aPDSSwappingBothKeysCantMatchTheCodes`,
+   `theOldCodeFellToABirthdayAttack`, which finds such collisions at 6 digits.)
+2. **High (sharing): verification codes fell to the same collision, offline.** Both sharing keys
+   come from PDSes, so a PDS serving both people (or two colluding) could pick two keys whose
+   16-digit codes collide, and both people would see their codes match. Verification codes are
+   now 40 digits (a collision takes about 2^66 tries) and bind each account's DID to its key.
+3. **Medium (sharing): a verification could be withheld.** A verified key is a sealed record in
+   the home drive: the PDS can't forge one, but it can leave it out of a listing, and the person
+   then looks unverified, so a key swapped for theirs was used without a warning
+   (`aWithheldVerificationStillCatchesASwappedKey` failed before the fix: the share's keyring
+   was wrapped for the PDS's key). Each device now keeps the verified keys it has seen
+   (`DeviceIdentity.verifiedKeys`) and goes by them when a record is missing. A device that never
+   saw the record can't tell.
+4. **Low (hardening): space addresses took any characters.** A link's address is percent-decoded,
+   so it could hold a zero byte, which ends each part of sealing's associated data and key
+   wrapping's `info`. Not exploitable as far as we can tell (the PDS refuses such keys, and a space
+   has its own keys), but the encoding's injectivity relied on it. `XRPCClient.spaceParts` now
+   takes only the characters DIDs, NSIDs and record keys use.
+
+**Open**
+
+- **Medium: the "last wrapped for" key can be withheld too.** With no verification, a member's
+  changed key is caught by comparing it with their member record. The PDS can withhold that
+  record as well, and the new key is then taken as a first sight (trust on first use). Keeping
+  the keys wrapped for on each device, as verified keys now are, would close it.
+- **Low: `atdrive cat` writes each chunk before the file's SHA-256 is checked.** On an
+  encrypted drive each chunk is authenticated by AES-GCM under a key derived from its sealed ID,
+  but anyone who knows an ID (a member, a link holder, a removed member, a backup of
+  `.atdrive/drive.json`) can make a ciphertext that decrypts under it (GCM isn't key-committing),
+  and blob refs beside a sealed record aren't authenticated. So a PDS working with one of them
+  can make `cat` print bytes that aren't the file's before it fails. Plain chunks in a sealed
+  record (while converting) need no one's help. Downloads, sync and Finder are safe: they
+  write to a partial file, or memory, and keep it only once the whole file checks. Fix: check
+  each chunk's HMAC ID under the drive key when it's held, or buffer `cat`.
+- **Low: sizes leak.** File sizes are visible exactly (blob sizes, 16 bytes of tag per chunk), and
+  a sealed record's length gives away its name's length. Padding the sealed JSON with trailing
+  spaces (valid JSON, so readers needn't change) would hide names' lengths.
+- **Low: pairing codes resist a PDS only as long as the user takes to approve.** It has 10^20
+  tries per code, but all the time until the approval to make them. A commit-then-reveal
+  exchange (as Bluetooth's numeric comparison does) would make even a short code a single try.
+- **Info: `protected` in a sharing key record is the member's PDS's word.** It decides whether
+  the owner is warned that the member's drive is plain. A PDS that lies only hides a warning
+  about what it can already read.
+
+**Checked, nothing found**
+
+- HPKE: auth mode, the ciphersuite, `info` binding the space, low-order points (#80's fix),
+  every truncation and change of a wrap. Recovery and link wraps: AES-GCM with the keyring info as
+  associated data, their keys from distinct HKDF labels.
+- Nonces: random 96-bit per sealed value, fixed only for chunks, whose keys each encrypt one
+  plaintext.
+- `KeyTrust`: replayed or made-up keyrings, rosters sealed with a key the PDS chose, `replaced`
+  fingerprints (the PDS can't name a key it never had), the knownKeys replacement after a
+  rotation, settings generations.
+- Every decrypt path and parser, fuzzed (`FuzzTests`: seeded, reproducible; 100,000 cases per
+  test on two more seeds locally): no crash, nothing changed ever taken as authentic, only the errors
+  each path is meant to throw. Every single-character typo of a recovery key is caught.
+- Side channels: MACs are compared in constant time; every other comparison is of public data,
+  or local data with no one to observe it. Errors that say why something didn't open are local:
+  the PDS sees nothing different.
+
+**Not verified here**
+
+- The Mac app and extension weren't built or run (no macOS in this environment; CI builds them).
+- Nothing ran against a real PDS.
+- swift-crypto and CryptoKit are trusted, as are BoringSSL's constant-time guarantees.
+- The fuzzing is random, not coverage-guided (libFuzzer would need a separate target), and no
+  protocol model (Tamarin, ProVerif) checked approval, rotation and `KeyTrust`: those are where
+  the bugs above were, and where an outside audit should look first.
 
 ## Algorithms
 
@@ -188,9 +279,10 @@ still holds stop mattering; ones the PDS already copied don't.
 - **Key derivation and use:** each use has its own HKDF label; AES-GCM nonces are random per
   record (96 bits; fine for the number of records a drive writes under one key) and fixed only
   where each key encrypts one plaintext (chunks); no key is used raw.
-- **Known answers:** sealing, chunks, both keyring wraps, the pairing code and the recovery key
-  text are pinned by `CryptoVectorTests`, computed with Python's `cryptography` and an
-  independent HPKE (`Tests/vectors/crypto_vectors.py`). The format change went through that.
+- **Known answers:** sealing, chunks, both keyring wraps, the pairing and verification codes, and
+  the recovery key text are pinned by `CryptoVectorTests`, computed with Python's `cryptography`
+  and an independent HPKE (`Tests/vectors/crypto_vectors.py`). The format change went through
+  that.
 - **Every way a stored record becomes a value** goes through `Drive.unseal`
   (`StoredRecords.swift`): which keys open it, and when an unsealed one is accepted.
 - **Which keyrings a device takes** (`KeyTrust`), and every caller of `accept`.

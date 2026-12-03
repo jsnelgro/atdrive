@@ -519,9 +519,10 @@ The rest of this section is about encrypted drives.
   atdrive devices approve server      # on your laptop
   ```
 
-  Both devices show a 16-digit code. Approve only if they match: if they don't, something between
-  them swapped in a key of its own. The new device then shows the code of the one that approved
-  it, to confirm once more.
+  The new device shows its 20-digit code, and so does the approving one: approve only if they
+  match. If they don't, something between them swapped in a key of its own. The approving device
+  then shows its own code, and the new device asks whether that's the code of the device that
+  sent it the keys.
 - **Removing a device** (`atdrive devices rm <name>`, say for a lost laptop) replaces the drive's
   keys with a new one, which the removed device never gets, and encrypts everything stored again
   with it: every record and every file, history included. That uploads the whole drive again; it

@@ -16,7 +16,10 @@ Alpha: nothing here is stable yet, and nothing is backward compatible.
   spaces alpha's first one), wherever this document puts one: in records (`mount`, `invite`,
   `declined`), in links, and in the associated data and key-wrapping info below. The PDS has
   addressed spaces as `at:space/<did>/<type>/<key>` since Nov 2026, and takes only that form in
-  space parameters: a client sends it there, and reads either form as the same space.
+  space parameters: a client sends it there, and reads either form as the same space. Each part
+  of an address is made of `A-Z a-z 0-9 . - _ : ~` (and `%` in the DID): refuse anything else,
+  such as a zero byte a link carries percent-encoded, since the address goes into associated
+  data where a zero byte ends it.
 - Collections: `node` (one record per file or folder), `version` (one per change),
   `chunks` (the rest of chunk lists too long for one record), `settings` (one record, key
   `self`), `device` (encrypted drives: one per device, plus `recovery`). All under
@@ -169,8 +172,22 @@ every remaining `member`, so an old `member` restored by the PDS is void.
 **Which keyring a device accepts** (`KeyTrust`): one that holds every key it accepted before,
 counting as held the keys the settings it opens name in `retiredKeys` and `formerKeys` (compare
 fingerprints), and that was wrapped by itself, or (its first) by the device whose pairing code
-the user compared, or (later) by a device in the roster. The pairing code is the first 8 bytes of
-`SHA-256("atdrive pairing code v2" || both public keys, sorted)`, as a number modulo 10^16.
+the user compared, or (later) by a device in the roster.
+
+**Pairing and verification codes.** `code(label, strings, keys, n)` is SHA-256 of the label, a zero
+byte, each string followed by a zero byte, then each 32-byte key; every 8 bytes of the digest, as a
+big-endian number modulo 10^10, give 10 digits, for `n` digits in all, shown in groups of 5.
+
+- The **request code**, which a device shows while it waits to be approved, and the approving
+  device shows for the key it would wrap for: `code("atdrive pairing request v3", [space URI],
+  [new device's key], 20)`.
+- The **approval code**, which the approving device shows once it has approved, and the new device
+  shows for the `sender` of the keyring it got: `code("atdrive pairing approval v3", [space URI],
+  [approver's key, new device's key], 20)`.
+
+Each has a side the PDS can't choose (the new device's key, which it shows its own code for). A
+code over both keys shown on both sides would let a PDS that swaps both keys get away with a
+collision, at the square root of the work.
 
 **The recovery key** is 32 random bytes, written as 56 Crockford base32 characters: the key, then
 the first 3 bytes of `SHA-256("atdrive recovery key checksum v1" || key)`.
@@ -234,8 +251,10 @@ Its owner's drive mounts it where the folder was.
   `space`, `declinedAt`: an invite said no to. Sealed on an encrypted drive.
 - **Links:** `atdrive://open?at=<the address, percent-encoded>`, plus `#<link key, base64url>` for
   an encrypted share's public link.
-- **Verification code:** as the pairing code, with the label `atdrive sharing key verification v1`
-  and both sharing keys.
+- **Verification code:** `code("atdrive sharing key verification v2", [both DIDs, sorted], [their
+  sharing keys, in the same order], 40)` (see *Pairing and verification codes*): the same on both
+  sides. 40 digits, because both keys come from PDSes and neither side is fixed: a collision takes
+  about 2^66 tries.
 - **Reading a share** follows the spaces protocol (0016): a delegation token from your PDS (none
   for a public share), `authorizeSpaceSync` at the owner's PDS with a fresh P-256 `did:key`, reads
   signed per RFC 9421 over `authorization` and `atproto-space-audience`, and commits checked with
