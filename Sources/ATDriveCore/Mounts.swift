@@ -398,6 +398,8 @@ public final class JoinedDrive: Sendable {
     /// How other accounts' spaces are read; `nil`: they can't be (they're held).
     public let access: SpaceAccess?
     let opened = Locked<[String: Opened]>([:])
+    /// What `pendingShares` last read of the inbox, so the next call reads only what changed.
+    let inboxState = Locked<InboxState?>(nil)
     /// The last snapshot `update` made: where writes find the nodes they move or delete.
     private let latest = Locked<JoinedSnapshot?>(nil)
     var latestSnapshot: JoinedSnapshot? { latest.value }

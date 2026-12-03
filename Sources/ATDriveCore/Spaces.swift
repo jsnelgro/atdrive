@@ -146,24 +146,38 @@ extension XRPCClient {
     /// credential (even by its authority: the host takes no session). Writers taken out of the
     /// space are left out.
     public func listWriters(space: String) async throws -> [SpaceWriter] {
+        try await writerChanges(space: space, since: nil).writers
+    }
+
+    /// How a space's writer set changed after the space revision `since` (`nil`: all of it):
+    /// each repo written or taken out since, as it is now, and the revision to ask from next
+    /// time. The host keeps one entry per repo, under the space revision of its last change, so
+    /// asking from the last one returns nothing when nothing changed. Asked of the space's host
+    /// with a credential, like `listWriters`.
+    public func writerChanges(space: String, since: String?) async throws -> WriterChanges {
         let method = "com.atproto.space.listWriters"
-        var writers: [String: SpaceWriter] = [:]
-        var cursor: String?
-        repeat {
+        var changes = WriterChanges(since: since)
+        var cursor = since
+        while true {
             let output = try await queryJSON(method, ["space": Self.wire(space), "cursor": cursor, "limit": "1000"])
             guard let items = output["repos"]?.array else { throw Self.malformed(method) }
             for item in items {
-                guard let did = item["repo"]?.string else { throw Self.malformed(method) }
+                guard let did = item["repo"]?.string, let spaceRev = item["spaceRev"]?.string else {
+                    throw Self.malformed(method)
+                }
                 // Oldest first: a later entry for the same repo replaces an earlier one.
                 if let rev = item["repoRev"]?.string {
-                    writers[did] = SpaceWriter(did: did, rev: rev)
+                    changes.changed[did] = rev
                 } else {
-                    writers[did] = nil  // `repoRemoved`
+                    changes.changed[did] = .some(nil)  // `repoRemoved`
                 }
+                changes.spaceRev = max(changes.spaceRev ?? spaceRev, spaceRev)
             }
-            cursor = items.isEmpty ? nil : output["cursor"]?.string
-        } while cursor != nil
-        return writers.values.sorted { $0.did < $1.did }
+            // A full page may not be the last.
+            guard items.count == 1000, let next = output["cursor"]?.string, next != cursor else { break }
+            cursor = next
+        }
+        return changes
     }
 
     /// A space type's title from its declaration (`"AtmoBoards Forum"`), resolved by the PDS
@@ -704,6 +718,25 @@ public struct SpaceView: Sendable, Equatable, Decodable {
 public struct SpaceWriter: Sendable, Equatable {
     public var did: String
     public var rev: String
+}
+
+/// How a space's writer set changed after a space revision (`writerChanges`).
+public struct WriterChanges: Sendable, Equatable {
+    /// The repos written or taken out since: their revision now, `nil` for one taken out.
+    public var changed: [String: String?] = [:]
+    /// Where to ask from next time: the last change's space revision, or the one asked from if
+    /// nothing changed.
+    public var spaceRev: String?
+
+    init(since: String?) { spaceRev = since }
+
+    /// The repos written since, with their revisions (taken-out ones left out), by DID.
+    public var writers: [SpaceWriter] {
+        changed.compactMap { did, rev in rev.map { SpaceWriter(did: did, rev: $0) } }.sorted { $0.did < $1.did }
+    }
+
+    /// The repos taken out of the writer set since.
+    public var removed: Set<String> { Set(changed.filter { $0.value == nil }.keys) }
 }
 
 /// An entry in a `memberspace` space's member list.

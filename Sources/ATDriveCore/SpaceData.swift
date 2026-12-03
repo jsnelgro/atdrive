@@ -140,6 +140,9 @@ public actor SpaceData {
         /// By DID.
         public var repos: [String: Repo]
         public var problem: Problem?
+        /// Where its writer set was read up to (a space revision): the next `update` asks only
+        /// for what changed after it. `nil`: it's read in full.
+        public var spaceRev: String?
 
         public init(uri: String, included: Bool, repos: [String: Repo] = [:], problem: Problem? = nil) {
             let parts = XRPCClient.spaceParts(uri)
@@ -294,16 +297,24 @@ public actor SpaceData {
                 space.problem = SpaceAccessProblem(error).map { .access($0) } ?? .unreachable(Self.describe(error))
             }
         }
-        // Everyone else's repos, through the space's host.
+        // Everyone else's repos, through the space's host: only the writers that changed since the
+        // last time (`spaceRev`); the others are as they were.
         let started = Date()
         do {
             let credentials = try await credentials(for: uri)
-            let writers = try await credentials.client.listWriters(space: uri).filter { $0.did != account }
+            let since = previous?.spaceRev
+            let changes = try await credentials.client.writerChanges(space: uri, since: since)
+            if since != nil, let previous {
+                for (did, repo) in previous.repos where did != account { space.repos[did] = repo }
+            }
+            for did in changes.removed where did != account { space.repos[did] = nil }
+            let writers = changes.writers.filter { $0.did != account }
             if writers.contains(where: { previous?.repos[$0.did]?.rev != $0.rev }) {
                 // Something new: read only if the host still lets this account in. A credential
                 // outlives its holder's removal (it isn't revoked, only expires).
                 try await credentials.confirm(since: started)
             }
+            var readAll = true
             for writer in writers {
                 do {
                     let reader = try await client(for: writer.did, credentials: credentials)
@@ -311,19 +322,26 @@ public actor SpaceData {
                         reader, space: uri, did: writer.did, rev: writer.rev, previous: previous?.repos[writer.did])
                 } catch {
                     // That one repo can't be read now. Kept as it was, unless its host says it's
-                    // gone (a suspended account, say).
+                    // gone (a suspended account, say). Either way it's asked about again next time.
+                    readAll = false
                     if SpaceAccessProblem(error) == nil, let held = previous?.repos[writer.did] {
                         space.repos[writer.did] = held
+                    } else {
+                        space.repos[writer.did] = nil
                     }
                 }
             }
+            space.spaceRev = readAll ? changes.spaceRev : since
         } catch {
             if let problem = SpaceAccessProblem(error) {
                 // Not readable: losing access only removes a read-only copy, so others' repos go.
                 self.credentials[uri] = nil
+                space.repos = space.repos.filter { $0.key == account }
+                space.spaceRev = nil
                 space.problem = .access(problem)
             } else {
                 for (did, repo) in previous?.repos ?? [:] where did != account { space.repos[did] = repo }
+                space.spaceRev = previous?.spaceRev
                 space.problem = space.problem ?? .unreachable(Self.describe(error))
             }
         }

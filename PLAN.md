@@ -798,6 +798,9 @@ a link to pass along (`Invites.swift`, `docs/FORMAT.md`).
 - **It's only a pointer:** it names the share, nothing else, so an encrypted share's name stays
   sealed. Being a member is what gives access. Invites to anyone's share but their writer's are
   ignored, and a share that says you aren't a member (any more) isn't pending.
+- **Checking again is cheap:** `pendingShares` keeps the inbox's credential and where its writer
+  set was read up to (`JoinedDrive.inboxState`), and reads again only the senders whose repo
+  moved since: with nothing new, the inbox costs one request.
 - **Pending shares** (`pendingShares`): the inbox's writers (`listWriters`, with a credential for
   your own space), each one's invites, minus shares already mounted (anywhere in the drive) and
   declined ones, each opened for its name, newest first. **Accepting** mounts it at the top, as a
@@ -892,7 +895,10 @@ the drive.
   folder whose root is locked too (`ReadOnlyFolders`, with no copies kept): what's edited,
   added, deleted, moved or renamed there is put back at the next sync. Finder gives its items
   read-only capabilities (`SharingRole.spaces`), and no sharing actions.
-- **Refreshing:** a repo whose revision (`repoRev`, or the writer's from `listWriters`) hasn't
+- **Refreshing:** the writer set is followed from the space revision it was read up to
+  (`listWriters` with that as its cursor, `writerChanges`): with nothing new, one request per space
+  and an empty answer. A writer that changed but couldn't be read keeps the space where it was,
+  so it's asked about again. A repo whose revision (`repoRev`, or the writer's) hasn't
   moved is reused. One that moved follows `listRepoOps` from the last revision; a gap (an op whose
   `prev` isn't what's held, or a value never seen) lists it again in full.
 - **Unreadable spaces:** `AppNotAuthorized`, `SpaceNotFound` and the like keep your own records

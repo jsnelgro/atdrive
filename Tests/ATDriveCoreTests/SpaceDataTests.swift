@@ -241,6 +241,57 @@ import Testing
         #expect(changes.updated.contains { $0.id == folder.id })
     }
 
+    /// Each update asks the host only what changed in the writer set since the last one: with
+    /// nothing new, one request per space, and no repo is read.
+    @Test func followsTheWriterSetFromWhereItLeftOff() async throws {
+        let kitchen = try await carolsKitchen()
+        try await put(["text": "a"], rkey: "n1", in: board, as: bob)
+        let settings = SpacesSettings(include: [kitchen])
+        let first = try await spaces.update(settings: settings)
+        #expect(first.spaces[board]?.spaceRev != nil)
+        #expect(first.spaces[kitchen]?.repos[carol] != nil)
+
+        pds.resetCounts()
+        let same = try await spaces.update(first, settings: settings)
+        #expect(same.spaces == first.spaces)
+        #expect(pds.count("com.atproto.space.listWriters") == 2)
+        for method in [
+            "com.atproto.space.listRecords", "com.atproto.space.listRepoOps", "com.atproto.space.getLatestCommit",
+        ] {
+            #expect(pds.count(method) == 0, "\(method): nothing new, nothing read")
+        }
+
+        // Bob writes: only his repo is read, and Carol's is kept.
+        try await put(["text": "b"], rkey: "n2", in: board, as: bob)
+        pds.resetCounts()
+        let moved = try await spaces.update(same, settings: settings)
+        #expect(moved.spaces[board]?.repos[bob]?.records["my.bulletin.note/n2"] != nil)
+        #expect(moved.spaces[kitchen] == same.spaces[kitchen])
+        #expect(pds.count("com.atproto.space.listRepoOps", in: kitchen) == 0)
+        #expect(pds.count("com.atproto.space.listRecords", in: kitchen) == 0)
+
+        // Bob's write access taken away: he's listed as removed, and his records go.
+        try await pds.client().putMembers(board, [SpaceMember(did: bob, read: true, write: false)])
+        let removed = try await spaces.update(moved, settings: settings)
+        #expect(removed.spaces[board]?.repos[bob] == nil)
+    }
+
+    /// A writer that changed but couldn't be read is asked about again next time, rather than
+    /// passed over for good.
+    @Test func aWriterThatCouldntBeReadIsAskedAboutAgain() async throws {
+        try await put(["text": "a"], rkey: "n1", in: board, as: bob)
+        let first = try await spaces.update()
+        try await put(["text": "b"], rkey: "n2", in: board, as: bob)
+        pds.failing = ["com.atproto.space.listRepoOps": 10, "com.atproto.space.listRecords": 10]
+        let failed = try await spaces.update(first)
+        pds.failing = [:]
+        #expect(failed.spaces[board]?.repos[bob]?.records["my.bulletin.note/n2"] == nil)
+        #expect(failed.spaces[board]?.spaceRev == first.spaces[board]?.spaceRev)
+
+        let retried = try await spaces.update(failed)
+        #expect(retried.spaces[board]?.repos[bob]?.records["my.bulletin.note/n2"] != nil)
+    }
+
     @Test func aGapInTheChangeFeedListsTheRepoAgain() async throws {
         try await put(["text": "a"], rkey: "n1", in: board, as: bob)
         let first = try await spaces.update()

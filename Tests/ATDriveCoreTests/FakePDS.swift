@@ -86,6 +86,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     /// Public repos: DID → `collection/rkey` → record.
     private var publicRecords: [String: [String: Stored]] = [:]
     private var credentials: [String: Credential] = [:]
+    /// Each space's writer set, as its host keeps it: one entry per repo, under the space
+    /// revision of its last change (a write, or its write access taken away).
+    private var writerLog: [RepoKey: (spaceRev: String, removed: Bool)] = [:]
     private var delegationTokens: [String: (did: String, space: String)] = [:]
     private(set) var blobs: [String: Data] = [:]
     /// Blobs uploaded and not referenced yet → the commit count when they were uploaded.
@@ -96,6 +99,8 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     /// Blobs garbage-collected so far.
     private(set) var collectedBlobs: Set<String> = []
     private(set) var calls: [String] = []
+    /// Each call's method with the space it named, in ATDrive's form (`nil`: none).
+    private var spaceCalls: [(method: String, space: String?)] = []
     /// Flip a byte in every blob served, to simulate corruption.
     var corruptDownloads = false
     /// What every blob is served as instead (cut short, emptied, swapped): a PDS that changes
@@ -149,6 +154,10 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     /// How many calls to `method` there have been.
     func count(_ method: String) -> Int { lock.withLock { calls.filter { $0 == method }.count } }
+    /// How many calls to `method` named `space`.
+    func count(_ method: String, in space: String) -> Int {
+        lock.withLock { spaceCalls.filter { $0.method == method && $0.space == space }.count }
+    }
     /// How many blobs were uploaded, and fetched.
     var uploads: Int { count("com.atproto.repo.uploadBlob") }
     var downloads: Int { count("com.atproto.space.getBlob") }
@@ -157,6 +166,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     func resetCounts() {
         lock.withLock {
             calls = []
+            spaceCalls = []
             mostAtOnce = 0
         }
     }
@@ -294,6 +304,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             return error(400, "InvalidRequest", "Invalid \(method) params: Invalid space-ref (got \"\(given)\")")
         }
         let space = given.map(XRPCClient.local) ?? Self.space
+        spaceCalls.append((method, given.map(XRPCClient.local)))
         let repo = (body["repo"] as? String) ?? query["repo"] ?? caller ?? Self.defaultDID
 
         switch method {
@@ -311,6 +322,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             spaces[space]?.deleted = true
             spaces[space]?.members = [:]
             for key in repos.keys where key.space == space { repos[key] = nil }
+            writerLog = writerLog.filter { $0.key.space != space }
             collectGarbage()
             return json([:])
 
@@ -353,24 +365,29 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             // whose audience is the authority.
             guard let state = spaces[space], !state.deleted else { return error(400, "SpaceNotFound") }
             if let refused = refusal(of: headers, space: space, audience: state.authority) { return refused }
-            // Oldest first. A writer whose write access was taken away is listed as removed.
-            let writers = repos.filter { $0.key.space == space && $0.value.rev != nil }.sorted {
-                $0.value.rev! < $1.value.rev!
-            }
-            return json([
-                "repos": writers.map { key, repo -> [String: Any] in
-                    guard tracks(key.did, state) else {
-                        return ["$type": "com.atproto.space.defs#repoRemoved", "repo": key.did, "spaceRev": repo.rev!]
+            // In space revision order, after the cursor (a space revision), one entry per repo: its
+            // last change. A writer whose write access was taken away is listed as removed.
+            let limit = min(Int(query["limit"] ?? "100") ?? 100, 1000)
+            let page = writerLog.filter { $0.key.space == space && $0.value.spaceRev > (query["cursor"] ?? "") }
+                .sorted { $0.value.spaceRev < $1.value.spaceRev }.prefix(limit)
+            var output: [String: Any] = [
+                "repos": page.map { key, entry -> [String: Any] in
+                    guard !entry.removed, let rev = repos[key]?.rev else {
+                        return [
+                            "$type": "com.atproto.space.defs#repoRemoved", "repo": key.did, "spaceRev": entry.spaceRev,
+                        ]
                     }
                     return [
-                        "$type": "com.atproto.space.defs#repoWrite", "repo": key.did, "repoRev": repo.rev!,
-                        "spaceRev": repo.rev!,
+                        "$type": "com.atproto.space.defs#repoWrite", "repo": key.did, "repoRev": rev,
+                        "spaceRev": entry.spaceRev,
                         "data": [
                             "$bytes": commitData(key).base64EncodedString().replacingOccurrences(of: "=", with: "")
                         ],
                     ]
                 }
-            ])
+            ]
+            if let last = page.last { output["cursor"] = last.value.spaceRev }
+            return json(output)
 
         case "com.atproto.memberspace.putMembers", "com.atproto.memberspace.removeMembers",
             "com.atproto.memberspace.listMembers":
@@ -384,10 +401,14 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                     let member = SpaceMember(
                         did: entry["did"] as! String, read: entry["read"] as! Bool, write: entry["write"] as! Bool)
                     spaces[space]?.members[member.did] = member
+                    if !member.write { removeWriter(member.did, from: space) }
                 }
                 return json([:])
             case "com.atproto.memberspace.removeMembers":
-                for did in body["dids"] as! [String] { spaces[space]?.members[did] = nil }
+                for did in body["dids"] as! [String] {
+                    spaces[space]?.members[did] = nil
+                    removeWriter(did, from: space)
+                }
                 return json([:])
             default:
                 return json([
@@ -541,6 +562,20 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             return error(401, "BadSpaceAudience")
         }
         return nil
+    }
+
+    /// A repo in a space changed: its writer set entry moves to a new space revision, if the space
+    /// tracks its writes.
+    private func noteWriter(_ key: RepoKey) {
+        guard let state = spaces[key.space], !state.deleted, tracks(key.did, state) else { return }
+        writerLog[key] = (TID.next(), false)
+    }
+
+    /// `did` lost write access to `space`: its entry says so, at a new space revision.
+    private func removeWriter(_ did: String, from space: String) {
+        let key = RepoKey(space: space, did: did)
+        guard let entry = writerLog[key], !entry.removed else { return }
+        writerLog[key] = (TID.next(), true)
     }
 
     /// Every credential issued so far expires now: what's 10 minutes later, for a reader.
@@ -751,6 +786,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
         }
         repo.rev = newRev
         repos[key] = repo
+        noteWriter(key)
         commitCount += 1
         collectGarbage()
         return cids
@@ -906,6 +942,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     private func clear(_ key: RepoKey) {
         repos[key] = Repo(records: [:], oplog: [], rev: TID.next())
+        noteWriter(key)
         collectGarbage()
     }
 
