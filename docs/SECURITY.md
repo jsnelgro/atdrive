@@ -150,6 +150,38 @@ Ordered by how much they matter. None is new on this branch unless it says so.
 - **Turning encryption off publishes every key the drive has had.** That's the design. Once
   shared folders exist, that would expose the keyrings of encrypted shares too, so switching a
   drive's encryption either way ends its sharing first (the sharing plan, #27).
+- **Key wrapping isn't post-quantum.** See *Algorithms* below: a record the PDS keeps today
+  could be opened by a large quantum computer later. Not a weakness against anyone now.
+
+**Fixed after the edge-case tests** (`CryptoEdgeCaseTests`, `EncryptionEdgeCaseTests`)
+
+- **Keyrings wrapped with low-order X25519 points were accepted.** swift-crypto's HPKE doesn't
+  refuse an all-zero Diffie-Hellman result, as RFC 9180 (7.1.4) requires. A wrap whose sender
+  and ephemeral key are low-order points has secrets anyone can compute, so the PDS could make
+  one for any device without a private key, and a keyring could be wrapped for such a "device"
+  and read by anyone. Not reachable as far as we can tell: a device only takes a keyring from a
+  sender it trusts (itself, or a device whose pairing code it compared), and a low-order key
+  can't be either. Now refused at the layer underneath too, both ways (`KeyWrapping.isContributory`).
+
+## Algorithms
+
+As of December 2026. Nothing here is known to be broken; the one concern is a future quantum
+computer, against what the PDS stores now ("harvest now, decrypt later").
+
+| What | Algorithm | Quantum | Notes |
+|---|---|---|---|
+| Sealed records, chunks, the recovery wrap, link wraps | AES-256-GCM | Fine (Grover leaves ~128 bits) | Random 96-bit nonces per record; chunks have one key each |
+| Subkeys, chunk IDs, recovery key checksum, pairing codes | HKDF / HMAC / SHA-256 | Fine | |
+| Recovery keys, link keys | 256 random bits | Fine | Symmetric only |
+| Keyrings wrapped for devices and members | HPKE: X25519, HKDF-SHA256, AES-256-GCM | **Exposed** | Shor's algorithm recovers an X25519 private key, so a stored wrap gives up the drive's keys, and with them everything stored under those keys |
+| DPoP, space request signatures, space MACs | P-256 (ECDSA, HPKE export) | Exposed, but only live | atproto's choice, not ATDrive's; authenticates requests now, protects nothing stored |
+
+Recommendation, not done yet: move the device and member wraps to a hybrid KEM, X-Wing
+(ML-KEM-768 with X25519, `draft-connolly-cfrg-xwing-kem`, also in `draft-ietf-hpke-pq`), as a new
+keyring format version beside v2. It stays as strong as X25519 if ML-KEM falls. The catch is the
+web client: WebCrypto has no ML-KEM yet, so a browser device would need its own implementation.
+Replacing the keys after switching (#46) re-wraps and re-seals everything, so old wraps a device
+still holds stop mattering; ones the PDS already copied don't.
 
 ## What was checked
 
@@ -170,6 +202,12 @@ Ordered by how much they matter. None is new on this branch unless it says so.
   DPoP-bound tokens, the redirect listener on 127.0.0.1 only.
 - **Files written:** permissions of the session, device identity and sync state; that keys,
   chunk IDs and recovery keys don't appear in logs or descriptions.
+- **Edges** (`CryptoEdgeCaseTests`, `EncryptionEdgeCaseTests`): every truncation and extension of
+  sealed values, chunks and both keyring wraps; authentic plaintext that isn't what's expected
+  (a decoding error, never tampering); nonces that don't repeat, and what a repeat would leak;
+  low-order points; files of 0 bytes to several 4 MiB chunks; blobs served cut short, emptied or
+  swapped (no wrong byte is ever handed over); malformed sealed parts; replacing the keys cut
+  off, done twice, and followed by an old copy played back.
 
 **Replacing the keys (#46).** `devices rm` and `encryption rotate` make a keyring of one new key,
 retire the old ones (sealed in the settings, so only the drive's devices can read them) and

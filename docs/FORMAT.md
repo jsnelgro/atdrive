@@ -157,7 +157,9 @@ DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; `info` = `atdrive keyring 
 the space's URI, a zero byte; `sender` is the wrapping device's public key. `recoveryKeyring` is
 the same plaintext under AES-256-GCM (random nonce, then ciphertext and tag) with the key
 `HKDF-SHA256(recovery key, info = "atdrive recovery wrap v1")` and the HPKE `info` as associated
-data.
+data. Refuse a low-order X25519 key (one whose Diffie-Hellman result is all zeros) as the
+recipient, `sender` or `encapsulatedKey`, as RFC 9180 (7.1.4) requires: not every HPKE library
+does.
 
 **The roster** is the device records whose `member` opens with the keyring's *current* key
 (associated data as for any sealed record, in the `device` collection) and names that record's
