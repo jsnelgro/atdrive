@@ -243,6 +243,33 @@ import Testing
         #expect(!removed.tree.nodes.values.contains { $0.name == "later.txt" })
     }
 
+    /// Ending sharing takes every member and link record away, however many pages they fill (the
+    /// fake serves two a page), listing their keys only.
+    @Test func stoppingSharingTakesEveryShareRecordAway() async throws {
+        let mount = try await sharedPhotos()
+        try await owner.addMembers([bobDID, carolDID], to: mount)
+        _ = try await owner.turnLinkOn(mount)
+        let info = try #require(mount.record.mount)
+        let client = pds.client()
+        var before = 0
+        for collection in [Lexicon.member, Lexicon.link] {
+            before += try await client.listSpaceRecordKeys(
+                space: info.space, repo: FakePDS.defaultDID, collection: collection
+            ).count
+        }
+        // An encrypted share's keys are wrapped for each member and the link: three records.
+        if TestMode.encrypted { #expect(before == 3) }
+        pds.resetCounts()
+
+        try await owner.stopSharing(info)
+        for collection in [Lexicon.member, Lexicon.link] {
+            let left = try await client.listSpaceRecordKeys(
+                space: info.space, repo: FakePDS.defaultDID, collection: collection)
+            #expect(left.isEmpty, "\(collection)")
+        }
+        if TestMode.encrypted { #expect(pds.valuesLeftOut > before) }
+    }
+
     @Test func anEncryptedShareToAPlainDriveWarnsAndWorks() async throws {
         guard TestMode.encrypted else { return }
         let mount = try await sharedPhotos()

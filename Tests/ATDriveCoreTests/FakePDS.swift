@@ -99,6 +99,8 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     /// Blobs garbage-collected so far.
     private(set) var collectedBlobs: Set<String> = []
     private(set) var calls: [String] = []
+    /// How many records `listRecords` listed without their values (`excludeValues`).
+    private(set) var valuesLeftOut = 0
     /// Each call's method with the space it named, in ATDrive's form (`nil`: none).
     private var spaceCalls: [(method: String, space: String?)] = []
     /// Flip a byte in every blob served, to simulate corruption.
@@ -690,15 +692,18 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                 (collection.map { key.hasPrefix($0 + "/") } ?? true) && (cursor.map { key > $0 } ?? true)
             }
             let page = Array(keys.prefix(pageSize))
+            let excludeValues = query["excludeValues"] == "true"
             var output: [String: Any] = [
                 "records": page.map { recordKey in
                     let (collection, rkey) = split(recordKey)
-                    return [
+                    var entry: [String: Any] = [
                         "collection": collection, "rkey": rkey, "cid": repo.records[recordKey]!.cid,
-                        "value": parse(repo.records[recordKey]!.json),
                     ]
+                    if !excludeValues { entry["value"] = parse(repo.records[recordKey]!.json) }
+                    return entry
                 }
             ]
+            if excludeValues { valuesLeftOut += page.count }
             if keys.count > page.count { output["cursor"] = page.last! }
             return json(output)
 
@@ -736,7 +741,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                         "cid": op.cid.map { $0 as Any } ?? NSNull(), "prev": op.prev.map { $0 as Any } ?? NSNull(),
                     ]
                     // Only the record's current value: a version a later op replaced has none.
-                    if let cid = op.cid, let stored = repo.records["\(op.collection)/\(op.rkey)"], stored.cid == cid {
+                    if query["excludeValues"] != "true", let cid = op.cid,
+                        let stored = repo.records["\(op.collection)/\(op.rkey)"], stored.cid == cid
+                    {
                         entry["value"] = parse(stored.json)
                     }
                     return entry

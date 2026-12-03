@@ -222,9 +222,9 @@ extension JoinedDrive {
     func shareRecords(_ share: Drive) async throws -> [(collection: String, rkey: String)] {
         var found: [(String, String)] = []
         for collection in [Lexicon.member, Lexicon.link] {
-            let page = try await share.client.listRawSpaceRecords(
+            let rkeys = try await share.client.listSpaceRecordKeys(
                 space: share.space, repo: share.owner, collection: collection)
-            found += page.records.map { (collection, $0.rkey) }
+            found += rkeys.map { (collection, $0) }
         }
         return found
     }

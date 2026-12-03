@@ -344,16 +344,17 @@ extension XRPCClient {
     }
 
     /// One page of records as stored, of any shape: a collection's, or every collection's when
-    /// `collection` is `nil`.
+    /// `collection` is `nil`. `excludeValues`: their keys and CIDs only, every `value` `nil`.
     public func listRawSpaceRecords(
-        space: String, repo: String, collection: String?, cursor: String? = nil, limit: Int = 1000
+        space: String, repo: String, collection: String?, cursor: String? = nil, limit: Int = 1000,
+        excludeValues: Bool = false
     ) async throws -> SpaceRecordPage<JSONValue> {
         let method = "com.atproto.space.listRecords"
         let output = try await queryJSON(
             method,
             [
                 "space": Self.wire(space), "repo": repo, "collection": collection, "cursor": cursor,
-                "limit": String(limit),
+                "limit": String(limit), "excludeValues": excludeValues ? "true" : nil,
             ])
         guard let items = output["records"]?.array else { throw Self.malformed(method) }
         return SpaceRecordPage(
@@ -362,9 +363,23 @@ extension XRPCClient {
                     throw Self.malformed(method)
                 }
                 return .init(
-                    collection: item["collection"]?.string, rkey: rkey, cid: cid, value: item["value"].unlessNull)
+                    collection: item["collection"]?.string, rkey: rkey, cid: cid,
+                    value: excludeValues ? nil : item["value"].unlessNull)
             },
             cursor: output["cursor"]?.string)
+    }
+
+    /// The keys of every record in a collection, all pages, without their values.
+    public func listSpaceRecordKeys(space: String, repo: String, collection: String) async throws -> [String] {
+        var rkeys: [String] = []
+        var cursor: String?
+        repeat {
+            let page = try await listRawSpaceRecords(
+                space: space, repo: repo, collection: collection, cursor: cursor, excludeValues: true)
+            rkeys += page.records.map(\.rkey)
+            cursor = page.records.isEmpty ? nil : page.cursor
+        } while cursor != nil
+        return rkeys
     }
 
     /// Creates or replaces a record. Returns its new CID.

@@ -147,8 +147,8 @@ extension JoinedDrive {
         let mount = try await current(mount)
         let (info, share) = try await ownShare(mount)
         try await home.client.updateSpace(info.space, policy: .members(publicRead: false))
-        if (try? await share.client.listRawSpaceRecords(space: info.space, repo: owner, collection: Lexicon.link))?
-            .records.isEmpty == false
+        if (try? await share.client.listSpaceRecordKeys(space: info.space, repo: owner, collection: Lexicon.link))?
+            .isEmpty == false
         {
             try await share.apply([.delete(collection: Lexicon.link, rkey: Lexicon.linkKey)])
         }
