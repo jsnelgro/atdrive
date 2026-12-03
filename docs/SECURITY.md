@@ -339,7 +339,9 @@ Reviewed by the same hands that wrote it, as above: not an independent audit.
   and warns when one changes (a changed key is refused unless the owner confirms). Medium.
 - Commits read from someone else's space are MAC-checked with the owner's KEM key, so a host that
   isn't the owner's can't serve a commit that passes. Records themselves carry no MAC in a
-  listing: the LtHash check against the commit covers them.
+  listing: the LtHash check against the commit covers them. A whole repo (`getRepo`) carries
+  its commit in the archive's metadata, checked the same way, and each record's CID is computed
+  from the bytes received, so the LtHash check covers the records' contents too.
 
 **Fixed after a second review** (a separate reviewer read the branch for key leaks and data loss):
 

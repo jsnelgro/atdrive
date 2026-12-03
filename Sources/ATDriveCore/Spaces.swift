@@ -483,6 +483,33 @@ extension XRPCClient {
         }
     }
 
+    /// The whole repo at its current commit, in one request (a STAR archive, `RepoArchive`): the
+    /// records and the commit they're at, together, so there's nothing to catch up on. Each
+    /// record's CID is computed from its bytes; compare `setHash` with the commit. With a space
+    /// credential the commit comes with its MAC (`SpaceCredentials.committing`). A repo never
+    /// written to is `RepoNotFound`.
+    public func getSpaceRepo(space: String, repo: String) async throws -> RepoArchive {
+        let method = "com.atproto.space.getRepo"
+        let data = try await queryBytes(method, ["space": Self.wire(space), "repo": repo])
+        let archive: RepoArchive
+        do { archive = try RepoArchive(reading: data) } catch {
+            throw ATDriveError.unexpectedResponse("\(method): \(error)")
+        }
+        guard archive.commit.repo == repo, archive.commit.space.map({ Self.local($0) == Self.local(space) }) ?? false
+        else { throw ATDriveError.unexpectedResponse("\(method): the commit of another repo") }
+        return archive
+    }
+
+    /// Whether `getSpaceRepo` failed in a way that listing the repo instead may not: the host
+    /// doesn't have the method, or sent something unreadable.
+    public static func cantGetRepo(_ error: Error) -> Bool {
+        if let error = error as? XRPCError {
+            return error.status == 501 || error.status == 404 || error.error == "MethodNotImplemented"
+        }
+        if case .unexpectedResponse? = error as? ATDriveError { return true }
+        return false
+    }
+
     /// One page of the repo's change feed: the writes after `since` (or after `cursor`, which
     /// takes precedence), in every collection, in order. A page holds up to `limit` ops (the
     /// server allows 1000). Every page carries the repo's current commit; a full page has a

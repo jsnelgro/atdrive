@@ -282,7 +282,9 @@ import Testing
         try await put(["text": "a"], rkey: "n1", in: board, as: bob)
         let first = try await spaces.update()
         try await put(["text": "b"], rkey: "n2", in: board, as: bob)
-        pds.failing = ["com.atproto.space.listRepoOps": 10, "com.atproto.space.listRecords": 10]
+        pds.failing = [
+            "com.atproto.space.listRepoOps": 10, "com.atproto.space.getRepo": 10, "com.atproto.space.listRecords": 10,
+        ]
         let failed = try await spaces.update(first)
         pds.failing = [:]
         #expect(failed.spaces[board]?.repos[bob]?.records["my.bulletin.note/n2"] == nil)
@@ -302,7 +304,7 @@ import Testing
         stale.spaces[board]?.repos[bob]?.records["my.bulletin.note/n1"]?.cid = "bafyelsewhere"
         pds.resetCounts()
         let updated = try await spaces.update(stale)
-        #expect(pds.count("com.atproto.space.listRecords") >= 1)
+        #expect(pds.count("com.atproto.space.getRepo") == 1)
         #expect(updated.spaces[board]?.repos[bob]?.records["my.bulletin.note/n1"]?.value["text"]?.string == "b")
     }
 

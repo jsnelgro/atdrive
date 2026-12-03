@@ -249,7 +249,9 @@ Checked against the reference branch at `704b9e2` (2026-11-05):
     replaces `getLatestCommit`.
 - **Gaps:**
   - Each op's `prev` must equal the CID we hold for that record (none for a create). A mismatch, an
-    error, or no saved revision means a full listing, as today.
+    error, or no saved revision means a full listing. Where the host has `getRepo` that's one
+    request, the records exactly at a commit, so there's nothing to catch up on; otherwise it's
+    `listRecords` page by page, then the change feed from the commit it started at.
   - After the last page, check our copy against the commit. Its `data` is an LtHash over every
     record in the repo (`RepoSetHash` in `LtHash.swift`, on `BLAKE3.swift`). A mismatch means a
     full listing.
@@ -900,7 +902,8 @@ the drive.
   and an empty answer. A writer that changed but couldn't be read keeps the space where it was,
   so it's asked about again. A repo whose revision (`repoRev`, or the writer's) hasn't
   moved is reused. One that moved follows `listRepoOps` from the last revision; a gap (an op whose
-  `prev` isn't what's held, or a value never seen) lists it again in full.
+  `prev` isn't what's held, or a value never seen) reads it again in full: one `getRepo`,
+  checked against its commit (a repo that doesn't match is an error, and asked about again).
 - **Unreadable spaces:** `AppNotAuthorized`, `SpaceNotFound` and the like keep your own records
   and drop everyone else's; the space's folder is marked (`SpaceTree.Item.unreadable`): a badge
   in Finder, the reason in `atdrive spaces`. Network trouble keeps what was read last time.
@@ -930,11 +933,22 @@ the drive.
     `BadSpaceAudience` or `CredentialRevoked`.
   - `listSpaces` filters by `spaceDid`, and (with OAuth) checks the filters against the scope:
     an unfiltered listing needs a `space:*?authority=*` grant.
-  - New and unused here: `getRecord` (with a record MAC), `getRepo` and `importRepo` (STAR
-    archives), `listBlobs`, `removeWriter`, `exportSpaceMeta`/`importSpaceMeta` (account
-    migration), `managedspace`, `authorizeSpaceSync`'s `notify` (push notifications to a
-    service) and `clientAttestation`, `excludeValues` on `listRecords` and `listRepoOps`, and
-    `memberspace`'s `publishPolicy` and `publishMembers`.
+  - New, and used here:
+    - `listWriters`' cursor (a space revision): a poll asks for the writers that changed since
+      the last one (`XRPCClient.writerChanges`).
+    - `excludeValues` on `listRecords`, where only the keys are wanted
+      (`listSpaceRecordKeys`).
+    - `getRepo`: a whole repo in one request, as a STAR archive (`RepoArchive`, with the
+      DAG-CBOR it needs in `DagCBOR.swift`): the commit as its metadata (MAC'd for a
+      credential), then each record, `<collection>/<rkey>` → its DAG-CBOR, in path order. Each
+      record's CID is computed from its bytes and the set checked against the commit. A full
+      listing is this one request where the host has it (`Drive.listEverything`,
+      `SpaceData.readRepo`); a host without it (501) is listed page by page as before.
+  - New and unused here: `getRecord` (with a record MAC), `importRepo`, `listBlobs`,
+    `removeWriter`, `exportSpaceMeta`/`importSpaceMeta` (account migration), `managedspace`,
+    `authorizeSpaceSync`'s `notify` (push notifications to a service) and
+    `clientAttestation`, `excludeValues` on `listRepoOps`, and `memberspace`'s `publishPolicy`
+    and `publishMembers`.
 - **Reference implementation:** `bluesky-social/atproto` `main` (the alpha branch,
   `permissioned-data-alpha`, has the same space lexicons).
 - **Limits:**

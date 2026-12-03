@@ -135,8 +135,22 @@ import Testing
         await #expect(throws: SpaceAuthError.self) {
             _ = try await client.latestSpaceCommit(space: space, repo: owner)
         }
+        await #expect(throws: SpaceAuthError.self) {
+            _ = try await client.getSpaceRepo(space: space, repo: owner)
+        }
         // Records themselves carry no MAC: the commit (with the LtHash) is what's checked.
         #expect(try await client.listRawSpaceRecords(space: space, repo: owner, collection: nil).records.count == 1)
+    }
+
+    @Test func readsAWholeRepoWithItsMAC() async throws {
+        try await makeSpace(.members(publicRead: true))
+        let client = try await pds.access(as: nil).credentials(for: space).client
+        // The host refuses a credential's `getRepo` that asks for no MAC, so this one asked.
+        let archive = try await client.getSpaceRepo(space: space, repo: owner)
+        #expect(archive.records.map(\.value) == [JSONValue.object(["hello": .string("world")])])
+        #expect(archive.setHash.matches(commitData: archive.commit.data))
+        let latest = try await client.latestSpaceCommit(space: space, repo: owner)
+        #expect(archive.commit == latest)
     }
 
     @Test func managesSpaces() async throws {

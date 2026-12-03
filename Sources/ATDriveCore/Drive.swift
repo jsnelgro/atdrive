@@ -215,10 +215,25 @@ public final class Drive: Sendable {
         }
     }
 
-    /// The whole drive, every collection, listed from scratch. Writes made while listing are
-    /// caught up on with the change feed, so the snapshot is exactly at a revision. It's kept
-    /// even if it doesn't match the commit, as `mismatch`: listing again wouldn't help.
+    /// The whole drive, every collection, read from scratch: in one request where the host can
+    /// send the whole repo (`getRepo`), else listed. It's kept even if it doesn't match the
+    /// commit, as `mismatch`: reading again wouldn't help.
     public func listEverything(now: Date = Date()) async throws -> DriveSnapshot {
+        do {
+            let archive = try await client.getSpaceRepo(space: space, repo: owner)
+            return DriveSnapshot(
+                listing: archive.records.map { ($0.collection, $0.rkey, $0.cid, $0.value) }, commit: archive.commit,
+                atCommit: true, listedAt: now, reading: self)
+        } catch let error as XRPCError where Self.isMissing(error) {
+            return DriveSnapshot(listedAt: now)
+        } catch let error where XRPCClient.cantGetRepo(error) {
+            return try await listPageByPage(now: now)
+        }
+    }
+
+    /// The whole drive listed page by page. Writes made while listing are caught up on with the
+    /// change feed, so the snapshot is exactly at a revision.
+    func listPageByPage(now: Date) async throws -> DriveSnapshot {
         var problem = ChangeFeedGap(description: "the drive kept changing while it was listed")
         for _ in 0..<3 {
             guard let commit = try await client.latestSpaceCommit(space: space, repo: owner) else {

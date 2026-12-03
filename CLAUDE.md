@@ -71,6 +71,8 @@ integration (menu-bar app + File Provider extension) is macOS only.
     `at:space/<did>/<type>/<key>`: calls send `XRPCClient.wire(space)` and read spaces back with
     `local`. `FakePDS` refuses the old form in parameters, as the PDS does.
   - `Records.swift`, `Lexicon.swift`: the `app.atdrive.*` record model (matches `lexicons/`).
+  - `RepoArchive.swift`: a whole repo as `getRepo` sends it (a STAR archive), read and written;
+    `DagCBOR.swift`: the DAG-CBOR it holds, to and from records' JSON form, and record CIDs.
   - `DriveTree.swift`: in-memory tree and path lookup. `Drive.swift`: upload, download, move, delete.
     One `Drive` is one space; a drive made of several spaces (shared folders) is several of them.
   - `Mounts.swift`: `JoinedDrive` / `JoinedSnapshot`, the home drive with the spaces mounted in

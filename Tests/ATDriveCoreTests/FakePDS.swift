@@ -139,6 +139,10 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     var lexicons: [String: [String: Any]] = [:]
     /// MAC commits with someone else's key, as a host that isn't the owner's would.
     var forgeMACs = false
+    /// Whether it has `getRepo`; a host without it is listed page by page instead.
+    var servesWholeRepos = true
+    /// Change a record in each whole repo sent (`getRepo`), leaving its commit and MAC as they are.
+    var tamperWithArchives = false
     /// The biggest `applyWrites` request so far, in bytes.
     private(set) var biggestTransaction = 0
     /// The most requests that were being handled at once.
@@ -474,7 +478,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             guard let caller, body["repo"] as? String == caller else { return error(401, "AuthRequired") }
             let key = "\(body["collection"] as! String)/\(body["rkey"] as! String)"
             let json = try! JSONSerialization.data(withJSONObject: body["record"]!, options: [.sortedKeys])
-            let cid = "bafyrecord" + CID.forBlob(json).dropFirst(7)
+            let cid = Self.recordCID(json)
             publicRecords[caller, default: [:]][key] = Stored(cid: cid, json: json, blobs: [])
             return self.json(["uri": "at://\(caller)/\(key)", "cid": cid])
 
@@ -504,7 +508,8 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             return write(method, body: body, request: request, key: RepoKey(space: space, did: repo))
 
         case "com.atproto.space.listRecords", "com.atproto.space.getBlob", "com.atproto.space.getLatestCommit",
-            "com.atproto.space.listRepoOps":
+            "com.atproto.space.listRepoOps", "com.atproto.space.getRepo":
+            if method == "com.atproto.space.getRepo", !servesWholeRepos { return error(501, "MethodNotImplemented") }
             let key = RepoKey(space: space, did: repo)
             if let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
                 authorization.hasPrefix("Atproto-Space-Credential ")
@@ -713,6 +718,28 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             if let tamperWithBlobs { data = tamperWithBlobs(data) }
             return (data, response(200))
 
+        case "com.atproto.space.getRepo":
+            // As the reference (Dec 2026): a STAR archive, the commit as its metadata, with the
+            // commit's MAC.
+            guard let rev = repo.rev else { return error(400, "RepoNotFound") }
+            let commit = commitJSON(rev, key: key)
+            var archive = RepoArchive(
+                commit: try! JSONDecoder().decode(
+                    RepoCommit.self, from: JSONSerialization.data(withJSONObject: commit)),
+                records: repo.records.map { path, stored in
+                    let (collection, rkey) = split(path)
+                    return RepoArchive.Record(
+                        collection: collection, rkey: rkey, cid: stored.cid, value: try! JSONValue(parsing: stored.json)
+                    )
+                })
+            if tamperWithArchives, case .object(var value)? = archive.records.first?.value {
+                value["tampered"] = .bool(true)
+                archive.records[0].value = .object(value)
+            }
+            var headers = macHeaders(commit, key: key, request: headers)
+            headers["Content-Type"] = "application/vnd.dasl.star"
+            return (try! archive.written(), response(200, headers: headers))
+
         case "com.atproto.space.getLatestCommit":
             guard let rev = repo.rev else { return error(400, "RepoNotFound") }
             let commit = commitJSON(rev, key: key)
@@ -780,9 +807,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let prev = repo.records[recordKey]?.cid
             var cid: String?
             if let value = write.value {
-                // Content-addressed, like real record CIDs: the same record has the same CID.
+                // As the PDS computes it: from the record's DAG-CBOR.
                 let json = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-                cid = "bafyrecord" + CID.forBlob(json).dropFirst(7)
+                cid = Self.recordCID(json)
                 repo.records[recordKey] = Stored(cid: cid!, json: json, blobs: Self.blobReferences(in: value))
             } else {
                 repo.records[recordKey] = nil
@@ -893,6 +920,11 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     }
 
     private func parse(_ json: Data) -> Any { try! JSONSerialization.jsonObject(with: json) }
+
+    /// A record's CID, from its JSON: CIDv1, dag-cbor, of its DAG-CBOR.
+    private static func recordCID(_ json: Data) -> String {
+        CID.forRecord(try! DagCBOR.encode(JSONValue(parsing: json)))
+    }
 
     private var savedRepos: [Int: Repo] = [:]
 

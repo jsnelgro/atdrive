@@ -141,7 +141,9 @@ public actor SpaceCredentials {
     }
 
     /// Methods whose responses carry a commit, and so a MAC.
-    static let committing: Set<String> = ["com.atproto.space.getLatestCommit", "com.atproto.space.listRepoOps"]
+    static let committing: Set<String> = [
+        "com.atproto.space.getLatestCommit", "com.atproto.space.listRepoOps", "com.atproto.space.getRepo",
+    ]
 }
 
 /// What a reader can tell about a space it can't read.

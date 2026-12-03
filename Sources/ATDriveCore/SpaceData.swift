@@ -348,14 +348,31 @@ public actor SpaceData {
         return space
     }
 
-    /// A repo at `rev`: `previous` if that's where it was, else followed from there by its change
-    /// feed, else listed in full.
+    /// A repo at `rev` (or later): `previous` if that's where it was, else followed from there by
+    /// its change feed, else read in full: in one request where its host can send the whole repo
+    /// (`getRepo`, checked against its commit), else listed.
     static func readRepo(_ client: XRPCClient, space: String, did: String, rev: String, previous: Repo?)
         async throws -> Repo
     {
         if let previous {
             if previous.rev == rev { return previous }
             if let followed = try? await follow(client, space: space, did: did, from: previous) { return followed }
+        }
+        do {
+            let archive = try await client.getSpaceRepo(space: space, repo: did)
+            guard archive.setHash.matches(commitData: archive.commit.data) else {
+                throw ATDriveError.integrity("\(did)'s records in \(space) don't match its commit")
+            }
+            var records: [String: Record] = [:]
+            for record in archive.records {
+                records["\(record.collection)/\(record.rkey)"] = Record(
+                    collection: record.collection, rkey: record.rkey, cid: record.cid, value: record.value)
+            }
+            return Repo(did: did, rev: archive.commit.rev, records: records)
+        } catch let error as XRPCError where error.error == "RepoNotFound" {
+            return Repo(did: did, rev: rev, records: [:])
+        } catch let error where XRPCClient.cantGetRepo(error) {
+            // List instead.
         }
         var records: [String: Record] = [:]
         var cursor: String?
