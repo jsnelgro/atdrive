@@ -20,17 +20,15 @@ public struct VerifiedKey: Codable, Sendable, Equatable {
 }
 
 extension JoinedDrive {
-    static let verificationLabel = "atdrive sharing key verification v1"
-
-    /// The code to compare with `did`: 16 digits from both accounts' sharing keys, the same on
-    /// both sides. Throws `noSharingKey` if they have none.
+    /// The code to compare with `did`: 40 digits from both accounts' DIDs and sharing keys, the
+    /// same on both sides (`PairingCode.verification`). Throws `noSharingKey` if they have none.
     public func verificationCode(with did: String) async throws -> (code: String, theirs: SharingKeyRecord) {
         let mine = try await ensureSharingKey()
         guard let resolver = access?.resolver,
             let theirs = try await SharingKeyRecord.fetch(did, resolver: resolver, transport: home.client.transport),
             let key = theirs.key
         else { throw SharingError.noSharingKey(did) }
-        return (PairingCode.make(for: mine.publicKey, and: key, label: Self.verificationLabel), theirs)
+        return (PairingCode.verification(owner, mine.publicKey, and: did, key), theirs)
     }
 
     /// Remembers `key` as `did`'s verified sharing key.

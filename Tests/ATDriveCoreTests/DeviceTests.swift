@@ -126,20 +126,23 @@ import Testing
         await #expect(throws: DriveAccessError.notApproved(pending: true)) { try await phone.open() }
         #expect(try await phone.arrivedKeyring() == nil)
 
-        // The laptop lists it as waiting, with the code over both keys.
+        // The laptop lists it as waiting, and shows the code of the key it would wrap for: the
+        // phone shows the same one, its own.
         let waiting = try await listed(phone, by: laptop)
         #expect(!waiting.approved)
-        let code = try waiting.pairingCode(with: try #require(laptop.identity))
-        // The phone, while it waits, shows the same code for the laptop (by its ID: the name of
-        // an approved device is sealed).
+        let shown = try laptop.requestCode(for: waiting)
+        #expect(shown == phone.requestCode)
+        // An approved device's name is sealed: the phone lists the laptop by its ID.
         let laptopID = try #require(laptop.identity?.id)
         let fromPhone = try await phone.devices().first { $0.id == laptopID }
         #expect(fromPhone?.name == "device \(laptopID)")
-        #expect(try fromPhone?.pairingCode(with: try #require(phone.identity)) == code)
 
+        // Once approved, the laptop shows its code, and the phone the code of the keyring's sender.
         try await laptop.approve(waiting)
         let arrived = try #require(try await phone.arrivedKeyring())
-        #expect(arrived.sender.name == "laptop" && arrived.code == code)
+        let approval = try laptop.approvalCode(for: waiting)
+        #expect(arrived.sender.name == "laptop" && arrived.code == approval)
+        #expect(arrived.code != phone.requestCode)
         try await phone.accept(arrived)
         #expect(phone.keyring == laptop.keyring)
         #expect(phone.identity?.trust[laptop.space]?.approver == laptop.identity?.publicKeyBytes)
@@ -165,7 +168,7 @@ import Testing
         await #expect(throws: DriveAccessError.self) { try await phone.open() }
 
         // With a roster of its own, it gets as far as the code, which isn't the laptop's.
-        let code = try await listed(phone, by: laptop).pairingCode(with: try #require(laptop.identity))
+        let code = try laptop.approvalCode(for: try await listed(phone, by: laptop))
         try await overwrite(
             Lexicon.device, "pds",
             with: try forgedMember("pds", name: "laptop", key: attacker.publicKey, keyring: forged))
@@ -180,6 +183,51 @@ import Testing
         var confirmed = me
         confirmed.trust[laptop.space] = DeviceTrust(approver: try #require(laptop.identity?.publicKeyBytes))
         await #expect(throws: DriveAccessError.self) { try await pds.unopened("phone", identity: confirmed).open() }
+    }
+
+    /// The PDS swaps keys both ways: the laptop is shown a waiting device with the PDS's key `M2`
+    /// in place of the phone's, and the phone is shown an approved device with `M1` in place of
+    /// the laptop's. With pairing code v2 (one code over both keys, on each side), the PDS only
+    /// had to find `M1` and `M2` whose codes collide, which is quick (`PairingCodeTests`), and
+    /// the laptop would then have wrapped the drive's keys for `M2`. Now nothing the PDS serves
+    /// goes into the code the phone shows, so the laptop's code for `M2` is a different one; and
+    /// a keyring the PDS wraps from `M1` shows the phone a code the laptop doesn't.
+    @Test func aPDSSwappingBothKeysCantMatchTheCodes() async throws {
+        let phone = pds.unopened("phone")
+        try await phone.requestAccess()
+        let shownBefore = try #require(phone.requestCode)
+        let m1 = Curve25519.KeyAgreement.PrivateKey()
+        let m2 = Curve25519.KeyAgreement.PrivateKey()
+        let phoneID = try #require(phone.identity?.id)
+        let laptopID = try #require(laptop.identity?.id)
+
+        // What the laptop sees waiting: the phone's record, with M2's key.
+        try await overwrite(Lexicon.device, phoneID, with: DeviceRecord(name: "phone", publicKey: Bytes(m2.publicKey.rawRepresentation)))
+        let waiting = try await listed(phone, by: laptop)
+        #expect(waiting.publicKey.data == m2.publicKey.rawRepresentation)
+        let shownByLaptop = try laptop.requestCode(for: waiting)
+        #expect(shownByLaptop != shownBefore)
+
+        // What the phone sees: the laptop's record with M1's key. The phone's code doesn't change.
+        var laptopRecord = try #require(try await laptop.keyRecords()?.devices[laptopID]?.record)
+        laptopRecord.publicKey = Bytes(m1.publicKey.rawRepresentation)
+        try await overwrite(Lexicon.device, laptopID, with: laptopRecord)
+        #expect(phone.requestCode == shownBefore)
+
+        // A keyring the PDS wraps for the phone from M1, with a roster of its own naming M1.
+        let forged = Keyring(DriveKey())
+        var record = DeviceRecord(name: "phone", publicKey: try #require(phone.identity?.publicKeyBytes))
+        record.keyring = try forged.wrapped(for: try #require(phone.identity?.publicKey), from: m1, space: FakePDS.space)
+        try await overwrite(Lexicon.device, phoneID, with: record)
+        try await overwrite(
+            Lexicon.device, laptopID, with: try forgedMember(laptopID, name: "laptop", key: m1.publicKey, keyring: forged))
+        try await overwrite(Lexicon.settings, Lexicon.settingsKey, with: try laptop.stored(DriveSettings(), with: forged))
+        let arrived = try #require(try await phone.arrivedKeyring())
+        let phoneAsItIs = DeviceInfo(
+            id: phoneID, name: "phone", publicKey: try #require(phone.identity?.publicKeyBytes), approved: false,
+            isThisDevice: false)
+        let laptopsCode = try laptop.approvalCode(for: phoneAsItIs)
+        #expect(arrived.code != laptopsCode)
     }
 
     /// A device that has the keys takes a keyring only if it holds every key it had: the PDS can't

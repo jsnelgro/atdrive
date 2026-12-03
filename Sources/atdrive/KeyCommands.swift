@@ -49,7 +49,7 @@ struct ApproveDevice: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "approve", abstract: "Give a waiting device the drive's keys.",
         discussion: """
-            Shows a 16-digit code. The new device shows the same one, unless something in between swapped in a key of its own: approve only if they match.
+            Shows the new device's 20-digit code, which it shows too unless something in between swapped in a key of its own: approve only if they match. Then shows this device's code, for the new device to check before it takes the keys.
             """)
 
     @Argument(help: "The device's name or ID (default: the only one waiting).")
@@ -58,7 +58,7 @@ struct ApproveDevice: AsyncParsableCommand {
     func run() async throws {
         let context = try await Context.encrypted()
         let drive = context.drive
-        guard let me = drive.identity else { throw DriveAccessError.locked }
+        guard drive.identity != nil else { throw DriveAccessError.locked }
         let waiting = try await drive.devices().filter { !$0.approved && !$0.isThisDevice }
         let target: DeviceInfo
         if let device {
@@ -75,14 +75,14 @@ struct ApproveDevice: AsyncParsableCommand {
                 throw ValidationError("say which: atdrive devices approve <name or ID>")
             }
         }
-        let code = try target.pairingCode(with: me)
+        let code = try drive.requestCode(for: target)
         print(
             """
             “\(target.name)” (\(target.id)) is asking for the drive's keys.
 
-              Code: \(code)
+              Its code: \(code)
 
-            “\(target.name)” shows a code too. If it isn't the same, something swapped in a key
+            “\(target.name)” shows its code too. If it isn't the same, something swapped in a key
             of its own: don't approve.
             """)
         guard Prompt.confirm("Does “\(target.name)” show the same code?") else {
@@ -90,7 +90,14 @@ struct ApproveDevice: AsyncParsableCommand {
             return
         }
         try await drive.approve(target)
-        print("✓ Approved “\(target.name)”. It now has the drive's keys, once it confirms this device's code too.")
+        print(
+            """
+            ✓ Approved “\(target.name)”. To finish, it asks whether this code is the one shown here:
+
+              This device's code: \(try drive.approvalCode(for: target))
+
+            If it shows another, it was given keys that aren't the drive's, and should refuse them.
+            """)
     }
 }
 
@@ -393,15 +400,11 @@ enum KeySetup {
 
               atdrive devices approve \(me.name.contains(" ") ? me.id : me.name)
 
-            It shows a code. This device's code with each of them:
+            It shows a code, which should be this device's:
+
+              This device's code: \(drive.requestCode ?? "")
             """)
-        let width = approvers.map(\.name.count).max() ?? 0
-        for device in approvers {
-            print(
-                "  \(device.name.padding(toLength: width, withPad: " ", startingAt: 0))  \(try device.pairingCode(with: me))"
-            )
-        }
-        if approvers.isEmpty { print("  (no device has them: use the recovery key, `atdrive encryption unlock`)") }
+        if approvers.isEmpty { print("\n(No device has them: use the recovery key, `atdrive encryption unlock`.)") }
         print("\nWaiting for approval… (Ctrl-C to stop; `atdrive login` again picks up from here)")
 
         var ignored: Set<String> = []
@@ -419,12 +422,12 @@ enum KeySetup {
                 print(
                     """
 
-                    “\(arrived.sender.name)” approved this device. Its code:
+                    “\(arrived.sender.name)” approved this device, and shows a code now. It should be:
 
                       \(arrived.code)
 
                     """)
-                if Prompt.confirm("Is it the same as “\(arrived.sender.name)” showed?") {
+                if Prompt.confirm("Is it the same as “\(arrived.sender.name)” shows?") {
                     try await drive.accept(arrived)
                     print("✓ This device has the drive's keys now.")
                     return

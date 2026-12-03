@@ -60,3 +60,15 @@ print("sender", b64(pub(sender))); print("enc", b64(enc)); print("ct", b64(ct))
 dh = device.exchange(X25519PublicKey.from_public_bytes(enc)) + device.exchange(sender.public_key())
 k, n = key_schedule(2, extract_and_expand(dh, enc+pub(device)+pub(sender)), info)
 assert AESGCM(k).decrypt(n, ct, b"") == key+second
+
+# pairing codes (v3) and the sharing key verification code (v2): SHA-256 of the label, each
+# string, then each key; every 8 bytes, as a number modulo 10^10, give 10 digits, in groups of 5
+def code(label, strings, keys, digits):
+    digest = hashlib.sha256(b"".join(x+b"\0" for x in [label]+strings) + b"".join(keys)).digest()
+    text = "".join("%010d" % (int.from_bytes(digest[i*8:i*8+8], "big") % 10**10) for i in range(digits//10))
+    return " ".join(text[i:i+5] for i in range(0, len(text), 5))
+newdev, approver = pub(device), pub(sender)
+print("request", code(b"atdrive pairing request v3", [space.encode()], [newdev], 20))
+print("approval", code(b"atdrive pairing approval v3", [space.encode()], [approver, newdev], 20))
+pairs = sorted([("did:plc:alice", newdev), ("did:plc:bob", approver)])
+print("verification", code(b"atdrive sharing key verification v2", [d.encode() for d, _ in pairs], [k for _, k in pairs], 40))

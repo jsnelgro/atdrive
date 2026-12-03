@@ -7,8 +7,8 @@ import Testing
 /// Known answers, so the formats can't drift without a test failing: what's stored has to stay
 /// readable. Expected values were computed independently with Python's `cryptography` (HKDF,
 /// HMAC, AES-GCM, X25519), and HPKE's auth mode with a separate implementation of RFC 9180 on
-/// top of it: `Tests/vectors/crypto_vectors.py` prints the sealing, recovery-wrap and
-/// device-wrap values below.
+/// top of it: `Tests/vectors/crypto_vectors.py` prints the sealing, recovery-wrap, device-wrap
+/// and pairing-code values below.
 @Suite struct CryptoVectorTests {
     private struct Sample: Codable, Equatable {
         var name: String
@@ -86,9 +86,18 @@ import Testing
         #expect(
             device.publicKey.rawRepresentation.hexString
                 == "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a")
-        let other = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Self.bytes(128..<160))
-        #expect(PairingCode.make(for: device.publicKey, and: other.publicKey) == "0191 3766 7973 5398")
-        #expect(PairingCode.make(for: other.publicKey, and: device.publicKey) == "0191 3766 7973 5398")
+        let approver = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Self.bytes(128..<160))
+        #expect(PairingCode.request(for: device.publicKey, space: FakePDS.space) == "75072 13784 51285 79643")
+        #expect(
+            PairingCode.approval(from: approver.publicKey, for: device.publicKey, space: FakePDS.space)
+                == "13817 56975 50237 39346")
+        let verification = "72489 95147 36810 81200 30401 64284 64238 07180"
+        #expect(
+            PairingCode.verification("did:plc:alice", device.publicKey, and: "did:plc:bob", approver.publicKey)
+                == verification)
+        #expect(
+            PairingCode.verification("did:plc:bob", approver.publicKey, and: "did:plc:alice", device.publicKey)
+                == verification)
     }
 
     @Test func keyFingerprint() {

@@ -313,7 +313,7 @@ extension JSONValue {
         let (mine, theirs) = try await alice.verificationCode(with: bobDID)
         let (bobs, _) = try await bob.verificationCode(with: FakePDS.defaultDID)
         #expect(mine == bobs)
-        #expect(mine.split(separator: " ").count == 4 && mine.filter(\.isNumber).count == 16)
+        #expect(mine.split(separator: " ").count == 8 && mine.filter(\.isNumber).count == 40)
         #expect(try await !alice.isVerified(bobDID, key: theirs))
         try await alice.markVerified(bobDID, key: theirs)
         #expect(try await alice.isVerified(bobDID, key: theirs))
