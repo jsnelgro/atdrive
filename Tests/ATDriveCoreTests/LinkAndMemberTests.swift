@@ -343,6 +343,38 @@ extension JSONValue {
                 bobDID, key: SharingKeyRecord.fetch(bobDID, resolver: pds.resolver, transport: pds)))
     }
 
+    /// The PDS can't forge a verification (it's sealed), but it can withhold one: the contact
+    /// record goes, and Bob's PDS publishes a key of its own. A device that has seen Bob verified
+    /// still goes by that, so the swapped key is caught, as above; a device that never saw it
+    /// can't tell.
+    @Test func aWithheldVerificationStillCatchesASwappedKey() async throws {
+        guard TestMode.encrypted else { return }
+        let photos = try await alice.createFolder(named: "photos", in: nil)
+        let mount = try await alice.share(photos)
+        let (_, theirs) = try await alice.verificationCode(with: bobDID)
+        try await alice.markVerified(bobDID, key: theirs)
+        // Another of Alice's devices sees it, before the PDS withholds it.
+        let other = JoinedDrive(home: pds.device("other", keyring: alice.keyring), access: pds.access())
+        #expect(try await other.isVerified(bobDID, key: theirs))
+
+        try await alice.home.apply([.delete(collection: Lexicon.contact, rkey: bobDID)])
+        let swapped = SharingKeyPair(protected: true)
+        try await pds.client(as: bobDID).putPublicRecord(
+            repo: bobDID, collection: Lexicon.shareKey, rkey: Lexicon.shareKeyKey,
+            record: try JSONValue(encoding: SharingKeyRecord(publicKey: swapped.publicKey, protected: true)))
+
+        for drive in [alice, other] {
+            #expect(try await drive.isVerified(bobDID, key: theirs))
+            let warnings = try await drive.memberWarnings([bobDID], for: mount)
+            #expect(warnings.contains { if case .keyChanged(bobDID, _, _) = $0 { true } else { false } })
+            await #expect(throws: SharingError.keyChanged(bobDID)) { try await drive.addMembers([bobDID], to: mount) }
+        }
+        #expect(pds.keys(in: Lexicon.member, space: mount.record.mount!.space).isEmpty, "nothing wrapped for it")
+        // A device that never saw the verification can't tell.
+        let fresh = JoinedDrive(home: pds.device("fresh", keyring: alice.keyring), access: pds.access())
+        #expect(try await !fresh.isVerified(bobDID, key: theirs))
+    }
+
     @Test func rotatingTheSharingKeyPublishesANewOne() async throws {
         let before = try #require(try await SharingKeyRecord.fetch(bobDID, resolver: pds.resolver, transport: pds))
         try await bob.rotateSharingKey()

@@ -98,9 +98,12 @@ import Testing
 
         // What the laptop would show for each M2, and the phone for each M1.
         var shownByApprover: [String: Int] = [:]
-        for index in 0..<tries { shownByApprover[Self.v2(approver, Self.key("m2", index).publicKey, digits: digits)] = index }
+        for index in 0..<tries {
+            shownByApprover[Self.v2(approver, Self.key("m2", index).publicKey, digits: digits)] = index
+        }
         var collisions = 0
-        for index in 0..<tries where shownByApprover[Self.v2(Self.key("m1", index).publicKey, newDevice, digits: digits)] != nil {
+        for index in 0..<tries
+        where shownByApprover[Self.v2(Self.key("m1", index).publicKey, newDevice, digits: digits)] != nil {
             collisions += 1
         }
         #expect(collisions >= 1)

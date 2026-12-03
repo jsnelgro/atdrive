@@ -383,13 +383,18 @@ operator.
   - **Adding a device:** `atdrive login`, then one of:
     - `atdrive encryption unlock` with the recovery key.
     - Approve it from a device that has the key:
-      - The new device posts its public key. The approving device posts its own.
-      - Both show a 16-digit code computed from the two keys, and the user confirms on both that
-        they match.
-      - Only then does the approver wrap the keyring for the new device. The new device accepts it
-        only from the approver it confirmed.
-      - 16 digits, because the PDS sees the keys first. Against a shorter code, it could try keys
-        of its own until one matched.
+      - The new device posts its public key, and shows its **request code**: 20 digits from its
+        own key and the drive's space, nothing else. The approving device shows the request code
+        of the key it would wrap for, and the user approves only if the two match.
+      - Only then does the approver wrap the keyring for the new device, and show its
+        **approval code**: 20 digits from its key and the new device's, in that order. The new
+        device shows the approval code for the key that wrapped what it got, and accepts it only
+        once the user confirms the match. From then on it trusts that approver.
+      - Two codes, each with a side the PDS can't choose, because both devices get the other's
+        key from the PDS. Pairing code v2 was one code over both keys, shown on each side: a PDS
+        could swap both keys, and then needed only two keys of its own whose codes collide (about
+        2^27 tries for 16 digits, seconds). Now it needs a key matching a code it didn't choose:
+        10^20 tries, while the user waits.
   - **Removing a device:**
     - Delete its record, and replace the drive's keys with a new one (#46): wrap it for the
       remaining devices and the recovery key, then seal every record and store every file again
@@ -423,7 +428,8 @@ operator.
     keep fingerprints of past keys, so made-up or replayed keyrings are refused), and it was
     wrapped by the device itself, by its confirmed approver (its first keyring only), or by a
     device in the roster.
-  - **The pairing code** is SHA-256 over both devices' public keys, sorted, shown as 16 digits.
+  - **The pairing codes** are SHA-256 over the new device's key (request), and over the approver's
+    key and the new device's (approval), shown as 20 digits each (`PairingCode`).
   - **Device records aren't sealed,** since a waiting device has no key yet. The PDS sees device
     names.
   - **Removing a device asks for the recovery key,** since only it can wrap the new keyring for
@@ -752,7 +758,9 @@ Checked against the proposal and the reference branch on 2026-11-17:
   from a random 256-bit link key, which travels in the link's `#fragment`.
 - **Removing a member, or turning the link off,** rotates the key and wraps it again for those who
   stay. What they already had stays theirs.
-- **Verification codes** (#30): 16 digits from both sharing keys, compared out of band. Verified
+- **Verification codes** (#30): 40 digits from both accounts' DIDs and sharing keys, compared out
+  of band. 40, because both keys come from PDSes, so one swapping both needs only a collision:
+  about 2^66 tries at 40 digits (it was 2^27 at 16). Verified
   keys are kept in the home drive (`app.atdrive.contact`). A key that changed since it was
   verified or last wrapped for is refused unless the owner confirms.
 

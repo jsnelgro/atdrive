@@ -202,7 +202,9 @@ import Testing
         let laptopID = try #require(laptop.identity?.id)
 
         // What the laptop sees waiting: the phone's record, with M2's key.
-        try await overwrite(Lexicon.device, phoneID, with: DeviceRecord(name: "phone", publicKey: Bytes(m2.publicKey.rawRepresentation)))
+        try await overwrite(
+            Lexicon.device, phoneID, with: DeviceRecord(name: "phone", publicKey: Bytes(m2.publicKey.rawRepresentation))
+        )
         let waiting = try await listed(phone, by: laptop)
         #expect(waiting.publicKey.data == m2.publicKey.rawRepresentation)
         let shownByLaptop = try laptop.requestCode(for: waiting)
@@ -217,11 +219,14 @@ import Testing
         // A keyring the PDS wraps for the phone from M1, with a roster of its own naming M1.
         let forged = Keyring(DriveKey())
         var record = DeviceRecord(name: "phone", publicKey: try #require(phone.identity?.publicKeyBytes))
-        record.keyring = try forged.wrapped(for: try #require(phone.identity?.publicKey), from: m1, space: FakePDS.space)
+        record.keyring = try forged.wrapped(
+            for: try #require(phone.identity?.publicKey), from: m1, space: FakePDS.space)
         try await overwrite(Lexicon.device, phoneID, with: record)
         try await overwrite(
-            Lexicon.device, laptopID, with: try forgedMember(laptopID, name: "laptop", key: m1.publicKey, keyring: forged))
-        try await overwrite(Lexicon.settings, Lexicon.settingsKey, with: try laptop.stored(DriveSettings(), with: forged))
+            Lexicon.device, laptopID,
+            with: try forgedMember(laptopID, name: "laptop", key: m1.publicKey, keyring: forged))
+        try await overwrite(
+            Lexicon.settings, Lexicon.settingsKey, with: try laptop.stored(DriveSettings(), with: forged))
         let arrived = try #require(try await phone.arrivedKeyring())
         let phoneAsItIs = DeviceInfo(
             id: phoneID, name: "phone", publicKey: try #require(phone.identity?.publicKeyBytes), approved: false,

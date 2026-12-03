@@ -44,7 +44,8 @@ enum Fuzz {
     /// Text from `alphabet`, up to `length` characters.
     static func text(_ alphabet: String, upTo length: Int, _ random: inout SeededRandom) -> String {
         let characters = Array(alphabet)
-        return String((0..<Int.random(in: 0...length, using: &random)).map { _ in characters.randomElement(using: &random)! })
+        return String(
+            (0..<Int.random(in: 0...length, using: &random)).map { _ in characters.randomElement(using: &random)! })
     }
 
     /// Characters that tend to matter to parsers, and some that don't.
@@ -77,7 +78,8 @@ enum Fuzz {
             default:  // swap two bytes
                 guard changed.count >= 2 else { continue }
                 changed.swapAt(
-                    Int.random(in: 0..<changed.count, using: &random), Int.random(in: 0..<changed.count, using: &random))
+                    Int.random(in: 0..<changed.count, using: &random), Int.random(in: 0..<changed.count, using: &random)
+                )
             }
             if changed != bytes { return Data(changed) }
         }
@@ -164,7 +166,9 @@ enum Fuzz {
             var data = Fuzz.bytes(Int.random(in: 0...40, using: &random), &random)
             if Bool.random(using: &random) { data.insert(contentsOf: [0, 0], at: 0) }  // leading zeros
             #expect(Base58.decode(Base58.encode(data)).map { Data($0) } == data)
-            _ = Base58.decode(Fuzz.text(Fuzz.awkward + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", upTo: 60, &random))
+            _ = Base58.decode(
+                Fuzz.text(
+                    Fuzz.awkward + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", upTo: 60, &random))
         }
     }
 
@@ -214,7 +218,8 @@ enum Fuzz {
             #"sig1=("atproto-space-commit";sf);created=1700000000;keyid="did:key:zDn";tag="atproto-space-commit", x=?0, y=:AQID:"#
         #expect(StructuredField.parseDictionary(sample) != nil)
         for _ in 0..<Fuzz.iterations {
-            _ = StructuredField.parseDictionary(String(decoding: Fuzz.mutate(Data(sample.utf8), &random), as: UTF8.self))
+            _ = StructuredField.parseDictionary(
+                String(decoding: Fuzz.mutate(Data(sample.utf8), &random), as: UTF8.self))
             _ = StructuredField.parseDictionary(Fuzz.text(Fuzz.awkward, upTo: 30, &random))
 
             var seen: Set<String> = []
@@ -272,7 +277,8 @@ enum Fuzz {
             }
             // Two neighbours swapped.
             for index in characters.indices.dropLast()
-            where characters[index] != "-" && characters[index + 1] != "-" && characters[index] != characters[index + 1] {
+            where characters[index] != "-" && characters[index + 1] != "-" && characters[index] != characters[index + 1]
+            {
                 var typo = characters
                 typo.swapAt(index, index + 1)
                 #expect(throws: DriveCryptoError.self) { try RecoveryKey(parsing: String(typo)) }
@@ -303,10 +309,15 @@ enum Fuzz {
                 }
             }
         }
-        for bad in ["at://did:plc:a/space/t/k\0x", "at://did:plc:a/space/t/k%00", "at:space/did:plc:a/t/k k", "at://did:plc:a\n/space/t/k"] {
+        for bad in [
+            "at://did:plc:a/space/t/k\0x", "at://did:plc:a/space/t/k%00", "at:space/did:plc:a/t/k k",
+            "at://did:plc:a\n/space/t/k",
+        ] {
             #expect(XRPCClient.spaceParts(bad) == nil)
         }
-        #expect(throws: (any Error).self) { try ShareLinkAddress(parsing: "atdrive://open?at=at%3A%2F%2Fdid%3Aplc%3Aa%2Fspace%2Ft%2Fk%00") }
+        #expect(throws: (any Error).self) {
+            try ShareLinkAddress(parsing: "atdrive://open?at=at%3A%2F%2Fdid%3Aplc%3Aa%2Fspace%2Ft%2Fk%00")
+        }
     }
 }
 
@@ -326,9 +337,12 @@ enum Fuzz {
     @Test func sealedValues() throws {
         var random = Fuzz.random()
         for _ in 0..<Fuzz.iterations {
-            let payload = Payload(name: Fuzz.text(Fuzz.awkward, upTo: 20, &random), size: Int.random(in: 0...1 << 40, using: &random))
+            let payload = Payload(
+                name: Fuzz.text(Fuzz.awkward, upTo: 20, &random), size: Int.random(in: 0...1 << 40, using: &random))
             let sealed = try key.seal(payload, space: space, collection: "app.atdrive.node", rkey: "r")
-            #expect(try key.open(sealed, as: Payload.self, space: space, collection: "app.atdrive.node", rkey: "r") == payload)
+            #expect(
+                try key.open(sealed, as: Payload.self, space: space, collection: "app.atdrive.node", rkey: "r")
+                    == payload)
             var changed = sealed
             changed.sealed = Bytes(Fuzz.mutate(sealed.sealed.data, &random))
             #expect(throws: DriveCryptoError.authenticationFailed) {
@@ -409,7 +423,9 @@ enum Fuzz {
             }
         }
         let other = XRPCClient.spaceURI(authority: "did:plc:other", type: Lexicon.driveSpace, key: "default")
-        #expect(throws: DriveCryptoError.authenticationFailed) { try Keyring(unwrapping: wrapped, with: recoveryKey, space: other) }
+        #expect(throws: DriveCryptoError.authenticationFailed) {
+            try Keyring(unwrapping: wrapped, with: recoveryKey, space: other)
+        }
 
         let linkKey = ShareLink.newKey()
         let record = try ShareLink.record(for: keyring, linkKey: linkKey, space: space)
@@ -418,7 +434,8 @@ enum Fuzz {
             let changed = Fuzz.mutate(sealed, &random)
             let box = try? AES.GCM.SealedBox(combined: changed)
             let opened = box.flatMap {
-                try? AES.GCM.open($0, using: ShareLink.wrappingKey(linkKey), authenticating: KeyWrapping.info(space: space))
+                try? AES.GCM.open(
+                    $0, using: ShareLink.wrappingKey(linkKey), authenticating: KeyWrapping.info(space: space))
             }
             #expect(opened == nil)
         }
@@ -453,10 +470,14 @@ enum Fuzz {
         let chunks = (0..<3).map { index in
             let chunk = keyring.current.encryptChunk(Data("chunk \(index)".utf8))
             return ChunkRef(
-                blob: BlobRef(cid: CID.forBlob(chunk.ciphertext), mimeType: "application/octet-stream", size: chunk.ciphertext.count),
+                blob: BlobRef(
+                    cid: CID.forBlob(chunk.ciphertext), mimeType: "application/octet-stream",
+                    size: chunk.ciphertext.count),
                 id: chunk.id, key: keyring.keys[0].id)
         }
-        var record = NodeRecord(name: "notes.txt", parent: nil, kind: .file, size: 21, sha256: String(repeating: "ab", count: 32), chunks: chunks)
+        var record = NodeRecord(
+            name: "notes.txt", parent: nil, kind: .file, size: 21, sha256: String(repeating: "ab", count: 32),
+            chunks: chunks)
         record.createdAt = "2026-12-01T00:00:00.000Z"
         self.record = record
         stored = try drive.stored(record, id: "3kabc")
@@ -471,7 +492,9 @@ enum Fuzz {
             switch Int.random(in: 0..<4, using: &random) {
             case 0: object[key] = nil
             case 1: object[key] = ParserFuzzTests.json(&random, depth: 2)
-            case 2: object[Fuzz.text("abcdefghijklmnopqrstuvwxyz$", upTo: 8, &random)] = ParserFuzzTests.json(&random, depth: 1)
+            case 2:
+                object[Fuzz.text("abcdefghijklmnopqrstuvwxyz$", upTo: 8, &random)] = ParserFuzzTests.json(
+                    &random, depth: 1)
             default: object[key] = mutate(object[key]!, &random, depth: depth + 1)
             }
             return .object(object)
@@ -565,11 +588,14 @@ enum Fuzz {
             let changed = Self.mutate(value, &random)
             guard let decoded = try? changed.decode(as: DeviceRecord.self) else { continue }
             if let wrapped = decoded.keyring, wrapped != record.keyring {
-                #expect(throws: DriveCryptoError.self) { try Keyring(unwrapping: wrapped, with: device, space: drive.space) }
+                #expect(throws: DriveCryptoError.self) {
+                    try Keyring(unwrapping: wrapped, with: device, space: drive.space)
+                }
             }
             if let member = decoded.member, member != record.member {
                 #expect(throws: DriveCryptoError.self) {
-                    try keyring.open(member, as: RosterEntry.self, space: drive.space, collection: Lexicon.device, rkey: "3kdev")
+                    try keyring.open(
+                        member, as: RosterEntry.self, space: drive.space, collection: Lexicon.device, rkey: "3kdev")
                 }
             }
         }

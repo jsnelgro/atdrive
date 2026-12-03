@@ -594,6 +594,15 @@ extension Drive {
             leftoverKeyRecords: !(records?.devices.isEmpty ?? true) || records?.recoveryStored == true)
     }
 
+    /// Remembers on this device the sharing keys this account verified, by DID
+    /// (`DeviceIdentity.verifiedKeys`).
+    func rememberVerifiedKeys(_ keys: [String: Bytes]) {
+        guard var identity, identity.verifiedKeys[space] ?? [:] != keys else { return }
+        identity.verifiedKeys[space] = keys
+        self.keys.update { $0.identity = identity }
+        saveIdentity?(identity)
+    }
+
     /// The user expects this drive not to be encrypted: `plainDriveCheck` won't ask again on this
     /// device. Needs the device's identity, where it's kept.
     public func confirmPlain() {
