@@ -35,8 +35,25 @@ extension XRPCClient {
         } else {
             return nil
         }
-        guard parts[0].hasPrefix("did:"), !parts[1].isEmpty, !parts[2].isEmpty else { return nil }
+        guard parts[0].hasPrefix("did:"), !parts[1].isEmpty, !parts[2].isEmpty,
+            parts[0].utf8.allSatisfy({ isAddressByte($0) || $0 == UInt8(ascii: "%") }),
+            parts[1].utf8.allSatisfy(isAddressByte), parts[2].utf8.allSatisfy(isAddressByte)
+        else { return nil }
         return (String(parts[0]), String(parts[1]), String(parts[2]))
+    }
+
+    /// What a DID, an NSID and a record key are made of (`A-Z a-z 0-9 . - _ : ~`; a DID can
+    /// also have `%`). Nothing else is taken in a space's address: in particular no zero byte,
+    /// which ends each part of sealing's associated data and key wrapping's `info`, and nothing
+    /// a link could smuggle in percent-encoded.
+    private static func isAddressByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
+            UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "-"), UInt8(ascii: "_"),
+            UInt8(ascii: ":"), UInt8(ascii: "~"):
+            true
+        default: false
+        }
     }
 
     /// A space's address in the PDS's form, for a parameter. Anything that isn't one is sent
