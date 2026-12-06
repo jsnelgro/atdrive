@@ -97,6 +97,12 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     var corruptDownloads = false
     /// Records per listRecords page, to exercise paging.
     var pageSize = 2
+    /// Send a cursor with every page of `listRecords` that isn't empty, the last one too, as
+    /// atproto PDSes do (the reference sends its last record's key): the end of a listing is an
+    /// empty page. Off, a cursor means there's more.
+    var cursorOnEveryPage = false
+    /// The collection each `listRecords` call named (`nil`: every one).
+    private(set) var listedCollections: [String?] = []
     /// The most ops per listRepoOps page (the client's limit applies too), to exercise paging.
     var opsPageSize = 3
     /// Fail the next calls to these methods (e.g. `com.atproto.space.getBlob`) with a 500.
@@ -137,6 +143,10 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     /// How many calls to `method` there have been.
     func count(_ method: String) -> Int { lock.withLock { calls.filter { $0 == method }.count } }
+    /// How many `listRecords` calls named `collection`.
+    func listings(of collection: String) -> Int {
+        lock.withLock { listedCollections.filter { $0 == collection }.count }
+    }
     /// How many blobs were uploaded, and fetched.
     var uploads: Int { count("com.atproto.repo.uploadBlob") }
     var downloads: Int { count("com.atproto.space.getBlob") }
@@ -145,6 +155,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     func resetCounts() {
         lock.withLock {
             calls = []
+            listedCollections = []
             mostAtOnce = 0
         }
     }
@@ -635,6 +646,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             guard spaces[key.space].map({ !$0.deleted }) ?? false else { return error(400, "SpaceNotFound") }
             let cursor = query["cursor"]
             let collection = query["collection"]
+            listedCollections.append(collection)
             let keys = repo.records.keys.sorted().filter { key in
                 (collection.map { key.hasPrefix($0 + "/") } ?? true) && (cursor.map { key > $0 } ?? true)
             }
@@ -648,7 +660,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                     ]
                 }
             ]
-            if keys.count > page.count { output["cursor"] = page.last! }
+            if keys.count > page.count || (cursorOnEveryPage && !page.isEmpty) { output["cursor"] = page.last! }
             return json(output)
 
         case "com.atproto.space.getBlob":

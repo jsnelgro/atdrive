@@ -201,7 +201,7 @@ extension JoinedDrive {
         let owner = XRPCClient.spaceParts(link.space)!.authority
         let client = try await access.credentials(for: link.space).client
         let probe = Drive(client: client, owner: owner, space: link.space)
-        guard let settings = try await probe.settingsRecord() else { throw SpaceAccessProblem.notShared }
+        guard let settings = try await probe.settingsRecord(markers: false) else { throw SpaceAccessProblem.notShared }
         let encrypted = settings.value.flatMap(SealedRecord.init) != nil
         if !encrypted, link.key != nil { throw SharingError.downgraded }
         var keyring: Keyring?
