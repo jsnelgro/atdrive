@@ -20,42 +20,60 @@ public struct VerifiedKey: Codable, Sendable, Equatable {
 }
 
 extension JoinedDrive {
-    static let verificationLabel = "atdrive sharing key verification v1"
-
-    /// The code to compare with `did`: 16 digits from both accounts' sharing keys, the same on
-    /// both sides. Throws `noSharingKey` if they have none.
+    /// The code to compare with `did`: 40 digits from both accounts' DIDs and sharing keys, the
+    /// same on both sides (`PairingCode.verification`). Throws `noSharingKey` if they have none.
     public func verificationCode(with did: String) async throws -> (code: String, theirs: SharingKeyRecord) {
         let mine = try await ensureSharingKey()
         guard let resolver = access?.resolver,
             let theirs = try await SharingKeyRecord.fetch(did, resolver: resolver, transport: home.client.transport),
             let key = theirs.key
         else { throw SharingError.noSharingKey(did) }
-        return (PairingCode.make(for: mine.publicKey, and: key, label: Self.verificationLabel), theirs)
+        return (PairingCode.verification(owner, mine.publicKey, and: did, key), theirs)
     }
 
-    /// Remembers `key` as `did`'s verified sharing key.
+    /// Remembers `key` as `did`'s verified sharing key: in the home drive, for every device, and
+    /// on this one.
     public func markVerified(_ did: String, key: SharingKeyRecord) async throws {
         let value = try home.stored(VerifiedKey(publicKey: key.publicKey.data), collection: Lexicon.contact, rkey: did)
-        let exists = try await verifiedKeys()[did] != nil
+        let exists = try await storedVerifiedKeys()[did] != nil
         try await home.apply([
             exists
                 ? .update(collection: Lexicon.contact, rkey: did, value: value)
                 : .create(collection: Lexicon.contact, rkey: did, value: value)
         ])
+        var remembered = home.identity?.verifiedKeys[home.space] ?? [:]
+        remembered[did] = key.publicKey
+        home.rememberVerifiedKeys(remembered)
     }
 
-    /// The sharing keys this account verified, by DID.
+    /// The sharing keys this account verified, by DID: those in the home drive, and those this
+    /// device has seen there before. The PDS can't forge a record of one on an encrypted drive,
+    /// but it can withhold one; this device then goes by what it saw, so a verified person
+    /// doesn't quietly become unverified (and a key swapped for theirs isn't taken unwarned). A
+    /// record wins over what this device saw: it's how a newer verification reaches it.
     public func verifiedKeys() async throws -> [String: Data] {
-        let page = try await home.client.listRawSpaceRecords(
-            space: home.space, repo: owner, collection: Lexicon.contact)
+        var keys = (home.identity?.verifiedKeys[home.space] ?? [:]).mapValues(\.data)
+        keys.merge(try await storedVerifiedKeys()) { _, stored in stored }
+        home.rememberVerifiedKeys(keys.mapValues(Bytes.init))
+        return keys
+    }
+
+    /// The verified keys as the home drive's records hold them.
+    private func storedVerifiedKeys() async throws -> [String: Data] {
         var keys: [String: Data] = [:]
-        for record in page.records {
-            if let verified = home.read(
-                record.value, as: VerifiedKey.self, collection: Lexicon.contact, rkey: record.rkey)
-            {
-                keys[record.rkey] = verified.publicKey.data
+        var cursor: String?
+        repeat {
+            let page = try await home.client.listRawSpaceRecords(
+                space: home.space, repo: owner, collection: Lexicon.contact, cursor: cursor)
+            for record in page.records {
+                if let verified = home.read(
+                    record.value, as: VerifiedKey.self, collection: Lexicon.contact, rkey: record.rkey)
+                {
+                    keys[record.rkey] = verified.publicKey.data
+                }
             }
-        }
+            cursor = page.records.isEmpty ? nil : page.cursor
+        } while cursor != nil
         return keys
     }
 

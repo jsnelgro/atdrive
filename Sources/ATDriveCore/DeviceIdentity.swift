@@ -22,6 +22,11 @@ public struct DeviceIdentity: Codable, Sendable, Equatable, CustomStringConverti
     /// device first found them plain, or that this device saw its own devices turn encryption off
     /// (`Drive.plainDriveCheck`).
     public var confirmedPlain: [String]
+    /// Sharing keys this account verified (`JoinedDrive.markVerified`), as this device has seen
+    /// them: by home drive (its space's URI), then DID. The home drive keeps them too, sealed so
+    /// the PDS can't forge one, but it can withhold one; this copy stops a verified person from
+    /// quietly turning unverified, and a key swapped for theirs from going through unwarned.
+    public var verifiedKeys: [String: [String: Bytes]]
 
     /// A new device: a new ID and key pair.
     public init(name: String = DeviceName.current) {
@@ -30,6 +35,7 @@ public struct DeviceIdentity: Codable, Sendable, Equatable, CustomStringConverti
         privateKeyData = Bytes(Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
         trust = [:]
         confirmedPlain = []
+        verifiedKeys = [:]
     }
 
     public var privateKey: Curve25519.KeyAgreement.PrivateKey {
@@ -45,7 +51,7 @@ public struct DeviceIdentity: Codable, Sendable, Equatable, CustomStringConverti
     private enum CodingKeys: String, CodingKey {
         case id, name
         case privateKeyData = "privateKey"
-        case trust, confirmedPlain
+        case trust, confirmedPlain, verifiedKeys
     }
 
     public init(from decoder: Decoder) throws {
@@ -61,6 +67,7 @@ public struct DeviceIdentity: Codable, Sendable, Equatable, CustomStringConverti
             trust = [:]
         }
         confirmedPlain = try container.decodeIfPresent([String].self, forKey: .confirmedPlain) ?? []
+        verifiedKeys = try container.decodeIfPresent([String: [String: Bytes]].self, forKey: .verifiedKeys) ?? [:]
         guard (try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: privateKeyData.data)) != nil else {
             throw DecodingError.dataCorruptedError(
                 forKey: .privateKeyData, in: container, debugDescription: "not a Curve25519 private key")

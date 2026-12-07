@@ -217,10 +217,8 @@ public struct DeviceInfo: Sendable, Equatable, Identifiable {
     public var approved: Bool
     public var isThisDevice: Bool
 
-    /// The code to compare with this device's (see `PairingCode`).
-    public func pairingCode(with identity: DeviceIdentity) throws -> String {
-        PairingCode.make(
-            for: identity.publicKey, and: try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKey.data))
+    var key: Curve25519.KeyAgreement.PublicKey {
+        get throws { try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKey.data) }
     }
 }
 
@@ -228,7 +226,8 @@ public struct DeviceInfo: Sendable, Equatable, Identifiable {
 public struct ArrivedKeyring: Sendable, Equatable {
     /// The device that wrapped it, as the roster that keyring opens names it.
     public var sender: RosterEntry
-    /// The pairing code over this device's key and the sender's: what the approving device showed.
+    /// The approval code over the sender's key and this device's (`PairingCode.approval`): what
+    /// the approving device shows once it has approved, if the sender is that device.
     public var code: String
     /// The CID of this device's record, holding it.
     public var cid: String
@@ -598,6 +597,15 @@ extension Drive {
             leftoverKeyRecords: !(records?.devices.isEmpty ?? true) || records?.recoveryStored == true)
     }
 
+    /// Remembers on this device the sharing keys this account verified, by DID
+    /// (`DeviceIdentity.verifiedKeys`).
+    func rememberVerifiedKeys(_ keys: [String: Bytes]) {
+        guard var identity, identity.verifiedKeys[space] ?? [:] != keys else { return }
+        identity.verifiedKeys[space] = keys
+        self.keys.update { $0.identity = identity }
+        saveIdentity?(identity)
+    }
+
     /// The user expects this drive not to be encrypted: `plainDriveCheck` won't ask again on this
     /// device. Needs the device's identity, where it's kept.
     public func confirmPlain() {
@@ -665,7 +673,8 @@ extension Drive {
             let senderKey = try? wrapped.senderKey
         else { throw DriveAccessError.untrustedKeyring(sender: records.name(of: wrapped.sender)) }
         return ArrivedKeyring(
-            sender: sender, code: PairingCode.make(for: me.publicKey, and: senderKey), cid: entry.cid)
+            sender: sender, code: PairingCode.approval(from: senderKey, for: me.publicKey, space: space),
+            cid: entry.cid)
     }
 
     /// Takes a keyring that arrived for this device (`arrivedKeyring`), once the user has
@@ -702,6 +711,27 @@ extension Drive {
         var fresh = me
         fresh.trust[space] = nil
         accept(keyring, as: fresh, settings: settings, deviceRecord: cids[0], settingsRecord: records.settings.cid)
+    }
+
+    // MARK: Pairing codes
+
+    /// The code this device shows while it waits to be approved (`PairingCode.request`). Made
+    /// from its own key alone: nothing the PDS serves goes into it.
+    public var requestCode: String? {
+        identity.map { PairingCode.request(for: $0.publicKey, space: space) }
+    }
+
+    /// The code to compare with what `device` shows while it waits, before approving it: over the
+    /// key this device would wrap the drive's keys for.
+    public func requestCode(for device: DeviceInfo) throws -> String {
+        PairingCode.request(for: try device.key, space: space)
+    }
+
+    /// The code to show once `device` is approved, for it to compare with the code of the
+    /// keyring it got (`ArrivedKeyring.code`).
+    public func approvalCode(for device: DeviceInfo) throws -> String {
+        guard let me = identity else { throw DriveAccessError.notApproved(pending: false) }
+        return PairingCode.approval(from: me.publicKey, for: try device.key, space: space)
     }
 
     // MARK: Devices

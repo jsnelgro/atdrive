@@ -294,12 +294,12 @@ struct MenuContent: View {
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     if let arrived = model.arrived {
-                        Text("“\(arrived.sender.name)” approved this Mac. Its code:")
+                        Text("“\(arrived.sender.name)” approved this Mac, and shows a code now. It should be:")
                             .fixedSize(horizontal: false, vertical: true)
                         Text(arrived.code)
                             .font(.system(.title3, design: .monospaced))
                             .textSelection(.enabled)
-                        Text("Is it the same code “\(arrived.sender.name)” showed? If not, someone swapped in a key.")
+                        Text("Is it the same code “\(arrived.sender.name)” shows? If not, someone swapped in a key.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -315,15 +315,13 @@ struct MenuContent: View {
                         Text("atdrive devices approve \(model.deviceName)")
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
-                        Text("It shows a code. This Mac's code with each of your devices:")
+                        Text("It shows a code. Approve there only if it's this Mac's code:")
                             .font(.caption)
                             .fixedSize(horizontal: false, vertical: true)
-                        ForEach(model.pairingCodes) { line in
-                            HStack {
-                                Text(line.name)
-                                Spacer()
-                                Text(line.code).font(.system(.body, design: .monospaced))
-                            }
+                        if let code = model.requestCode {
+                            Text(code)
+                                .font(.system(.title3, design: .monospaced))
+                                .textSelection(.enabled)
                         }
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
