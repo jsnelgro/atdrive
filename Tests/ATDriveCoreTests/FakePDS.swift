@@ -95,6 +95,15 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     private(set) var calls: [String] = []
     /// Flip a byte in every blob served, to simulate corruption.
     var corruptDownloads = false
+    /// What every blob is served as instead (cut short, emptied, swapped): a PDS that changes
+    /// what it stores, or a transfer that's cut off without an error.
+    var tamperWithBlobs: (@Sendable (Data) -> Data)?
+    /// The biggest record the PDS stores, as JSON: records are capped at 1 MiB (PLAN.md, "Protocol
+    /// notes"). Why long chunk lists continue in `chunks` records.
+    var recordLimit: Int? = 1 << 20
+    /// The biggest blob `uploadBlob` takes: a self-hosted PDS's default, 5 MB (Bluesky's hosted
+    /// alpha allows more). Why chunks are at most 4 MiB.
+    var blobLimit: Int? = 5_000_000
     /// Records per listRecords page, to exercise paging.
     var pageSize = 2
     /// Send a cursor with every page of `listRecords` that isn't empty, the last one too, as
@@ -442,6 +451,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
         case "com.atproto.repo.uploadBlob":
             let data = request.httpBody ?? Data()
+            if let blobLimit, data.count > blobLimit { return error(413, "PayloadTooLarge", "blob too large") }
             let cid = CID.forBlob(data)
             if blobs[cid] == nil || unreferencedSince[cid] != nil { unreferencedSince[cid] = commitCount }
             blobs[cid] = data
@@ -571,6 +581,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
         case "com.atproto.space.putRecord":
             let collection = body["collection"] as? String ?? Lexicon.node
             let rkey = body["rkey"] as! String
+            if isTooBig(body["record"]!) { return error(400, "InvalidRequest", "record too large") }
             if referencesMissingBlob(body["record"]!) { return error(400, "BlobNotFound") }
             let cid = commit([(collection, rkey, body["record"]!)], to: key)
             return json(["uri": "at://\(key.did)/\(collection)/\(rkey)", "cid": cid.first!])
@@ -579,6 +590,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let collection = body["collection"] as! String
             let rkey = body["rkey"] as? String ?? TID.next()
             if records["\(collection)/\(rkey)"] != nil { return error(400, "RecordAlreadyExists") }
+            if isTooBig(body["record"]!) { return error(400, "InvalidRequest", "record too large") }
             if referencesMissingBlob(body["record"]!) { return error(400, "BlobNotFound") }
             let cid = commit([(collection, rkey, body["record"]!)], to: key)
             return json(["uri": "at://\(key.did)/\(collection)/\(rkey)", "cid": cid.first!])
@@ -599,6 +611,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             guard requested.count <= 200 else { return error(400, "InvalidRequest") }
             // A record can't reference a blob the PDS doesn't have (any more).
             for write in requested {
+                if let value = write["value"], isTooBig(value) {
+                    return error(400, "InvalidRequest", "record too large")
+                }
                 if let value = write["value"], referencesMissingBlob(value) { return error(400, "BlobNotFound") }
             }
             for write in requested {
@@ -666,6 +681,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
         case "com.atproto.space.getBlob":
             guard var data = blobs[query["cid"] ?? ""] else { return error(400, "BlobNotFound") }
             if corruptDownloads, !data.isEmpty { data[data.startIndex] ^= 0xFF }
+            if let tamperWithBlobs { data = tamperWithBlobs(data) }
             return (data, response(200))
 
         case "com.atproto.space.getLatestCommit":
@@ -789,6 +805,12 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     /// Whether a blob is stored (it may have been garbage-collected).
     func hasBlob(_ cid: String) -> Bool { lock.withLock { blobs[cid] != nil } }
+
+    /// Whether a record value is over `recordLimit`.
+    private func isTooBig(_ value: Any) -> Bool {
+        guard let recordLimit, let json = try? JSONSerialization.data(withJSONObject: value) else { return false }
+        return json.count > recordLimit
+    }
 
     /// Whether a record value references a blob that isn't stored.
     private func referencesMissingBlob(_ value: Any) -> Bool {

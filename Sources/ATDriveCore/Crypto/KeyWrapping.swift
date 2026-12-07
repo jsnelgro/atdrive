@@ -52,6 +52,9 @@ extension Keyring {
         for device: Curve25519.KeyAgreement.PublicKey, from sender: Curve25519.KeyAgreement.PrivateKey,
         space: String
     ) throws -> WrappedKeyring {
+        guard KeyWrapping.isContributory(device, with: sender) else {
+            throw DriveCryptoError.invalidKey("not a usable device key (a low-order point)")
+        }
         var hpke = try HPKE.Sender(
             recipientKey: device, ciphersuite: KeyWrapping.ciphersuite, info: KeyWrapping.info(space: space),
             authenticatedBy: sender)
@@ -70,6 +73,13 @@ extension Keyring {
     ) throws {
         let plaintext: Data
         do {
+            // A low-order sender and ephemeral key would make every secret in the wrap known.
+            guard
+                KeyWrapping.isContributory(try wrapped.senderKey, with: device),
+                KeyWrapping.isContributory(
+                    try Curve25519.KeyAgreement.PublicKey(rawRepresentation: wrapped.encapsulatedKey.data), with: device
+                )
+            else { throw DriveCryptoError.authenticationFailed }
             var hpke = try HPKE.Recipient(
                 privateKey: device, ciphersuite: KeyWrapping.ciphersuite, info: KeyWrapping.info(space: space),
                 encapsulatedKey: wrapped.encapsulatedKey.data, authenticatedBy: try wrapped.senderKey)
@@ -131,6 +141,17 @@ enum KeyWrapping {
     /// no ChaCha, and a browser should be able to be a device with nothing but WebCrypto.
     static var ciphersuite: HPKE.Ciphersuite {
         HPKE.Ciphersuite(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_256)
+    }
+
+    /// Whether X25519 of `key` with `privateKey` is anything but all zeros, which it is exactly
+    /// when `key` is a low-order point (or an encoding of one), whatever the private key. RFC 9180
+    /// (7.1.4) and RFC 7748 (6.1) require refusing those, and swift-crypto's HPKE doesn't: with a
+    /// low-order sender and ephemeral key, whoever made the wrap needs no private key at all.
+    static func isContributory(
+        _ key: Curve25519.KeyAgreement.PublicKey, with privateKey: Curve25519.KeyAgreement.PrivateKey
+    ) -> Bool {
+        guard let secret = try? privateKey.sharedSecretFromKeyAgreement(with: key) else { return false }
+        return secret.withUnsafeBytes { $0.contains { $0 != 0 } }
     }
 
     /// HPKE's `info`, and the recovery wrap's associated data: what's wrapped, in which format,
