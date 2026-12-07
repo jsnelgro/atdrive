@@ -189,3 +189,57 @@ public struct FinderFolderRecord: Codable, Sendable, Equatable {
         try? FileManager.default.removeItem(at: file(in: container))
     }
 }
+
+/// What `atdrive sync` does on a Mac: sync a folder, as on Linux, unless the ATDrive app keeps
+/// the drive in Finder there. Then Finder does the syncing, alone (two copies of one drive on one
+/// Mac only send each other's changes round), and `sync.folder` is a link to its folder
+/// (`FinderLink`): the `atdrive` inside the app makes or mends it; another `atdrive` says so.
+public enum FinderMode: Sendable, Equatable {
+    /// No Finder folder: sync, as on Linux.
+    case folderSync
+    /// Make `sync.folder` a link to this Finder folder (the `atdrive` inside the app).
+    case link(finder: String)
+    /// The app keeps the drive in this Finder folder, and this `atdrive` isn't the app's.
+    case refuse(finder: String)
+
+    /// `record`: what the app recorded (`FinderFolderRecord`), which only the `atdrive` inside
+    /// it can read (`insideApp`). Without one, ATDrive Finder folders in `home` say the app is
+    /// there; the `atdrive` inside the app uses one only if it's the only one.
+    public static func decide(record: FinderFolderRecord?, insideApp: Bool, home: String) -> FinderMode {
+        let folders = finderFolders(home: home)
+        if insideApp {
+            if let record { return .link(finder: record.path) }
+            return folders.count == 1 ? .link(finder: folders[0]) : .folderSync
+        }
+        return folders.first.map { .refuse(finder: $0) } ?? .folderSync
+    }
+
+    /// The ATDrive Finder folders in `home` (`~/Library/CloudStorage/ATDrive-…`), sorted.
+    public static func finderFolders(home: String) -> [String] {
+        let cloud = "\(home)/Library/CloudStorage"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: cloud)) ?? []
+        return names.map { "\(cloud)/\($0)" }.filter { FinderLink.isFinderFolder($0) && LocalFS.isFolder($0) }.sorted()
+    }
+}
+
+/// Why `atdrive sync` won't, on a Mac where the app keeps the drive in Finder.
+public enum FinderModeError: Error, Sendable, Equatable, CustomStringConvertible {
+    /// This `atdrive` isn't the one inside the app.
+    case appKeepsIt(finder: String)
+    /// Something of the user's is where the link goes.
+    case blocked(folder: String, FinderLink.Existing)
+
+    public var description: String {
+        switch self {
+        case .appKeepsIt(let finder):
+            "The ATDrive app keeps your drive in sync on this Mac, in Finder (\(finder)), and links ~/atdrive "
+                + "to it: atdrive sync won't keep a second copy beside it. Use the folder as it is, or the "
+                + "atdrive command inside the app (ATDrive's menu > Install Command-Line Tool…), which "
+                + "mends the link. To sync with this command instead, sign out in the ATDrive app first"
+        case .blocked(let folder, let existing):
+            "\(folder) is \(existing == .other ? "a file" : existing == .folder ? "a folder" : "a link") of yours, "
+                + "so atdrive sync didn't put a link to your drive there. Move it, or set sync.folder in "
+                + "~/.config/atdrive/config.toml to another place"
+        }
+    }
+}

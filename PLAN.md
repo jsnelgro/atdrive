@@ -150,7 +150,9 @@ moved).
   Finder folder, which the app keeps (`FinderLink`; mended when the Finder folder's name changes,
   removed at sign-out). It replaces only its own links. A folder `atdrive sync` kept there is
   synced once more (`FinderLink.retire`; not while another sync holds its lock) and moved to the
-  Trash, with what only it had (ignored, unsyncable) listed. Files changed in the last
+  Trash, with what only it had (ignored, unsyncable) listed. `atdrive sync` there (`FinderMode`):
+  the `atdrive` inside the app makes or mends the link (any `sync.folder`, which the sandboxed app
+  can't reach) and exits; any other `atdrive` refuses while an ATDrive Finder folder exists. Files changed in the last
   couple of seconds wait (they may still be being written).
 
 ## Conflict rules

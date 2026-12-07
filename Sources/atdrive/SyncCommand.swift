@@ -17,7 +17,7 @@ struct Sync: AsyncParsableCommand {
 
             What's ignored is left alone: neither uploaded nor downloaded, and never deleted on either side. A .atdriveignore in any folder works exactly like a .gitignore, and .gitignore files count too (unless ignore.respect_gitignore = false in config.toml). ignore.patterns in config.toml is like a .atdriveignore at the top of the folder; by default it lists what file browsers and editors leave around (`atdrive config` shows it). `atdrive dev list-ignored` lists what's ignored, and `atdrive dev delete-ignored` deletes it.
 
-            On a Mac it won't sync a folder another sync app keeps (in ~/Library/CloudStorage, or iCloud Drive). That includes ATDrive's own Finder folder, which Finder already keeps in sync.
+            On a Mac with the ATDrive app signed in, the app keeps your drive in sync in Finder, and ~/atdrive (sync.folder) is a link to its folder. There, atdrive sync (the one inside the app) only makes or mends that link, and another atdrive won't sync a second copy beside it. Elsewhere on a Mac, it won't sync a folder another sync app keeps (in ~/Library/CloudStorage, or iCloud Drive).
 
             A folder that already has files in it is merged with the drive: matching files and folders are paired up, and nothing is deleted. A file edited in both places keeps the drive's version under its name, and yours is saved next to it as "name (conflicted copy <date>)".
             """
@@ -62,6 +62,18 @@ struct Sync: AsyncParsableCommand {
         do { settings = try config.load() } catch let error as ConfigError { throw Self.fatal(error) }
         ConfigWarning.ifNotTheMacApps(config)
         let url = named ?? URL(fileURLWithPath: settings.syncFolderPath())
+        #if os(macOS)
+            // Where the app keeps the drive in Finder, Finder syncs it, and this only links to it.
+            let container = SecretStorage.enclosingAppContainer()
+            switch FinderMode.decide(
+                record: container.flatMap { FinderFolderRecord.load(container: $0) }, insideApp: container != nil,
+                home: FileManager.default.homeDirectoryForCurrentUser.path)
+            {
+            case .folderSync: break
+            case .link(let finder): return try await Self.link(url.standardizedFileURL.path, to: finder, settings)
+            case .refuse(let finder): throw Self.fatal(FinderModeError.appKeepsIt(finder: finder))
+            }
+        #endif
         var checkEvery: Int { interval ?? settings.syncInterval }
         var configProblem: String?
         func reloadConfig() {
@@ -173,6 +185,40 @@ struct Sync: AsyncParsableCommand {
             }
         }
     }
+
+    #if os(macOS)
+        /// The `atdrive` inside the app, where the app keeps the drive in Finder: makes `folder` a
+        /// link to the Finder folder, or mends it (the app can only reach `~/atdrive`). A folder
+        /// this command kept in sync there is synced one last time and moved to the Trash first,
+        /// as the app does.
+        private static func link(_ folder: String, to finder: String, _ settings: LocalConfig) async throws {
+            if FinderLink.existing(at: folder) == .syncedFolder {
+                SyncLog.write(
+                    "\(folder) was synced by atdrive sync: syncing it one last time, then moving it to the Trash.")
+                let context = try await Context.load()
+                let retired: FinderLink.Retired
+                do {
+                    retired = try await FinderLink.retire(folder, drive: context.joined, ignore: settings.ignore) {
+                        try FileManager.default.trashItem(at: URL(fileURLWithPath: $0), resultingItemURL: nil)
+                    }
+                } catch let error as SyncError {
+                    throw fatal(error)  // another atdrive sync is syncing it: stop that first
+                }
+                if !retired.onlyHere.isEmpty {
+                    SyncLog.write("Only it had these (ignored, or not synced); they're in the Trash with it:")
+                    for path in retired.onlyHere { SyncLog.write("  \(path)") }
+                }
+            }
+            switch try FinderLink.link(folder, to: finder) {
+            case .linked: SyncLog.write("\(folder) is a link to your drive's Finder folder now (\(finder)).")
+            case .alreadyLinked: SyncLog.write("\(folder) is a link to your drive's Finder folder (\(finder)).")
+            case .blocked(let existing): throw fatal(FinderModeError.blocked(folder: folder, existing))
+            }
+            SyncLog.write(
+                "The ATDrive app keeps your drive in sync on this Mac (files download when they're opened): "
+                    + "there's nothing more for atdrive sync to do.")
+        }
+    #endif
 
     private static func fatal(_ error: any Error) -> ExitCode {
         SyncLog.write("Error: \(error)", toStandardError: true)
