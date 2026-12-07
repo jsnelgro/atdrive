@@ -467,6 +467,29 @@ import Testing
         #expect(try await laptop.settingsRecord()?.cid == after.cid)
     }
 
+    /// Opening the drive (every command does, for each space in it) reads the settings, not the
+    /// markers beside them: it stops listing once it has the settings record, so the markers
+    /// cost it no request, even from a PDS that sends a cursor with every page. A change to the
+    /// settings still reads every page, and replaces the marker.
+    @Test func openingTheDriveReadsTheSettingsInOneRequest() async throws {
+        try await laptop.rotateKeys(recoveryKey: recoveryKey)
+        pds.cursorOnEveryPage = true
+        #expect(pds.keys(in: Lexicon.settings).count == 2)  // the settings and a marker: one page
+
+        pds.resetCounts()
+        let again = pds.unopened("laptop", identity: laptop.identity)
+        let mode = try await again.open()
+        #expect(mode == .encrypted && again.keyring == laptop.keyring)
+        #expect(pds.listings(of: Lexicon.settings) == 1)
+        let read = try #require(try await laptop.settingsRecord(markers: false))
+        #expect(read.markers == nil)
+
+        try await laptop.rotateKeys(recoveryKey: recoveryKey)
+        let generation = try #require(try await laptop.settings()).generation
+        let after = try #require(try await laptop.settingsRecord())
+        #expect(after.markers == [SettingsRecord.marker(generation)])
+    }
+
     @Test func droppingHistoryLeavesTheDriveAsItIs() async throws {
         let first = try await laptop.upload(try file("one"), as: "a.txt", in: nil)
         let node = try await laptop.upload(try file("two"), as: "a.txt", in: nil, replacing: first)

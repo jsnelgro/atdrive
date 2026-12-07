@@ -349,12 +349,18 @@ public final class Drive: Sendable {
     /// The drive's settings, or `nil` if it has none (it doesn't exist) or they can't be read
     /// here (see `readSettings`).
     public func settings() async throws -> DriveSettings? {
-        try await settingsRecord().flatMap { readSettings($0.value) }
+        try await settingsRecord(markers: false).flatMap { readSettings($0.value) }
     }
 
     /// The settings record as stored, or `nil` if there's none: no settings means no drive
     /// (creating one writes them first).
-    func settingsRecord() async throws -> SettingsRecord? {
+    ///
+    /// `markers`: whether to read the markers beside it too, which changing the settings needs
+    /// (`applyChangingSettings`). That takes every page of the collection, and a PDS sends a
+    /// cursor with every page that isn't empty, so it's one more request than finding the
+    /// settings record, on every command and every shared folder. Just reading the settings
+    /// (opening the drive) stops once it has the record.
+    func settingsRecord(markers readMarkers: Bool = true) async throws -> SettingsRecord? {
         var found: (cid: String, value: JSONValue?)?
         var markers: [String] = []
         var cursor: String?
@@ -373,9 +379,10 @@ public final class Drive: Sendable {
                     markers.append(record.rkey)
                 }
             }
+            if !readMarkers, found != nil { break }
             cursor = page.records.isEmpty ? nil : page.cursor
         } while cursor != nil
-        return found.map { SettingsRecord(cid: $0.cid, value: $0.value, markers: markers.sorted()) }
+        return found.map { SettingsRecord(cid: $0.cid, value: $0.value, markers: readMarkers ? markers.sorted() : nil) }
     }
 
     /// Writes `writes`, which change the settings record to `generation`, as one transaction
@@ -398,7 +405,10 @@ public final class Drive: Sendable {
             .create(
                 collection: Lexicon.settings, rkey: SettingsRecord.marker(generation),
                 value: .object(["$type": .string(Lexicon.settings)])))
-        all += read.markers.map { .delete(collection: Lexicon.settings, rkey: $0) }
+        guard let markers = read.markers else {
+            preconditionFailure("changing the settings needs them read with their markers")
+        }
+        all += markers.map { .delete(collection: Lexicon.settings, rkey: $0) }
         do {
             return try await apply(all)
         } catch let error as XRPCError where Self.isRace(error) {

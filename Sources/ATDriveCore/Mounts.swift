@@ -571,7 +571,7 @@ public final class JoinedDrive: Sendable {
             client = home.client
         }
         let probe = Drive(client: client, owner: info.owner, space: info.space)
-        guard let settings = try await probe.settingsRecord() else {
+        guard let settings = try await probe.settingsRecord(markers: false) else {
             throw XRPCError(
                 method: "com.atproto.space.listRecords", status: 400, body: Data(#"{"error":"SpaceNotFound"}"#.utf8))
         }
