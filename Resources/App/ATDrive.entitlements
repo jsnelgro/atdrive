@@ -19,6 +19,11 @@
 	<array>
 		<string>/.config</string>
 		<string>/.config/atdrive/</string>
+		<!-- ~/atdrive (sync.folder's default): a link to the drive's Finder folder, so it's at a
+		     short path in Terminal. A folder `atdrive sync` kept there is synced once more and
+		     moved to the Trash first, so its contents too. -->
+		<string>/atdrive</string>
+		<string>/atdrive/</string>
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>

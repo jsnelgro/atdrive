@@ -59,6 +59,12 @@ final class AppModel {
     /// Shares waiting for the account to accept or decline them, for the menu.
     let pending = PendingSharesModel()
 
+    /// What's become of the synced folder (`sync.folder`, `~/atdrive` unless set), the drive's
+    /// place in Terminal, when it isn't simply a link to the Finder folder (`keepFolderLinked`).
+    private(set) var folderNote: String?
+    /// Where the link was last made, to take it away if `sync.folder` moves.
+    @ObservationIgnored private var linkedFolder: String?
+
     /// This Mac's settings, from `~/.config/atdrive/config.toml` (the CLI's too): read again
     /// before each check for changes, so an edit to the file takes effect without a restart.
     private(set) var config = LocalConfig()
@@ -96,6 +102,7 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled else { return }
                 await self?.syncNow()
+                await self?.keepFolderLinked()
                 await self?.pruneIfDue()
             }
         }
@@ -196,6 +203,11 @@ final class AppModel {
         joined = nil
         driveMode = nil
         lastChecked = nil
+        // The link would point at nothing once the drive leaves Finder.
+        FinderLink.remove(linkedFolder ?? syncFolder)
+        linkedFolder = nil
+        folderNote = nil
+        if let container = AppGroup.containerURL { FinderFolderRecord.delete(container: container) }
         do {
             // Keeps a copy of any edits that hadn't finished uploading.
             if let preserved = try await NSFileProviderManager.remove(
@@ -374,6 +386,7 @@ final class AppModel {
         driveMode = drive?.mode
         state = .signedIn(handle: handle)
         await addToFinder(handle: handle)
+        await keepFolderLinked()
         await prepareSharing()
     }
 
@@ -502,6 +515,106 @@ final class AppModel {
             if removed > 0 { await syncNow() }
         } catch {
             logger.error("pruning failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: The drive in Terminal
+
+    /// The synced folder (`sync.folder` in config.toml), as a path.
+    var syncFolder: String { config.syncFolderPath(home: UserConfig.home.path) }
+
+    /// `syncFolder` as people write it: `~/atdrive`.
+    var syncFolderDisplay: String {
+        let home = UserConfig.home.path
+        let path = syncFolder
+        return path == home ? "~" : path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
+    /// Makes the synced folder (`~/atdrive` unless config.toml says otherwise) a link to the drive's
+    /// Finder folder, so the drive is at a short path in Terminal; Finder does the syncing. Mends
+    /// it when the Finder folder's name changes, and moves it when `sync.folder` does. A folder
+    /// `atdrive sync` kept in sync there is synced one last time and moved to the Trash (never
+    /// deleted); anything else there is left alone, and said so (`folderNote`). Also tells the
+    /// `atdrive` inside the app where the Finder folder is (`FinderFolderRecord`).
+    func keepFolderLinked() async {
+        guard case .signedIn = state, let manager = DriveDomain.manager else { return }
+        let finder: URL
+        do {
+            finder = try await manager.getUserVisibleURL(for: .rootContainer)
+        } catch {
+            logger.error("finding the Finder folder failed: \(String(describing: error), privacy: .public)")
+            return
+        }
+        if let container = AppGroup.containerURL, let account = drive?.owner {
+            let record = FinderFolderRecord(account: account, path: finder.path)
+            if FinderFolderRecord.load(container: container) != record { try? record.save(container: container) }
+        }
+        let path = syncFolder
+        let shown = syncFolderDisplay
+        if let linkedFolder, linkedFolder != path { FinderLink.remove(linkedFolder) }
+        var note: String?
+        if FinderLink.existing(at: path) == .syncedFolder {
+            guard let joined = await joinedDrive() else { return }
+            do {
+                let retired = try await FinderLink.retire(path, drive: joined, ignore: config.ignore) {
+                    try await Self.moveToTrash($0)
+                }
+                note = Self.describe(retired, shown: shown)
+            } catch SyncError.alreadyRunning {
+                setFolderNote(
+                    "atdrive sync is syncing \(shown). Finder keeps your drive in sync now: stop atdrive sync "
+                        + "(Ctrl-C, or `atdrive sync --uninstall`), and ATDrive puts a link to it at \(shown).")
+                return
+            } catch {
+                setFolderNote("Couldn't move \(shown) aside for the link to your drive yet (\(error)). Trying again.")
+                return
+            }
+        }
+        do {
+            switch try FinderLink.link(path, to: finder.path) {
+            case .linked, .alreadyLinked:
+                linkedFolder = path
+            case .blocked(let existing):
+                let what = existing == .other ? "a file" : existing == .folder ? "a folder of yours" : "a link of yours"
+                note =
+                    "\(shown) is \(what), so ATDrive didn't put a link to your drive there. Move it, or set "
+                    + "sync.folder in ~/.config/atdrive/config.toml to another place."
+            }
+        } catch {
+            // Most likely outside what the app may touch (~/atdrive): the atdrive command can.
+            note =
+                "Couldn't put a link to your drive at \(shown) (\(error.localizedDescription)). Run `atdrive sync` "
+                + "in Terminal (with the atdrive command inside ATDrive) to make it."
+        }
+        setFolderNote(note)
+    }
+
+    /// Shows it in Settings, and in the menu when it's news.
+    private func setFolderNote(_ note: String?) {
+        guard note != folderNote else { return }
+        folderNote = note
+        if let note { message = note }
+    }
+
+    private static func describe(_ retired: FinderLink.Retired, shown: String) -> String {
+        var text =
+            "Finder keeps your drive in sync now, and \(shown) is a link to it. The folder atdrive sync kept "
+            + "there is in the Trash\(retired.synced ? ", after a last sync" : " (it was another account's)")."
+        if !retired.onlyHere.isEmpty {
+            let some = retired.onlyHere.prefix(5).joined(separator: ", ")
+            let more = retired.onlyHere.count > 5 ? " and \(retired.onlyHere.count - 5) more" : ""
+            text += " Only it had \(some)\(more) (ignored, or not synced): they're in the Trash with it."
+        }
+        return text
+    }
+
+    /// Through Finder, so it can be put back; never deleted.
+    private static func moveToTrash(_ path: String) async throws {
+        let url = URL(fileURLWithPath: path)
+        do {
+            _ = try await NSWorkspace.shared.recycle([url])
+        } catch {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
     }
 

@@ -194,6 +194,21 @@ to put one back, and **Trash…** in the menu shows what was deleted (see
 [History and trash](#history-and-trash)). Changes made in two places at once are settled the same way as in a synced folder (see
 [Conflicts](#conflicts)): no edit is lost.
 
+**In Terminal, your drive is at `~/atdrive`:** a link the app keeps to the drive's Finder folder
+(macOS puts that at `~/Library/CloudStorage/ATDrive-<handle>`, and the name changes if you sign in
+under another handle). Finder does all the syncing, and files download when something opens them,
+as in Finder: `grep -r` or an editor indexing the folder downloads what it reads.
+
+- `sync.folder` in config.toml puts the link elsewhere. The app can only make the link at
+  `~/atdrive`; for another place, run `atdrive sync` once (the `atdrive` inside the app).
+- Nothing of yours is replaced. If `~/atdrive` is a folder or file of yours, or a link to somewhere
+  else, the app leaves it and says so in **Settings…**.
+- A folder `atdrive sync` kept in sync at `~/atdrive` (from before the app) is synced one last
+  time, then moved to the Trash, and the link takes its place. Settings lists what only it had
+  (ignored files, say): it's in the Trash with it. If `atdrive sync` is still running, the app
+  waits for you to stop it.
+- Signing out takes the link away.
+
 `scripts/build-app.sh` builds the app without installing it. The top of the script lists its
 signing options.
 
@@ -252,7 +267,7 @@ within 30 seconds.
   ATDrive's Finder folder it would loop. Finder already keeps that folder in sync.
 
 The folder holds a full copy of the drive. On a Mac, use the app instead: Finder downloads files
-only when you open them.
+only when you open them, and `~/atdrive` is a link to its folder (see [The Mac app](#the-mac-app-finder)).
 
 ## The command line (macOS and Linux)
 
