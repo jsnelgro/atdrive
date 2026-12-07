@@ -116,6 +116,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 let isFolder = type.conforms(to: .directory)
 
+                // A synced folder's own files (`atdrive sync`'s state, downloads in progress), if
+                // one is made in here: uploading them would loop (see `CloudFolders`, which keeps
+                // `atdrive sync` out of this folder). They stay on this Mac only.
+                if SyncIgnore.isIgnored(name, atTop: parent == nil) {
+                    logger.notice("a synced folder's own file, so kept on this Mac only")
+                    return completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
+                }
+
                 // Ignored (.atdriveignore, .gitignore, config.toml): it stays on this Mac only,
                 // and so does anything put in it. Things already in the drive aren't affected.
                 if try await index.isIgnored(name, isFolder: isFolder, in: parent, tree: tree) {

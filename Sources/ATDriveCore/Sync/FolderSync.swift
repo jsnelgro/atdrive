@@ -67,12 +67,21 @@ public final class FolderSync {
     }
 
     /// Opens a folder for syncing with the drive, creating it if needed. Throws if it's synced
-    /// with another account's drive or another `atdrive sync` is already syncing it.
+    /// with another account's drive or another `atdrive sync` is already syncing it, and on a Mac
+    /// if another sync app keeps it (`CloudFolders`): ATDrive's own Finder folder included.
     public init(
         folder url: URL, drive: JoinedDrive, settle: TimeInterval = 2, ignore: IgnoreSettings = IgnoreSettings(),
         log: @escaping @Sendable (SyncEvent) -> Void = { _ in }
     ) throws {
         let path = url.standardizedFileURL.path
+        #if os(macOS)
+            // Before anything is created: a folder made in ATDrive's Finder folder is uploaded.
+            if let problem = CloudFolders.problem(
+                syncing: path, home: FileManager.default.homeDirectoryForCurrentUser.path)
+            {
+                throw problem
+            }
+        #endif
         if !LocalFS.exists(path) {
             try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
         }

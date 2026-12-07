@@ -243,6 +243,10 @@ within 30 seconds.
 - **Safety:** the sync keeps its own state in `~/atdrive/.atdrive`. If the folder disappears (say,
   a disk that's no longer mounted), syncing stops rather than deleting things from the drive.
   Deleting `.atdrive` starts over with a merge.
+- **Not in another sync app's folder:** on a Mac, `atdrive sync` refuses a folder in
+  `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive, and ATDrive's own Finder folder) or
+  iCloud Drive. Two sync apps on one folder keep sending each other's changes round, and in
+  ATDrive's Finder folder it would loop. Finder already keeps that folder in sync.
 
 The folder holds a full copy of the drive. On a Mac, use the app instead: Finder downloads files
 only when you open them.
