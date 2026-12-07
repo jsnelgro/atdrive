@@ -217,6 +217,59 @@ import Testing
         #expect(try await owner.members(of: mount).map(\.did) == [carolDID])
     }
 
+    /// A credential outlives a member's removal (the PDS doesn't revoke it), so a share asks its
+    /// host again before taking in anything new: once per change, not on every update.
+    @Test func aShareAsksItsHostAgainOnlyWhenSomethingChanged() async throws {
+        let mount = try await sharedPhotos()
+        try await owner.addMembers([bobDID], to: mount)
+        _ = try await bob.add(ShareLinkAddress(space: mount.record.mount!.space))
+        let first = try await bob.update(nil)
+        let asked = pds.count("com.atproto.space.authorizeSpaceSync")
+        let same = try await bob.update(first)
+        #expect(pds.count("com.atproto.space.authorizeSpaceSync") == asked, "nothing new: not asked")
+
+        _ = try await owner.upload(try file("new"), as: "new.txt", in: mount.id)
+        let changed = try await bob.update(same)
+        #expect(pds.count("com.atproto.space.authorizeSpaceSync") == asked + 1)
+        #expect(changed.mounts.values.first?.problem == nil)
+        #expect(try await contents(bob, "/photos/new.txt") == "new")
+
+        // Removed, with the credential still good: what's new isn't taken.
+        try await owner.removeMembers([bobDID], from: mount)
+        _ = try await owner.upload(try file("later"), as: "later.txt", in: mount.id)
+        let removed = try await bob.update(changed)
+        #expect(removed.mounts.values.first?.problem == .access(.notShared))
+        #expect(removed.tree.nodes.values.contains { $0.name == "new.txt" }, "what it had is held")
+        #expect(!removed.tree.nodes.values.contains { $0.name == "later.txt" })
+    }
+
+    /// Ending sharing takes every member and link record away, however many pages they fill (the
+    /// fake serves two a page), listing their keys only.
+    @Test func stoppingSharingTakesEveryShareRecordAway() async throws {
+        let mount = try await sharedPhotos()
+        try await owner.addMembers([bobDID, carolDID], to: mount)
+        _ = try await owner.turnLinkOn(mount)
+        let info = try #require(mount.record.mount)
+        let client = pds.client()
+        var before = 0
+        for collection in [Lexicon.member, Lexicon.link] {
+            before += try await client.listSpaceRecordKeys(
+                space: info.space, repo: FakePDS.defaultDID, collection: collection
+            ).count
+        }
+        // An encrypted share's keys are wrapped for each member and the link: three records.
+        if TestMode.encrypted { #expect(before == 3) }
+        pds.resetCounts()
+
+        try await owner.stopSharing(info)
+        for collection in [Lexicon.member, Lexicon.link] {
+            let left = try await client.listSpaceRecordKeys(
+                space: info.space, repo: FakePDS.defaultDID, collection: collection)
+            #expect(left.isEmpty, "\(collection)")
+        }
+        if TestMode.encrypted { #expect(pds.valuesLeftOut > before) }
+    }
+
     @Test func anEncryptedShareToAPlainDriveWarnsAndWorks() async throws {
         guard TestMode.encrypted else { return }
         let mount = try await sharedPhotos()

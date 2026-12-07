@@ -147,7 +147,8 @@ public final class XRPCClient: Sendable {
             if (200..<300).contains(response.statusCode) {
                 if let mac, let credentials, let repo = params["repo"] ?? nil {
                     do {
-                        try Self.verifyMAC(data, response: response, request: mac, repo: repo, space: credentials.space)
+                        try Self.verifyMAC(
+                            data, of: method, response: response, request: mac, repo: repo, space: credentials.space)
                     } catch let error as SpaceAuthError where !refreshedKEM {
                         // Its host's KEM key may have changed (a migration): look it up again, once.
                         refreshedKEM = true
@@ -200,14 +201,22 @@ public final class XRPCClient: Sendable {
     }
 
     /// Checks the MAC on a response that carries a commit (`SpaceMAC`). A response without a
-    /// commit (a page of the change feed short of its head) has nothing to check.
+    /// commit (a page of the change feed short of its head) has nothing to check. A whole repo
+    /// (`getRepo`, a STAR archive) carries it as its metadata, and must.
     private static func verifyMAC(
-        _ data: Data, response: HTTPURLResponse, request: SpaceMAC.Request, repo: String, space: String
-    )
-        throws
-    {
+        _ data: Data, of method: String, response: HTTPURLResponse, request: SpaceMAC.Request, repo: String,
+        space: String
+    ) throws {
         struct Output: Decodable { var commit: RepoCommit? }
-        guard let commit = (try? JSONDecoder().decode(Output.self, from: data))?.commit else { return }
+        let commit: RepoCommit
+        if method == "com.atproto.space.getRepo" {
+            do { commit = try RepoArchive.commit(of: data) } catch {
+                throw ATDriveError.unexpectedResponse("\(method): \(error)")
+            }
+        } else {
+            guard let found = (try? JSONDecoder().decode(Output.self, from: data))?.commit else { return }
+            commit = found
+        }
         try SpaceMAC.verify(commit, headers: { response.header($0) }, request: request, repo: repo, space: space)
     }
 

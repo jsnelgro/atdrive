@@ -26,13 +26,16 @@ import Testing
             record: try drive.stored(record, id: id))
     }
 
+    /// Requests that list records: pages of a listing, or a whole repo.
     func listings(since index: Int) -> Int {
-        pds.calls[index...].filter { $0 == "com.atproto.space.listRecords" }.count
+        pds.calls[index...].filter { $0 == "com.atproto.space.listRecords" || $0 == "com.atproto.space.getRepo" }.count
     }
 
-    /// Whole-drive listings (however many pages each), by the commit each starts from.
+    /// Whole-drive listings: a whole repo at once, or one listed page by page (counted by the
+    /// commit it starts from).
     func fullListings(since index: Int) -> Int {
-        pds.calls[index...].filter { $0 == "com.atproto.space.getLatestCommit" }.count
+        pds.calls[index...].filter { $0 == "com.atproto.space.getRepo" || $0 == "com.atproto.space.getLatestCommit" }
+            .count
     }
 
     /// The snapshot saved and loaded again, as after a restart.
@@ -292,6 +295,33 @@ import Testing
     }
 
     // MARK: The exact check
+
+    @Test func theWholeDriveComesInOneRequest() async throws {
+        try await put("3aaaaaaaaaaa2", "folder", folder: true)
+        try await put("3aaaaaaaaaaa3", "a.txt", in: "3aaaaaaaaaaa2")
+        var calls = pds.calls.count
+        let read = try await drive.listEverything()
+        #expect(Array(pds.calls[calls...]) == ["com.atproto.space.getRepo"])
+        #expect(read.verified && read.mismatch == nil)
+        #expect(read.tree.nodes["3aaaaaaaaaaa3"]?.name == "a.txt")
+
+        // A host without it is listed page by page, to the same snapshot.
+        pds.servesWholeRepos = false
+        calls = pds.calls.count
+        let listed = try await drive.listEverything()
+        #expect(pds.calls[calls...].contains("com.atproto.space.listRecords"))
+        #expect(listed.verified && listed.revision == read.revision)
+        #expect(listed.tree.nodes.mapValues(\.name) == read.tree.nodes.mapValues(\.name))
+        #expect(listed.repo == read.repo)
+    }
+
+    @Test func aWholeDriveThatDoesntMatchItsCommitIsntTrusted() async throws {
+        try await put("3aaaaaaaaaaa2", "folder", folder: true)
+        pds.tamperWithArchives = true
+        let snapshot = try await drive.update(nil)
+        #expect(!snapshot.verified && snapshot.mismatch != nil)
+        #expect(snapshot.needsFullListing(at: Date().addingTimeInterval(DriveSnapshot.fullListingInterval)))
+    }
 
     @Test func theCheckPassesAfterAListingAndAfterOps() async throws {
         try await put("3aaaaaaaaaaa2", "folder", folder: true)

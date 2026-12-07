@@ -102,6 +102,11 @@ import Testing
         try #require(try await other.tree().locate(DrivePath(path)))
     }
 
+    /// Whether the whole drive was read (at once, or page by page) since `calls`.
+    func listedEverything(since calls: Int) -> Bool {
+        pds.calls[calls...].contains { $0 == "com.atproto.space.getRepo" || $0 == "com.atproto.space.listRecords" }
+    }
+
     /// The end state of every scenario: the folder matches the drive, contents included, and
     /// syncing again changes nothing.
     func expectSettled(_ sync: FolderSync, sourceLocation: SourceLocation = #_sourceLocation) async throws {
@@ -113,8 +118,10 @@ import Testing
         let calls = pds.calls.count
         #expect(try await sync.sync().changes == 0, sourceLocation: sourceLocation)
         let writes = pds.calls[calls...].filter {
-            !["com.atproto.space.getLatestCommit", "com.atproto.space.listRecords", "com.atproto.space.listRepoOps"]
-                .contains($0)
+            ![
+                "com.atproto.space.getLatestCommit", "com.atproto.space.getRepo", "com.atproto.space.listRecords",
+                "com.atproto.space.listRepoOps",
+            ].contains($0)
         }
         #expect(writes.isEmpty, "\(writes)", sourceLocation: sourceLocation)
         #expect(try localFiles() == files, sourceLocation: sourceLocation)
@@ -610,7 +617,7 @@ import Testing
         try await put("/c.txt", "sea")
         let calls = pds.calls.count
         try await sync.sync()
-        #expect(!pds.calls[calls...].contains("com.atproto.space.listRecords"))
+        #expect(!listedEverything(since: calls))
         #expect(try localFiles() == ["a.txt", "c.txt", "docs/"])
         #expect(read("a.txt") == "one, edited")
         try await expectSettled(sync)
@@ -627,7 +634,7 @@ import Testing
         pds.compactOps(through: compacted)
         let calls = pds.calls.count
         try await sync.sync()
-        #expect(pds.calls[calls...].contains("com.atproto.space.listRecords"))
+        #expect(listedEverything(since: calls))
         #expect(read("a.txt") == "v3")
         try await expectSettled(sync)
     }
@@ -645,7 +652,7 @@ import Testing
         let reopened = try open()
         let calls = pds.calls.count
         #expect(try await reopened.sync().changes == 0)
-        #expect(!pds.calls[calls...].contains("com.atproto.space.listRecords"))
+        #expect(!listedEverything(since: calls))
         try await expectSettled(reopened)
     }
 

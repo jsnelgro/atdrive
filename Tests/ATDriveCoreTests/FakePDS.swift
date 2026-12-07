@@ -26,7 +26,10 @@ import Testing
 /// `publicWrite` (which lets anyone write their repo in it: invites, #68). Other
 /// accounts read them as the protocol says: a delegation token from their own PDS, a credential
 /// from `authorizeSpaceSync`, then reads that carry it with a request signature (checked), and
-/// MACs on commits. A member removed, or a space deleted, has its credentials revoked at once.
+/// MACs on commits. As on the reference PDS (the Spaces beta, Dec 2026), nothing revokes a
+/// credential: one already issued keeps working until it expires (`credentialLifetime`, 10
+/// minutes), after a member is removed, a link turned off or the space deleted. Getting a new one
+/// is what's refused (`expireCredentials` fast-forwards to then).
 ///
 /// Blobs are garbage-collected as a PDS does: a blob lives while a record references it, and
 /// goes when the last one does; one never referenced goes after a few commits (`blobGrace`). So
@@ -83,6 +86,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     /// Public repos: DID → `collection/rkey` → record.
     private var publicRecords: [String: [String: Stored]] = [:]
     private var credentials: [String: Credential] = [:]
+    /// Each space's writer set, as its host keeps it: one entry per repo, under the space
+    /// revision of its last change (a write, or its write access taken away).
+    private var writerLog: [RepoKey: (spaceRev: String, removed: Bool)] = [:]
     private var delegationTokens: [String: (did: String, space: String)] = [:]
     private(set) var blobs: [String: Data] = [:]
     /// Blobs uploaded and not referenced yet → the commit count when they were uploaded.
@@ -93,6 +99,10 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     /// Blobs garbage-collected so far.
     private(set) var collectedBlobs: Set<String> = []
     private(set) var calls: [String] = []
+    /// How many records `listRecords` listed without their values (`excludeValues`).
+    private(set) var valuesLeftOut = 0
+    /// Each call's method with the space it named, in ATDrive's form (`nil`: none).
+    private var spaceCalls: [(method: String, space: String?)] = []
     /// Flip a byte in every blob served, to simulate corruption.
     var corruptDownloads = false
     /// What every blob is served as instead (cut short, emptied, swapped): a PDS that changes
@@ -135,6 +145,10 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     var lexicons: [String: [String: Any]] = [:]
     /// MAC commits with someone else's key, as a host that isn't the owner's would.
     var forgeMACs = false
+    /// Whether it has `getRepo`; a host without it is listed page by page instead.
+    var servesWholeRepos = true
+    /// Change a record in each whole repo sent (`getRepo`), leaving its commit and MAC as they are.
+    var tamperWithArchives = false
     /// The biggest `applyWrites` request so far, in bytes.
     private(set) var biggestTransaction = 0
     /// The most requests that were being handled at once.
@@ -152,6 +166,10 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     /// How many calls to `method` there have been.
     func count(_ method: String) -> Int { lock.withLock { calls.filter { $0 == method }.count } }
+    /// How many calls to `method` named `space`.
+    func count(_ method: String, in space: String) -> Int {
+        lock.withLock { spaceCalls.filter { $0.method == method && $0.space == space }.count }
+    }
     /// How many `listRecords` calls named `collection`.
     func listings(of collection: String) -> Int {
         lock.withLock { listedCollections.filter { $0 == collection }.count }
@@ -164,6 +182,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
     func resetCounts() {
         lock.withLock {
             calls = []
+            spaceCalls = []
             listedCollections = []
             mostAtOnce = 0
         }
@@ -302,6 +321,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             return error(400, "InvalidRequest", "Invalid \(method) params: Invalid space-ref (got \"\(given)\")")
         }
         let space = given.map(XRPCClient.local) ?? Self.space
+        spaceCalls.append((method, given.map(XRPCClient.local)))
         let repo = (body["repo"] as? String) ?? query["repo"] ?? caller ?? Self.defaultDID
 
         switch method {
@@ -319,7 +339,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             spaces[space]?.deleted = true
             spaces[space]?.members = [:]
             for key in repos.keys where key.space == space { repos[key] = nil }
-            credentials = credentials.filter { $0.value.space != space }
+            writerLog = writerLog.filter { $0.key.space != space }
             collectGarbage()
             return json([:])
 
@@ -330,7 +350,6 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let new = policy(body["policy"])
             if Self.type(of: new) != Self.type(of: state.policy) { spaces[space]?.members = [:] }
             spaces[space]?.policy = new
-            revokeCredentials(in: space)
             return json([:])
 
         case "com.atproto.space.getSpace":
@@ -347,7 +366,8 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let owned = spaces.filter { !$0.value.deleted && $0.value.authority == caller }.map(\.key)
             let written = repos.keys.filter { $0.did == caller }.map(\.space)
             let all = Set(owned + written).sorted().filter { uri in
-                query["spaceType"].map { XRPCClient.spaceParts(uri)?.type == $0 } ?? true
+                (query["spaceType"].map { XRPCClient.spaceParts(uri)?.type == $0 } ?? true)
+                    && (query["spaceDid"].map { XRPCClient.spaceParts(uri)?.authority == $0 } ?? true)
             }
             return json([
                 "spaces": all.map { uri -> [String: Any] in
@@ -358,35 +378,33 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             ])
 
         case "com.atproto.space.listWriters":
+            // As the reference: a space credential only (the authority's own session is refused),
+            // whose audience is the authority.
             guard let state = spaces[space], !state.deleted else { return error(400, "SpaceNotFound") }
-            if let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
-                authorization.hasPrefix("Atproto-Space-Credential ")
-            {
-                let token = String(authorization.dropFirst("Atproto-Space-Credential ".count))
-                guard let credential = credentials[token], credential.space == space else {
-                    return error(401, "CredentialRevoked")
-                }
-                guard credential.expires > Date() else { return error(401, "ExpiredCredential") }
-                guard SpaceRequestSigner.verify(headers, key: credential.key) else {
-                    return error(401, "InvalidCredential")
-                }
-                guard canRead(credential.reader, state) else { return error(401, "CredentialRevoked") }
-            } else if caller != state.authority {
-                return error(400, "SpaceNotFound")
-            }
-            let writers = repos.filter { $0.key.space == space && $0.value.rev != nil && tracks($0.key.did, state) }
-                .sorted { $0.value.rev! < $1.value.rev! }
-            return json([
-                "repos": writers.map { key, repo -> [String: Any] in
-                    [
-                        "$type": "com.atproto.space.defs#repoWrite", "repo": key.did, "repoRev": repo.rev!,
-                        "spaceRev": repo.rev!,
+            if let refused = refusal(of: headers, space: space, audience: state.authority) { return refused }
+            // In space revision order, after the cursor (a space revision), one entry per repo: its
+            // last change. A writer whose write access was taken away is listed as removed.
+            let limit = min(Int(query["limit"] ?? "100") ?? 100, 1000)
+            let page = writerLog.filter { $0.key.space == space && $0.value.spaceRev > (query["cursor"] ?? "") }
+                .sorted { $0.value.spaceRev < $1.value.spaceRev }.prefix(limit)
+            var output: [String: Any] = [
+                "repos": page.map { key, entry -> [String: Any] in
+                    guard !entry.removed, let rev = repos[key]?.rev else {
+                        return [
+                            "$type": "com.atproto.space.defs#repoRemoved", "repo": key.did, "spaceRev": entry.spaceRev,
+                        ]
+                    }
+                    return [
+                        "$type": "com.atproto.space.defs#repoWrite", "repo": key.did, "repoRev": rev,
+                        "spaceRev": entry.spaceRev,
                         "data": [
                             "$bytes": commitData(key).base64EncodedString().replacingOccurrences(of: "=", with: "")
                         ],
                     ]
                 }
-            ])
+            ]
+            if let last = page.last { output["cursor"] = last.value.spaceRev }
+            return json(output)
 
         case "com.atproto.memberspace.putMembers", "com.atproto.memberspace.removeMembers",
             "com.atproto.memberspace.listMembers":
@@ -400,12 +418,13 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                     let member = SpaceMember(
                         did: entry["did"] as! String, read: entry["read"] as! Bool, write: entry["write"] as! Bool)
                     spaces[space]?.members[member.did] = member
+                    if !member.write { removeWriter(member.did, from: space) }
                 }
                 return json([:])
             case "com.atproto.memberspace.removeMembers":
                 for did in body["dids"] as! [String] {
                     spaces[space]?.members[did] = nil
-                    credentials = credentials.filter { !($0.value.space == space && $0.value.reader == did) }
+                    removeWriter(did, from: space)
                 }
                 return json([:])
             default:
@@ -470,7 +489,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             guard let caller, body["repo"] as? String == caller else { return error(401, "AuthRequired") }
             let key = "\(body["collection"] as! String)/\(body["rkey"] as! String)"
             let json = try! JSONSerialization.data(withJSONObject: body["record"]!, options: [.sortedKeys])
-            let cid = "bafyrecord" + CID.forBlob(json).dropFirst(7)
+            let cid = Self.recordCID(json)
             publicRecords[caller, default: [:]][key] = Stored(cid: cid, json: json, blobs: [])
             return self.json(["uri": "at://\(caller)/\(key)", "cid": cid])
 
@@ -500,22 +519,14 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             return write(method, body: body, request: request, key: RepoKey(space: space, did: repo))
 
         case "com.atproto.space.listRecords", "com.atproto.space.getBlob", "com.atproto.space.getLatestCommit",
-            "com.atproto.space.listRepoOps":
+            "com.atproto.space.listRepoOps", "com.atproto.space.getRepo":
+            if method == "com.atproto.space.getRepo", !servesWholeRepos { return error(501, "MethodNotImplemented") }
             let key = RepoKey(space: space, did: repo)
             if let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
                 authorization.hasPrefix("Atproto-Space-Credential ")
             {
-                let token = String(authorization.dropFirst("Atproto-Space-Credential ".count))
-                guard let credential = credentials[token], credential.space == space else {
-                    return error(401, "CredentialRevoked")
-                }
-                guard credential.expires > Date() else { return error(401, "ExpiredCredential") }
-                guard SpaceRequestSigner.verify(headers, key: credential.key),
-                    headers.first(where: { $0.key.lowercased() == "atproto-space-audience" })?.value == repo
-                else { return error(401, "InvalidCredential") }
-                guard let state = spaces[space], !state.deleted, canRead(credential.reader, state) else {
-                    return error(401, "CredentialRevoked")
-                }
+                // Membership isn't checked again: the credential stands for it until it expires.
+                if let refused = refusal(of: headers, space: space, audience: repo) { return refused }
                 if method == "com.atproto.space.getBlob", let cid = query["cid"],
                     !(repos[key]?.records.values.contains { $0.blobs.contains(cid) } ?? false)
                 {
@@ -555,9 +566,41 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
         return false
     }
 
-    private func revokeCredentials(in space: String) {
-        guard let state = spaces[space] else { return }
-        credentials = credentials.filter { $0.value.space != space || canRead($0.value.reader, state) }
+    /// Why a request made with a space credential is refused, if it is: as the reference checks
+    /// it, the credential (for this space, not expired) and its signature, over `audience`.
+    private func refusal(of headers: [String: String], space: String, audience: String) -> (Data, HTTPURLResponse)? {
+        guard let authorization = headers.first(where: { $0.key.lowercased() == "authorization" })?.value,
+            authorization.hasPrefix("Atproto-Space-Credential ")
+        else { return error(401, "MissingJwt") }
+        let token = String(authorization.dropFirst("Atproto-Space-Credential ".count))
+        guard let credential = credentials[token], credential.space == space else { return error(401, "BadJwt") }
+        guard credential.expires > Date() else { return error(401, "JwtExpired") }
+        guard SpaceRequestSigner.verify(headers, key: credential.key) else { return error(401, "BadSpaceSignature") }
+        guard headers.first(where: { $0.key.lowercased() == "atproto-space-audience" })?.value == audience else {
+            return error(401, "BadSpaceAudience")
+        }
+        return nil
+    }
+
+    /// A repo in a space changed: its writer set entry moves to a new space revision, if the space
+    /// tracks its writes.
+    private func noteWriter(_ key: RepoKey) {
+        guard let state = spaces[key.space], !state.deleted, tracks(key.did, state) else { return }
+        writerLog[key] = (TID.next(), false)
+    }
+
+    /// `did` lost write access to `space`: its entry says so, at a new space revision.
+    private func removeWriter(_ did: String, from space: String) {
+        let key = RepoKey(space: space, did: did)
+        guard let entry = writerLog[key], !entry.removed else { return }
+        writerLog[key] = (TID.next(), true)
+    }
+
+    /// Every credential issued so far expires now: what's 10 minutes later, for a reader.
+    func expireCredentials() {
+        lock.withLock {
+            for token in credentials.keys { credentials[token]?.expires = .distantPast }
+        }
     }
 
     private func policy(_ value: Any?) -> SpacePolicy {
@@ -666,15 +709,18 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                 (collection.map { key.hasPrefix($0 + "/") } ?? true) && (cursor.map { key > $0 } ?? true)
             }
             let page = Array(keys.prefix(pageSize))
+            let excludeValues = query["excludeValues"] == "true"
             var output: [String: Any] = [
                 "records": page.map { recordKey in
                     let (collection, rkey) = split(recordKey)
-                    return [
+                    var entry: [String: Any] = [
                         "collection": collection, "rkey": rkey, "cid": repo.records[recordKey]!.cid,
-                        "value": parse(repo.records[recordKey]!.json),
                     ]
+                    if !excludeValues { entry["value"] = parse(repo.records[recordKey]!.json) }
+                    return entry
                 }
             ]
+            if excludeValues { valuesLeftOut += page.count }
             if keys.count > page.count || (cursorOnEveryPage && !page.isEmpty) { output["cursor"] = page.last! }
             return json(output)
 
@@ -683,6 +729,28 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             if corruptDownloads, !data.isEmpty { data[data.startIndex] ^= 0xFF }
             if let tamperWithBlobs { data = tamperWithBlobs(data) }
             return (data, response(200))
+
+        case "com.atproto.space.getRepo":
+            // As the reference (Dec 2026): a STAR archive, the commit as its metadata, with the
+            // commit's MAC.
+            guard let rev = repo.rev else { return error(400, "RepoNotFound") }
+            let commit = commitJSON(rev, key: key)
+            var archive = RepoArchive(
+                commit: try! JSONDecoder().decode(
+                    RepoCommit.self, from: JSONSerialization.data(withJSONObject: commit)),
+                records: repo.records.map { path, stored in
+                    let (collection, rkey) = split(path)
+                    return RepoArchive.Record(
+                        collection: collection, rkey: rkey, cid: stored.cid, value: try! JSONValue(parsing: stored.json)
+                    )
+                })
+            if tamperWithArchives, case .object(var value)? = archive.records.first?.value {
+                value["tampered"] = .bool(true)
+                archive.records[0].value = .object(value)
+            }
+            var headers = macHeaders(commit, key: key, request: headers)
+            headers["Content-Type"] = "application/vnd.dasl.star"
+            return (try! archive.written(), response(200, headers: headers))
 
         case "com.atproto.space.getLatestCommit":
             guard let rev = repo.rev else { return error(400, "RepoNotFound") }
@@ -712,7 +780,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
                         "cid": op.cid.map { $0 as Any } ?? NSNull(), "prev": op.prev.map { $0 as Any } ?? NSNull(),
                     ]
                     // Only the record's current value: a version a later op replaced has none.
-                    if let cid = op.cid, let stored = repo.records["\(op.collection)/\(op.rkey)"], stored.cid == cid {
+                    if query["excludeValues"] != "true", let cid = op.cid,
+                        let stored = repo.records["\(op.collection)/\(op.rkey)"], stored.cid == cid
+                    {
                         entry["value"] = parse(stored.json)
                     }
                     return entry
@@ -749,9 +819,9 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
             let prev = repo.records[recordKey]?.cid
             var cid: String?
             if let value = write.value {
-                // Content-addressed, like real record CIDs: the same record has the same CID.
+                // As the PDS computes it: from the record's DAG-CBOR.
                 let json = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-                cid = "bafyrecord" + CID.forBlob(json).dropFirst(7)
+                cid = Self.recordCID(json)
                 repo.records[recordKey] = Stored(cid: cid!, json: json, blobs: Self.blobReferences(in: value))
             } else {
                 repo.records[recordKey] = nil
@@ -762,6 +832,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
         }
         repo.rev = newRev
         repos[key] = repo
+        noteWriter(key)
         commitCount += 1
         collectGarbage()
         return cids
@@ -862,6 +933,11 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     private func parse(_ json: Data) -> Any { try! JSONSerialization.jsonObject(with: json) }
 
+    /// A record's CID, from its JSON: CIDv1, dag-cbor, of its DAG-CBOR.
+    private static func recordCID(_ json: Data) -> String {
+        CID.forRecord(try! DagCBOR.encode(JSONValue(parsing: json)))
+    }
+
     private var savedRepos: [Int: Repo] = [:]
 
     /// A copy of a space's repo as it is now, to serve again later (`rollBack(to:)`).
@@ -917,6 +993,7 @@ final class FakePDS: HTTPTransport, @unchecked Sendable {
 
     private func clear(_ key: RepoKey) {
         repos[key] = Repo(records: [:], oplog: [], rev: TID.next())
+        noteWriter(key)
         collectGarbage()
     }
 

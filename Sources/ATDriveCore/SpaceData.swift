@@ -140,6 +140,9 @@ public actor SpaceData {
         /// By DID.
         public var repos: [String: Repo]
         public var problem: Problem?
+        /// Where its writer set was read up to (a space revision): the next `update` asks only
+        /// for what changed after it. `nil`: it's read in full.
+        public var spaceRev: String?
 
         public init(uri: String, included: Bool, repos: [String: Repo] = [:], problem: Problem? = nil) {
             let parts = XRPCClient.spaceParts(uri)
@@ -294,43 +297,82 @@ public actor SpaceData {
                 space.problem = SpaceAccessProblem(error).map { .access($0) } ?? .unreachable(Self.describe(error))
             }
         }
-        // Everyone else's repos, through the space's host.
+        // Everyone else's repos, through the space's host: only the writers that changed since the
+        // last time (`spaceRev`); the others are as they were.
+        let started = Date()
         do {
             let credentials = try await credentials(for: uri)
-            for writer in try await credentials.client.listWriters(space: uri) where writer.did != account {
+            let since = previous?.spaceRev
+            let changes = try await credentials.client.writerChanges(space: uri, since: since)
+            if since != nil, let previous {
+                for (did, repo) in previous.repos where did != account { space.repos[did] = repo }
+            }
+            for did in changes.removed where did != account { space.repos[did] = nil }
+            let writers = changes.writers.filter { $0.did != account }
+            if writers.contains(where: { previous?.repos[$0.did]?.rev != $0.rev }) {
+                // Something new: read only if the host still lets this account in. A credential
+                // outlives its holder's removal (it isn't revoked, only expires).
+                try await credentials.confirm(since: started)
+            }
+            var readAll = true
+            for writer in writers {
                 do {
                     let reader = try await client(for: writer.did, credentials: credentials)
                     space.repos[writer.did] = try await Self.readRepo(
                         reader, space: uri, did: writer.did, rev: writer.rev, previous: previous?.repos[writer.did])
                 } catch {
                     // That one repo can't be read now. Kept as it was, unless its host says it's
-                    // gone (a suspended account, say).
+                    // gone (a suspended account, say). Either way it's asked about again next time.
+                    readAll = false
                     if SpaceAccessProblem(error) == nil, let held = previous?.repos[writer.did] {
                         space.repos[writer.did] = held
+                    } else {
+                        space.repos[writer.did] = nil
                     }
                 }
             }
+            space.spaceRev = readAll ? changes.spaceRev : since
         } catch {
             if let problem = SpaceAccessProblem(error) {
                 // Not readable: losing access only removes a read-only copy, so others' repos go.
                 self.credentials[uri] = nil
+                space.repos = space.repos.filter { $0.key == account }
+                space.spaceRev = nil
                 space.problem = .access(problem)
             } else {
                 for (did, repo) in previous?.repos ?? [:] where did != account { space.repos[did] = repo }
+                space.spaceRev = previous?.spaceRev
                 space.problem = space.problem ?? .unreachable(Self.describe(error))
             }
         }
         return space
     }
 
-    /// A repo at `rev`: `previous` if that's where it was, else followed from there by its change
-    /// feed, else listed in full.
+    /// A repo at `rev` (or later): `previous` if that's where it was, else followed from there by
+    /// its change feed, else read in full: in one request where its host can send the whole repo
+    /// (`getRepo`, checked against its commit), else listed.
     static func readRepo(_ client: XRPCClient, space: String, did: String, rev: String, previous: Repo?)
         async throws -> Repo
     {
         if let previous {
             if previous.rev == rev { return previous }
             if let followed = try? await follow(client, space: space, did: did, from: previous) { return followed }
+        }
+        do {
+            let archive = try await client.getSpaceRepo(space: space, repo: did)
+            guard archive.setHash.matches(commitData: archive.commit.data) else {
+                throw ATDriveError.integrity("\(did)'s records in \(space) don't match its commit")
+            }
+            var records: [String: Record] = [:]
+            for record in archive.records {
+                records["\(record.collection)/\(record.rkey)"] = Record(
+                    collection: record.collection, rkey: record.rkey, cid: record.cid, value: record.value)
+            }
+            return Repo(did: did, rev: archive.commit.rev, records: records)
+        } catch let error as XRPCError where error.error == "RepoNotFound" {
+            return Repo(did: did, rev: rev, records: [:])
+        } catch let error where XRPCClient.cantGetRepo(error) {
+            // List instead.
         }
         var records: [String: Record] = [:]
         var cursor: String?

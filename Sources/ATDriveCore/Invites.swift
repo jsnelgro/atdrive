@@ -99,6 +99,14 @@ extension XRPCClient {
     }
 }
 
+/// What `pendingShares` read of the inbox: where its writer set was read up to, and each sender's
+/// invites at their repo's revision then.
+struct InboxState: Sendable {
+    var credentials: SpaceCredentials
+    var spaceRev: String?
+    var senders: [String: (rev: String, invites: [InviteRecord])] = [:]
+}
+
 extension JoinedDrive {
     /// The inbox's policy: only its owner reads it, and anyone's invites in it are tracked.
     static let inboxPolicy = SpacePolicy.members(publicRead: false, publicWrite: true)
@@ -127,11 +135,8 @@ extension JoinedDrive {
     /// is pending.
     public func pendingShares() async throws -> [PendingShare] {
         guard let access else { throw MountUnavailable() }
-        let credentials = try await access.credentials(for: inbox)
-        let writers: [SpaceWriter]
-        do {
-            writers = try await credentials.client.listWriters(space: inbox)
-        } catch let error where SpaceAccessProblem(error) == .notShared {
+        let senders = try await invitesBySender(access)
+        guard let senders else {
             try await ensureInbox()
             return []
         }
@@ -140,21 +145,13 @@ extension JoinedDrive {
         skipped.formUnion(try await declinedShares())
 
         var invites: [(owner: String, record: InviteRecord)] = []
-        for writer in writers where writer.did != owner {
-            guard let pds = try? await access.resolver.resolve(writer.did).pds else { continue }
-            let client = XRPCClient(service: pds, credentials: credentials, transport: access.transport)
-            guard
-                let page = try? await client.listRawSpaceRecords(
-                    space: inbox, repo: writer.did, collection: Lexicon.invite)
-            else { continue }
-            for record in page.records {
-                guard let invite = try? record.value?.decode(as: InviteRecord.self),
-                    let parts = XRPCClient.spaceParts(invite.space),
-                    parts.authority == writer.did, parts.type == Lexicon.driveSpace,
-                    !skipped.contains(invite.space)
+        for (sender, records) in senders.sorted(by: { $0.key < $1.key }) {
+            for invite in records {
+                guard let parts = XRPCClient.spaceParts(invite.space), parts.authority == sender,
+                    parts.type == Lexicon.driveSpace, !skipped.contains(invite.space)
                 else { continue }
                 skipped.insert(invite.space)
-                invites.append((writer.did, invite))
+                invites.append((sender, invite))
             }
         }
 
@@ -182,6 +179,57 @@ extension JoinedDrive {
         return pending.sorted {
             ($0.sentAt ?? .distantPast, $1.space) > ($1.sentAt ?? .distantPast, $0.space)
         }
+    }
+
+    /// The invites in this account's inbox, by sender; `nil` if it has no inbox. Only the senders
+    /// whose repo changed since the last call are read again (`writerChanges`, from where the
+    /// inbox's writer set was read up to): with nothing new, that's one request.
+    func invitesBySender(_ access: SpaceAccess) async throws -> [String: [InviteRecord]]? {
+        let state: InboxState
+        if let known = inboxState.value {
+            state = known
+        } else {
+            state = InboxState(credentials: try await access.credentials(for: inbox))
+        }
+        let changes: WriterChanges
+        do {
+            changes = try await state.credentials.client.writerChanges(space: inbox, since: state.spaceRev)
+        } catch let error where SpaceAccessProblem(error) == .notShared {
+            inboxState.update { $0 = nil }
+            return nil
+        }
+        var next = state
+        if state.spaceRev == nil { next.senders = [:] }
+        for did in changes.removed { next.senders[did] = nil }
+        var readAll = true
+        for writer in changes.writers where writer.did != owner && next.senders[writer.did]?.rev != writer.rev {
+            do {
+                next.senders[writer.did] = (writer.rev, try await invites(from: writer.did, state.credentials, access))
+            } catch {
+                readAll = false  // asked about again next time; what was read before stays
+            }
+        }
+        next.spaceRev = readAll ? changes.spaceRev : state.spaceRev
+        let saved = next
+        inboxState.update { $0 = saved }
+        return next.senders.mapValues(\.invites)
+    }
+
+    /// The invites `sender` wrote in this account's inbox.
+    private func invites(from sender: String, _ credentials: SpaceCredentials, _ access: SpaceAccess) async throws
+        -> [InviteRecord]
+    {
+        let pds = try await access.resolver.resolve(sender).pds
+        let client = XRPCClient(service: pds, credentials: credentials, transport: access.transport)
+        var invites: [InviteRecord] = []
+        var cursor: String?
+        repeat {
+            let page = try await client.listRawSpaceRecords(
+                space: inbox, repo: sender, collection: Lexicon.invite, cursor: cursor)
+            invites += page.records.compactMap { try? $0.value?.decode(as: InviteRecord.self) }
+            cursor = page.records.isEmpty ? nil : page.cursor
+        } while cursor != nil
+        return invites
     }
 
     /// Puts a pending share in the drive, at the top, as opening its link does. Returns the mount.

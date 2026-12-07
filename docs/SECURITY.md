@@ -323,7 +323,7 @@ Reviewed by the same hands that wrote it, as above: not an independent audit.
 | Whoever runs the owner's PDS | Reads everything, as with a plain drive | Can't read it. Sees the member list, when members read, and the same metadata as for an encrypted drive |
 | Whoever runs a member's PDS | Can read it, through the member's own credentials | Can't, unless the member's drive is plain (their sharing key is readable there): the owner is warned when adding them, and `share ls` marks them |
 | Someone with the link | Reads it | Reads it: the key is in the link's `#fragment`, which never reaches a server, but anyone the link reaches has it |
-| A removed member, or a link turned off | Keeps what they downloaded; the PDS refuses them from then on (credentials are revoked, or expire within minutes) | Same, and what's written afterwards is sealed with a new key they never get |
+| A removed member, or a link turned off | Keeps what they downloaded. A credential they already hold still reads until it expires (up to 10 minutes: the PDS doesn't revoke it), what's new included, though ATDrive itself asks for a new one before taking in anything new and stops there. After that the PDS refuses them | Same, and what's written afterwards is sealed with a new key they never get |
 
 **What protects an encrypted share's keys**
 
@@ -339,7 +339,9 @@ Reviewed by the same hands that wrote it, as above: not an independent audit.
   and warns when one changes (a changed key is refused unless the owner confirms). Medium.
 - Commits read from someone else's space are MAC-checked with the owner's KEM key, so a host that
   isn't the owner's can't serve a commit that passes. Records themselves carry no MAC in a
-  listing: the LtHash check against the commit covers them.
+  listing: the LtHash check against the commit covers them. A whole repo (`getRepo`) carries
+  its commit in the archive's metadata, checked the same way, and each record's CID is computed
+  from the bytes received, so the LtHash check covers the records' contents too.
 
 **Fixed after a second review** (a separate reviewer read the branch for key leaks and data loss):
 
