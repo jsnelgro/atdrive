@@ -238,8 +238,10 @@ public struct ArrivedKeyring: Sendable, Equatable {
 struct SettingsRecord: Sendable {
     var cid: String
     var value: JSONValue?
-    /// The record keys of the markers there were, in the settings collection.
-    var markers: [String]
+    /// The record keys of the markers there were, in the settings collection. `nil`: they
+    /// weren't read (`Drive.settingsRecord(markers:)`), so this can't be used to change the
+    /// settings.
+    var markers: [String]?
 
     static let markerPrefix = "generation-"
     static func marker(_ generation: Int) -> String { "\(markerPrefix)\(generation)" }
@@ -424,7 +426,8 @@ extension Drive {
     /// the keys, can't. Otherwise this throws `encryptionRemoved`, and nothing changes.
     @discardableResult
     public func open() async throws -> DriveMode {
-        guard let records = try await keyRecords() else { throw DriveAccessError.noDrive }
+        // Reading only: the settings markers aren't needed (`settingsRecord(markers:)`).
+        guard let records = try await keyRecords(markers: false) else { throw DriveAccessError.noDrive }
         do {
             if SealedRecord.isSealed(records.settings.value) {
                 try unlock(records)
@@ -590,7 +593,7 @@ extension Drive {
     /// remember the answer (`confirmPlain`).
     public func plainDriveCheck() async throws -> PlainDriveCheck? {
         guard mode == .plain, identity?.confirmedPlain.contains(space) != true else { return nil }
-        let records = try await keyRecords()
+        let records = try await keyRecords(markers: false)
         return PlainDriveCheck(
             leftoverKeyRecords: !(records?.devices.isEmpty ?? true) || records?.recoveryStored == true)
     }
@@ -881,9 +884,9 @@ extension Drive {
     // MARK: Records
 
     /// The settings record, every device record and the recovery record, as stored; `nil` if
-    /// the drive doesn't exist (it has no settings).
-    func keyRecords() async throws -> KeyRecords? {
-        guard let settings = try await settingsRecord() else { return nil }
+    /// the drive doesn't exist (it has no settings). `markers`: as `settingsRecord(markers:)`.
+    func keyRecords(markers: Bool = true) async throws -> KeyRecords? {
+        guard let settings = try await settingsRecord(markers: markers) else { return nil }
         var devices: [String: DeviceEntry] = [:]
         var recovery: RecoveryRecord?
         var recoveryStored = false
