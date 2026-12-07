@@ -62,7 +62,8 @@ integration (menu-bar app + File Provider extension) is macOS only.
     session (app, extension, CLI): make every `SessionManager` for a saved session with
     `store:`, so refreshing holds the store's lock and takes tokens another process refreshed to
     (a refresh token works once); and settings in `config.toml` (`Config.swift`, with
-    the TOML subset in `TOML.swift`), shared by the CLI and the Mac app. **Never put a secret in
+    the TOML subset in `TOML.swift`), shared by the CLI and the Mac app (on a Mac both use
+    `~/.config/atdrive`: the CLI doesn't follow `XDG_CONFIG_HOME` there, as the app can't). **Never put a secret in
     `config.toml` or `~/.config`**: people keep that in version control. The drive's own settings
     are a record in the drive (`DriveSettings`), not local config.
   - `Spaces.swift`: **every** `com.atproto.space.*` call. The API changed weekly in the alpha,

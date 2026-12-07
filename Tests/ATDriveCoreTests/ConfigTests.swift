@@ -31,7 +31,7 @@ import Testing
         #expect(!loaded.exists)
         #expect(
             loaded.entries.map(\.key) == [
-                "sync.interval", "spaces.enabled", "spaces.folder", "spaces.include", "spaces.exclude",
+                "sync.interval", "sync.folder", "spaces.enabled", "spaces.folder", "spaces.include", "spaces.exclude",
                 "spaces.spotlight", "ignore.respect_gitignore", "ignore.patterns",
             ])
         #expect(loaded.entries.allSatisfy { !$0.isSet })
@@ -105,6 +105,27 @@ import Testing
         // The defaults survive being written out (backslashes and all).
         try file.update { $0.ignorePatterns = IgnoreSettings.defaultPatterns + ["*.log"] }
         #expect(try file.load().ignorePatterns == IgnoreSettings.defaultPatterns + ["*.log"])
+    }
+
+    @Test func theSyncedFolder() throws {
+        #expect(LocalConfig().syncFolder == "~/atdrive")
+        #expect(LocalConfig().syncFolderPath(home: "/home/me") == "/home/me/atdrive")
+        let config = try configFile("[sync]\nfolder = \"~/Drive/../My Drive/\"\n").load()
+        #expect(config.syncFolder == "~/Drive/../My Drive/")
+        #expect(config.syncFolderPath(home: "/home/me") == "/home/me/My Drive")
+        #expect(try configFile("sync.folder = \"~\"\n").load().syncFolderPath(home: "/home/me") == "/home/me")
+        #expect(
+            try configFile("sync.folder = \"/srv/drive\"\n").load().syncFolderPath(home: "/home/me") == "/srv/drive")
+        // Not relative to wherever you happen to be, nor someone else's ~.
+        for wrong in ["\"atdrive\"", "\"\"", "\"~bob/atdrive\"", "1"] {
+            let error = try thrown(ConfigError.self) { try configFile("[sync]\nfolder = \(wrong)\n").load() }
+            #expect(error.line == 2)
+        }
+        // Written back as given.
+        let file = try configFile("[sync]\ninterval = 60\n")
+        try file.update { $0.syncFolder = "~/Sync/drive" }
+        #expect(try file.load().syncFolder == "~/Sync/drive")
+        #expect(try file.load().syncInterval == 60)
     }
 
     @Test func dottedKeysWorkToo() throws {
@@ -302,8 +323,19 @@ import Testing
     @Test func configLivesInTheConfigFolder() {
         #expect(ConfigFile.standard(environment: ["ATDRIVE_CONFIG_DIR": "/x"]).url.path == "/x/config.toml")
         #expect(
-            ConfigFile.standard(environment: ["XDG_CONFIG_HOME": "/xdg"]).url.path == "/xdg/atdrive/config.toml")
+            ConfigFile.standard(environment: ["XDG_CONFIG_HOME": "/xdg"], followingXDG: true).url.path
+                == "/xdg/atdrive/config.toml")
         #expect(ConfigFile.standard(environment: [:]).url.path.hasSuffix("/.config/atdrive/config.toml"))
+        // On a Mac, the app's file, whatever XDG_CONFIG_HOME says: the app can't follow it.
+        let mac = ConfigFile.standard(environment: ["XDG_CONFIG_HOME": "/xdg"], followingXDG: false)
+        #expect(mac.url.path.hasSuffix("/.config/atdrive/config.toml"))
+        #expect(mac.isTheMacApps())
+        #expect(!ConfigFile.standard(environment: ["ATDRIVE_CONFIG_DIR": "/x"]).isTheMacApps())
+        #if os(macOS)
+            #expect(!ConfigFile.followsXDGConfigHome)
+        #else
+            #expect(ConfigFile.followsXDGConfigHome)
+        #endif
         #expect(
             ConfigFile.inHome(URL(fileURLWithPath: "/Users/me")).url.path == "/Users/me/.config/atdrive/config.toml")
     }

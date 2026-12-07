@@ -72,10 +72,10 @@ extension IgnoredFiles {
         case named(String)
         /// The one `atdrive sync --install` set up.
         case installed(String)
-        /// `~/atdrive`, the default.
+        /// `sync.folder` in config.toml (`~/atdrive` unless set).
         case standard(String)
         /// None: `installedElsewhere` is the folder `atdrive sync --install` set up, which isn't
-        /// synced with this drive (`nil`: there's none, and `~/atdrive` isn't synced either).
+        /// synced with this drive (`nil`: there's none, and `sync.folder` isn't synced either).
         case none(installedElsewhere: String?)
 
         public var path: String? {
@@ -92,7 +92,7 @@ extension IgnoredFiles {
     }
 
     /// Picks the synced folder: the one `named`, or else the one `atdrive sync --install` set up
-    /// (`installed`), or else `standard` (`~/atdrive`). Only ever one `atdrive sync` keeps in sync
+    /// (`installed`), or else `standard` (`sync.folder`). Only ever one `atdrive sync` keeps in sync
     /// with `drive`, so no other folder can be cleaned out by mistake: a named one that isn't
     /// throws `NotSynced`.
     public static func folder(named: String?, installed: String?, standard: String, drive: Drive) throws -> Folder {

@@ -224,8 +224,11 @@ within 30 seconds.
   `loginctl enable-linger` once, so it keeps running while you're logged out.
   - `journalctl --user -u atdrive-sync -f` shows what it's doing.
   - `atdrive sync --uninstall` stops it. The folder and the drive are left as they are.
-- **In the foreground:** `atdrive sync [folder]` syncs until you press Ctrl-C (the default folder
-  is `~/atdrive`), and `atdrive sync --once` syncs once and exits.
+- **In the foreground:** `atdrive sync [folder]` syncs until you press Ctrl-C, and
+  `atdrive sync --once` syncs once and exits.
+- **Which folder:** `sync.folder` in config.toml (see [Settings](#settings)), which is
+  `~/atdrive` unless you set it, or the one you name. Change `sync.folder` and the background sync
+  restarts to sync the new folder; the old one is left as it is.
 - **Signing in over SSH:** `atdrive login` prints a link to open in a browser on any device, then
   you paste back the address the browser ends up on (see *Signing in on a remote machine* below).
   Sessions last two weeks; when one expires, the service waits until you `atdrive login` again,
@@ -338,6 +341,7 @@ file, and says where the file and your secrets are.
 ```toml
 [sync]
 interval = 60  # seconds between checks for changes made elsewhere (default 30, at least 5)
+folder = "~/Drive"  # the folder `atdrive sync` keeps in sync (default ~/atdrive)
 
 [spaces]
 enabled = true     # a read-only folder of what's in every space you're in (default false; see Spaces)
@@ -369,9 +373,10 @@ patterns = [               # ignored everywhere on this computer (this replaces 
     `secret-tool`, say). `atdrive config` says which this computer uses.
   - **A synced folder started before you log in** (the systemd service, with lingering) waits
     until your keyring is unlocked, if your secrets are in it.
-- **The Mac app always uses `~/.config/atdrive`:** it can't see `XDG_CONFIG_HOME` or
-  `ATDRIVE_CONFIG_DIR` from your shell. If you set either, the CLI and the app read different
-  files.
+- **On a Mac it's always `~/.config/atdrive`,** for the CLI as for the app, which can't see your
+  shell's variables. So the CLI doesn't follow `XDG_CONFIG_HOME` there, as it does on Linux.
+  `ATDRIVE_CONFIG_DIR` still moves the file for the CLI, but then the CLI and the app read
+  different files, and `atdrive config` and `atdrive sync` say so.
 
 ## Ignoring files
 
@@ -740,7 +745,7 @@ device settles it the same way. The Mac app and `atdrive sync` share these rules
 
   | Variable | Default |
   |---|---|
-  | `ATDRIVE_CONFIG_DIR` | `~/.config/atdrive` (or `$XDG_CONFIG_HOME/atdrive`): `config.toml` |
+  | `ATDRIVE_CONFIG_DIR` | `~/.config/atdrive` (on Linux, `$XDG_CONFIG_HOME/atdrive` if that's set): `config.toml` |
   | `ATDRIVE_STATE_DIR` | The login Keychain on a Mac; `~/.local/state/atdrive` (or `$XDG_STATE_HOME/atdrive`) elsewhere: the session and this device's key, as files only you can read |
   | `ATDRIVE_PLC_URL` | `https://plc.directory` |
   | `ATDRIVE_HANDLE_RESOLVER` | `https://public.api.bsky.app` (used when a handle has no `/.well-known/atproto-did`) |

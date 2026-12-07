@@ -13,6 +13,8 @@ struct Sync: AsyncParsableCommand {
               atdrive sync --install        keep ~/atdrive in sync in the
                                             background (Linux, systemd)
 
+            The folder is sync.folder in config.toml (~/atdrive unless you set it), or the one you name. A running sync, or the background one, follows a change to sync.folder: it restarts to sync the new folder (and leaves the old one as it is).
+
             What's ignored is left alone: neither uploaded nor downloaded, and never deleted on either side. A .atdriveignore in any folder works exactly like a .gitignore, and .gitignore files count too (unless ignore.respect_gitignore = false in config.toml). ignore.patterns in config.toml is like a .atdriveignore at the top of the folder; by default it lists what file browsers and editors leave around (`atdrive config` shows it). `atdrive dev list-ignored` lists what's ignored, and `atdrive dev delete-ignored` deletes it.
 
             On a Mac it won't sync a folder another sync app keeps (in ~/Library/CloudStorage, or iCloud Drive). That includes ATDrive's own Finder folder, which Finder already keeps in sync.
@@ -21,7 +23,7 @@ struct Sync: AsyncParsableCommand {
             """
     )
 
-    @Argument(help: "The folder to sync (default: ~/atdrive).")
+    @Argument(help: "The folder to sync (default: sync.folder in config.toml, which is ~/atdrive unless set).")
     var folder: String?
 
     @Flag(help: "Sync once, then exit.")
@@ -38,6 +40,8 @@ struct Sync: AsyncParsableCommand {
 
     /// Exit status for problems retrying won't fix (the service doesn't restart on it).
     static let fatalStatus: Int32 = 78
+    /// Exit status for "start again": sync.folder changed (the service restarts on it).
+    static let restartStatus: Int32 = 75
 
     func validate() throws {
         if let interval, interval < LocalConfig.minimumSyncInterval {
@@ -48,14 +52,16 @@ struct Sync: AsyncParsableCommand {
     }
 
     func run() async throws {
-        let url = URL(fileURLWithPath: NSString(string: folder ?? "~/atdrive").expandingTildeInPath)
-        if install { return try Service.install(folder: url, interval: interval) }
+        let named = folder.map { URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath) }
+        if install { return try Service.install(folder: named, interval: interval) }
         if uninstall { return try Service.uninstall() }
         // Read again before each check of the drive, so editing config.toml takes effect without
         // a restart. A file that stops making sense keeps the last settings that did.
         let config = ConfigFile.standard()
         var settings: LocalConfig
         do { settings = try config.load() } catch let error as ConfigError { throw Self.fatal(error) }
+        ConfigWarning.ifNotTheMacApps(config)
+        let url = named ?? URL(fileURLWithPath: settings.syncFolderPath())
         var checkEvery: Int { interval ?? settings.syncInterval }
         var configProblem: String?
         func reloadConfig() {
@@ -99,6 +105,7 @@ struct Sync: AsyncParsableCommand {
         var nextDriveCheck = clock.now
         var failures = 0
         var announced = false
+        var followedFolder = settings.syncFolder
         while true {
             let mark = watcher.mark()
             do {
@@ -108,6 +115,20 @@ struct Sync: AsyncParsableCommand {
                     let spaces = settings.spaces
                     reloadConfig()
                     if checkEvery != previous { SyncLog.write("Checking the drive every \(checkEvery)s now.") }
+                    if named == nil, settings.syncFolder != followedFolder {
+                        let moved = settings.syncFolderPath()
+                        followedFolder = settings.syncFolder
+                        // The service starts again with the new folder (systemd restarts it); in
+                        // a terminal, you do.
+                        if waits {
+                            SyncLog.write(
+                                "sync.folder is \(moved) now: restarting to sync it (\(sync.root) is left as it is).")
+                            throw ExitCode(Self.restartStatus)
+                        }
+                        SyncLog.write(
+                            "sync.folder is \(moved) now: still syncing \(sync.root) until you run `atdrive sync` again."
+                        )
+                    }
                     if settings.ignore != sync.ignore {
                         sync.ignore = settings.ignore
                         SyncLog.write("The ignore settings changed; they apply from the next pass.")
@@ -136,6 +157,8 @@ struct Sync: AsyncParsableCommand {
                 await watcher.wait(since: mark, timeout: max(timeout, .milliseconds(100)))
             } catch let error as SyncError {
                 throw Self.fatal(error)
+            } catch let exit as ExitCode {
+                throw exit
             } catch let error as ATDriveError where error == .sessionEnded || error == .notLoggedIn {
                 let expired = await context.session.session
                 SyncLog.write("Your session has ended. Run `atdrive login <handle>` to resume syncing.")
@@ -213,21 +236,30 @@ enum SyncLog {
 enum Service {
     static let name = "atdrive-sync.service"
 
-    /// `interval`: given on the command line, it's fixed; otherwise config.toml's is used, and
-    /// changing it there takes effect without reinstalling.
-    static func install(folder: URL, interval: Int?) throws {
+    /// `folder` and `interval`: given on the command line, they're fixed; otherwise config.toml's
+    /// are used (`sync.folder`, `sync.interval`), and changing them there takes effect without
+    /// reinstalling.
+    static func install(folder named: URL?, interval: Int?) throws {
         #if os(Linux)
             let store = SessionStore()
             guard let session = try store.load() else { throw ATDriveError.notLoggedIn }
+            let config = ConfigFile.standard()
+            let folder: URL
+            do {
+                folder = try named ?? URL(fileURLWithPath: config.load().syncFolderPath())
+            } catch let error as ConfigError {
+                throw ValidationError("\(error)")
+            }
             let executable = URL(fileURLWithPath: "/proc/self/exe").resolvingSymlinksInPath().path
-            var command = [executable, "sync", folder.standardizedFileURL.path]
+            var command = [executable, "sync"]
+            if let named { command.append(named.standardizedFileURL.path) }
             if let interval { command += ["--interval", String(interval)] }
             // The same files this shell uses, whatever systemd's environment says.
-            var environment = ["ATDRIVE_CONFIG_DIR=\(ConfigFile.standard().url.deletingLastPathComponent().path)"]
+            var environment = ["ATDRIVE_CONFIG_DIR=\(config.url.deletingLastPathComponent().path)"]
             environment += store.storage.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             let unit = """
                 [Unit]
-                Description=ATDrive: keep \(escape(folder.path)) in sync with @\(session.handle)'s drive
+                Description=ATDrive: keep \(named == nil ? "sync.folder" : escape(folder.path)) in sync with @\(session.handle)'s drive
 
                 [Service]
                 ExecStart=\(command.map { quote($0, forCommand: true) }.joined(separator: " "))
@@ -259,6 +291,11 @@ enum Service {
                 throw ExitCode.failure
             }
             print("Syncing \(folder.path) in the background, now and whenever you're logged in.")
+            if named == nil {
+                print(
+                    "It's sync.folder in config.toml: change that to sync another folder (the old one is left as it is)."
+                )
+            }
             LinkHandler.install(executable: executable)
             if run("loginctl", "show-user", String(getuid()), "--property=Linger", "--value").output == "no" {
                 print(
@@ -312,13 +349,15 @@ enum Service {
         SystemdUnit.quote(word, forCommand: forCommand)
     }
 
-    /// The folder the installed service syncs (from its unit file), if it's installed.
+    /// The folder the installed service syncs, if it's installed: the one its unit file names, or
+    /// else config.toml's (`sync.folder`), which it follows.
     static var installedFolder: String? {
         #if os(Linux)
             guard let unit = try? String(contentsOf: unitFile, encoding: .utf8),
-                let words = SystemdUnit.command(in: unit), words.count >= 3, words[1] == "sync"
+                let words = SystemdUnit.command(in: unit), words.count >= 2, words[1] == "sync"
             else { return nil }
-            return words[2]
+            if words.count >= 3, !words[2].hasPrefix("-") { return words[2] }
+            return (try? ConfigFile.standard().load())?.syncFolderPath()
         #else
             return nil
         #endif
