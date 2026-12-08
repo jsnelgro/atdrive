@@ -202,7 +202,8 @@ as in Finder: `grep -r` or an editor indexing the folder downloads what it reads
 - **Somewhere else:** **Settings… > Your drive in Terminal > Choose…** picks the folder the link
   goes in, and saves it as `sync.folder` in config.toml. The sandbox only lets the app into a
   folder you've chosen there (and `~/atdrive`). If you set `sync.folder` in the file instead, choose
-  the same place once in Settings, or run `atdrive sync` (the `atdrive` inside the app).
+  the same place once in Settings, or run `atdrive sync` once (the `atdrive` inside the app, see
+  **Install Command-Line Tool…**), which makes or mends the link and exits.
 - Nothing of yours is replaced. If `~/atdrive` is a folder or file of yours, or a link to somewhere
   else, the app leaves it and says so in **Settings…**.
 - A folder `atdrive sync` kept in sync at `~/atdrive` (from before the app) is synced one last
@@ -270,6 +271,9 @@ within 30 seconds.
 
 The folder holds a full copy of the drive. On a Mac, use the app instead: Finder downloads files
 only when you open them, and `~/atdrive` is a link to its folder (see [The Mac app](#the-mac-app-finder)).
+There, `atdrive sync` (the one inside the app) only makes or mends that link, and any other
+`atdrive` refuses to sync a second copy beside Finder's: sign out in the app first to sync with the
+command instead. A Mac without the app syncs a folder as Linux does.
 
 ## The command line (macOS and Linux)
 

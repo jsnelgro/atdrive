@@ -77,11 +77,7 @@ public struct SecretStorage: Sendable, CustomStringConvertible {
             return .directory(URL(fileURLWithPath: (directory as NSString).expandingTildeInPath, isDirectory: true))
         }
         #if os(macOS)
-            if let executable = Bundle.main.executableURL, let group = enclosingAppGroup(executable: executable),
-                let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
-            {
-                return .appGroup(container: container)
-            }
+            if let container = enclosingAppContainer() { return .appGroup(container: container) }
             return .keychain()
         #else
             return .linux(
@@ -89,6 +85,15 @@ public struct SecretStorage: Sendable, CustomStringConvertible {
                 secretTool: SecretTool.find(environment: environment))
         #endif
     }
+
+    #if os(macOS)
+        /// The App Group container of the ATDrive.app this command is inside (`enclosingAppGroup`),
+        /// if it is: the app's, shared with it.
+        public static func enclosingAppContainer(executable: URL? = Bundle.main.executableURL) -> URL? {
+            guard let executable, let group = enclosingAppGroup(executable: executable) else { return nil }
+            return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+        }
+    #endif
 
     /// The App Group of the ATDrive.app that `executable` is inside, at `Contents/Helpers/` (through
     /// a symlink, too: how it's put on the PATH). `build-app.sh` puts it there, signed with that

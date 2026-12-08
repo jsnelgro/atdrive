@@ -90,6 +90,27 @@ import Testing
         #expect(FinderLink.existing(at: link) == .folder)
     }
 
+    @Test func decidesWhatAtdriveSyncDoesOnAMac() throws {
+        let record = FinderFolderRecord(account: "did:plc:alice", path: finder)
+        // The atdrive inside the app links, to where the app said, or to the only Finder folder.
+        #expect(FinderMode.decide(record: record, insideApp: true, home: home) == .link(finder: finder))
+        #expect(FinderMode.decide(record: nil, insideApp: true, home: home) == .link(finder: finder))
+        // Another atdrive leaves the drive to the app.
+        #expect(FinderMode.decide(record: nil, insideApp: false, home: home) == .refuse(finder: finder))
+        // Two Finder folders and no record: not guessed.
+        try FileManager.default.createDirectory(
+            atPath: "\(home)/Library/CloudStorage/ATDrive-bob.example.com", withIntermediateDirectories: true)
+        #expect(FinderMode.decide(record: nil, insideApp: true, home: home) == .folderSync)
+        #expect(FinderMode.decide(record: record, insideApp: true, home: home) == .link(finder: finder))
+        // No app (and other apps' folders don't count): sync, as on Linux.
+        let bare = try temporaryDirectory().path
+        try FileManager.default.createDirectory(
+            atPath: "\(bare)/Library/CloudStorage/Dropbox", withIntermediateDirectories: true)
+        #expect(FinderMode.finderFolders(home: bare).isEmpty)
+        #expect(FinderMode.decide(record: nil, insideApp: false, home: bare) == .folderSync)
+        #expect(FinderMode.decide(record: nil, insideApp: true, home: bare) == .folderSync)
+    }
+
     @Test func recordsTheFinderFolderForTheCommandInsideTheApp() throws {
         let container = try temporaryDirectory()
         #expect(FinderFolderRecord.load(container: container) == nil)
