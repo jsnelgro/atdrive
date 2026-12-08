@@ -324,6 +324,13 @@ extension Drive {
     /// Throws `DriveAccessError.driveExists` if the account has a drive already.
     @discardableResult
     public func create(encrypted: Bool = false) async throws -> RecoveryKey? {
+        try await create(encrypted: encrypted, key: DriveKey())
+    }
+
+    /// `create(encrypted:)` with the drive key given, so a test can fix it: the key seeds the
+    /// chunker, and a fixed one cuts the same file the same way every run. Ignored for a plain drive.
+    @discardableResult
+    func create(encrypted: Bool, key: DriveKey) async throws -> RecoveryKey? {
         do {
             _ = try await client.createPersonalSpace(type: Lexicon.driveSpace, key: spaceKey)
         } catch let error as XRPCError where error.error == "SpaceAlreadyExists" {}
@@ -332,7 +339,7 @@ extension Drive {
         var keys: (keyring: Keyring, recovery: RecoveryKey, me: DeviceIdentity)?
         if encrypted {
             guard let me = identity else { throw DriveAccessError.notApproved(pending: false) }
-            let keyring = Keyring(DriveKey())
+            let keyring = Keyring(key)
             let recoveryKey = RecoveryKey()
             keys = (keyring, recoveryKey, me)
             writes = try keyWrites(keyring: keyring, recoveryKey: recoveryKey, me: me, existing: nil)

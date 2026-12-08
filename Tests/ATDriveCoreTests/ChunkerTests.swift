@@ -167,6 +167,31 @@ import Testing
         #expect(changed.first == after.first)
     }
 
+    /// The same over many seeds, as encrypted drives each have their own: a small edit in the
+    /// middle of a file changes one chunk, nearly always (about 1.05 on average). Now and then the
+    /// edit makes or removes a boundary, and the chunks after it are cut differently until a
+    /// boundary lines up again. The seeds are fixed, so this gives the same result every run.
+    @Test func aSmallEditChangesFewChunksOverManySeeds() {
+        let configuration = Chunker.Configuration(minSize: 1 << 10, averageSize: 4 << 10, maxSize: 16 << 10)
+        let data = Self.randomData(count: 64 << 10, seed: 11)
+        var edited = data
+        edited.replaceSubrange(32_000..<32_010, with: Data("ten bytes!".utf8))
+        var counts: [Int: Int] = [:]
+        let seeds = 500
+        for seed in 0..<seeds {
+            let key = SymmetricKey(data: Self.randomData(count: 32, seed: 1000 + UInt64(seed)))
+            let original = Set(Self.chunks(data, configuration, seed: key))
+            let changed = Set(Self.chunks(edited, configuration, seed: key)).subtracting(original).count
+            counts[changed, default: 0] += 1
+        }
+        let average = Double(counts.map { $0 * $1 }.reduce(0, +)) / Double(seeds)
+        print(
+            "Chunks a 10-byte edit changed, over \(seeds) seeds: \(counts.sorted { $0.key < $1.key }), average \(average)"
+        )
+        #expect(counts.keys.min() == 1)
+        #expect(average < 1.5)
+    }
+
     @Test func piecesDontMoveBoundaries() {
         let data = Self.randomData(count: 1 << 20, seed: 8)
         let whole = Self.chunks(data)
