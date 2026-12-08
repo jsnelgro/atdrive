@@ -14,10 +14,14 @@ import Testing
 
     /// Chunks of about 4 KiB, so a file of a few hundred KiB has dozens.
     static let small = TransferOptions(chunking: .init(minSize: 1 << 10, averageSize: 4 << 10, maxSize: 16 << 10))
+    /// The drive key, fixed: on an encrypted drive it seeds the chunker, so a random one would
+    /// cut the same file differently every run, and counts of chunks would vary with it.
+    /// (`ChunkerTests.aSmallEditChangesFewChunksOverManySeeds` covers many seeds.)
+    static let driveKey = try! DriveKey(rawRepresentation: Data(0..<32))
 
     init() async throws {
         laptop = pds.device("laptop", transfers: Self.small)
-        recoveryKey = try await laptop.create(encrypted: TestMode.encrypted)
+        recoveryKey = try await laptop.create(encrypted: TestMode.encrypted, key: Self.driveKey)
         directory = try temporaryDirectory()
     }
 
@@ -217,7 +221,7 @@ import Testing
         try await phone.download(second, to: local, previous: local) { done, _ in progress.update { $0.append(done) } }
         #expect(try Data(contentsOf: local) == edited)
         #expect(pds.downloads == Self.new(second, since: first).count)
-        #expect((1...3).contains(pds.downloads))
+        #expect(pds.downloads == 1)  // the chunk with the edit in it
         #expect(Self.isMonotonic(progress.value, to: edited.count))
 
         // A local copy that's something else entirely saves nothing, and does no harm.
