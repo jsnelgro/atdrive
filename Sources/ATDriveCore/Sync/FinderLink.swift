@@ -224,16 +224,16 @@ public enum FinderMode: Sendable, Equatable {
 
 /// Why `atdrive sync` won't, on a Mac where the app keeps the drive in Finder.
 public enum FinderModeError: Error, Sendable, Equatable, CustomStringConvertible {
-    /// This `atdrive` isn't the one inside the app.
-    case appKeepsIt(finder: String)
+    /// This `atdrive` isn't the one inside the app. `folder`: `sync.folder`, where the app links to it.
+    case appKeepsIt(finder: String, folder: String)
     /// Something of the user's is where the link goes.
     case blocked(folder: String, FinderLink.Existing)
 
     public var description: String {
         switch self {
-        case .appKeepsIt(let finder):
-            "The ATDrive app keeps your drive in sync on this Mac, in Finder (\(finder)), and links ~/atdrive "
-                + "to it: atdrive sync won't keep a second copy beside it. Use the folder as it is, or the "
+        case .appKeepsIt(let finder, let folder):
+            "The ATDrive app keeps your drive in sync on this Mac, in Finder (\(finder)), and links \(folder) "
+                + "(sync.folder) to it: atdrive sync won't keep a second copy beside it. Use the folder as it is, or the "
                 + "atdrive command inside the app (ATDrive's menu > Install Command-Line Tool…), which "
                 + "mends the link. To sync with this command instead, sign out in the ATDrive app first"
         case .blocked(let folder, let existing):

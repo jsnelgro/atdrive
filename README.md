@@ -199,8 +199,10 @@ to put one back, and **Trash…** in the menu shows what was deleted (see
 under another handle). Finder does all the syncing, and files download when something opens them,
 as in Finder: `grep -r` or an editor indexing the folder downloads what it reads.
 
-- `sync.folder` in config.toml puts the link elsewhere. The app can only make the link at
-  `~/atdrive`; for another place, run `atdrive sync` once (the `atdrive` inside the app, see
+- **Somewhere else:** **Settings… > Your drive in Terminal > Choose…** picks the folder the link
+  goes in, and saves it as `sync.folder` in config.toml. The sandbox only lets the app into a
+  folder you've chosen there (and `~/atdrive`). If you set `sync.folder` in the file instead, choose
+  the same place once in Settings, or run `atdrive sync` once (the `atdrive` inside the app, see
   **Install Command-Line Tool…**), which makes or mends the link and exits.
 - Nothing of yours is replaced. If `~/atdrive` is a folder or file of yours, or a link to somewhere
   else, the app leaves it and says so in **Settings…**.

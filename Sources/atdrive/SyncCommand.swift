@@ -8,16 +8,16 @@ struct Sync: AsyncParsableCommand {
         discussion: """
             Changes go both ways as they happen. Edit, add, move or delete files in the folder and the drive follows within seconds. Changes made elsewhere (the Mac app, other computers, other atdrive commands) show up in the folder within --interval seconds (sync.interval in config.toml, 30 by default; see `atdrive config`).
 
-              atdrive sync                  sync ~/atdrive until stopped
-              atdrive sync ~/Drive --once   sync once, then exit
-              atdrive sync --install        keep ~/atdrive in sync in the
+              atdrive sync                  sync sync.folder until stopped
+              atdrive sync ~/Drive --once   sync ~/Drive once, then exit
+              atdrive sync --install        keep sync.folder in sync in the
                                             background (Linux, systemd)
 
             The folder is sync.folder in config.toml (~/atdrive unless you set it), or the one you name. A running sync, or the background one, follows a change to sync.folder: it restarts to sync the new folder (and leaves the old one as it is).
 
             What's ignored is left alone: neither uploaded nor downloaded, and never deleted on either side. A .atdriveignore in any folder works exactly like a .gitignore, and .gitignore files count too (unless ignore.respect_gitignore = false in config.toml). ignore.patterns in config.toml is like a .atdriveignore at the top of the folder; by default it lists what file browsers and editors leave around (`atdrive config` shows it). `atdrive dev list-ignored` lists what's ignored, and `atdrive dev delete-ignored` deletes it.
 
-            On a Mac with the ATDrive app signed in, the app keeps your drive in sync in Finder, and ~/atdrive (sync.folder) is a link to its folder. There, atdrive sync (the one inside the app) only makes or mends that link, and another atdrive won't sync a second copy beside it. Elsewhere on a Mac, it won't sync a folder another sync app keeps (in ~/Library/CloudStorage, or iCloud Drive).
+            On a Mac with the ATDrive app signed in, the app keeps your drive in sync in Finder, and sync.folder is a link to its folder. There, atdrive sync (the one inside the app) only makes or mends that link, and another atdrive won't sync a second copy beside it. Elsewhere on a Mac, it won't sync a folder another sync app keeps (in ~/Library/CloudStorage, or iCloud Drive).
 
             A folder that already has files in it is merged with the drive: matching files and folders are paired up, and nothing is deleted. A file edited in both places keeps the drive's version under its name, and yours is saved next to it as "name (conflicted copy <date>)".
             """
@@ -71,7 +71,8 @@ struct Sync: AsyncParsableCommand {
             {
             case .folderSync: break
             case .link(let finder): return try await Self.link(url.standardizedFileURL.path, to: finder, settings)
-            case .refuse(let finder): throw Self.fatal(FinderModeError.appKeepsIt(finder: finder))
+            case .refuse(let finder):
+                throw Self.fatal(FinderModeError.appKeepsIt(finder: finder, folder: url.standardizedFileURL.path))
             }
         #endif
         var checkEvery: Int { interval ?? settings.syncInterval }
