@@ -273,4 +273,4 @@ Nothing in the format needs a native client.
 - **The exact-listing check** (`RepoState.check`: an LtHash over BLAKE3) is an optimization that
   needs BLAKE3; a client without it lists the drive instead of following the change feed.
 - A hosted page can't be trusted with an encrypted drive's keys any more than its host: that's
-  a product decision for the web milestone, not a format one.
+  a product decision, not a format one (PLAN.md, *Web client → Trust and updates*).

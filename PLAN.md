@@ -14,6 +14,10 @@ package with one core module that every target builds on.
 Rust only reaches iOS and macOS through a Swift layer, which means two languages. Swift covers
 all three platforms and is memory-safe by default (Swift 6 adds data-race checking).
 
+The one exception is the web client (`web/`, see *Web client*): Elm for its logic and UI, and
+TypeScript for what only the browser's APIs can do. It shares the format (`docs/FORMAT.md`), the
+lexicons and the test vectors with the Swift code, not code.
+
 ## Status
 
 - [x] **Phase 1, CLI (macOS + Linux):** `login`, `logout`, `whoami`, `ls`, `tree`, `put`, `get`,
@@ -109,6 +113,9 @@ all three platforms and is memory-safe by default (Swift 6 adds data-race checki
   - **Tested** with unit tests: the matcher against git's `t3070-wildmatch` cases, the combining
     rules, and sync scenarios. macOS CI builds the app.
   - **Not yet exercised:** the Mac part on a real Mac (`excludedFromSync` in `createItem`).
+- [ ] **Web client** (see *Web client* below): browse, search, preview and download your drive in
+  a browser, offline included, encrypted drives included; and open public links without ATDrive.
+  Milestone *Web interface*, #98 to #106.
 - [ ] **Later:**
   - Shared folders others can edit (#25).
   - `x-callback-url` actions, for Shortcuts and other apps (#31).
@@ -791,8 +798,9 @@ Checked against the proposal and the reference branch on 2026-11-17:
   once (signed out for a public link). `atdrive sync --install` makes ATDrive the
   `x-scheme-handler/atdrive` on a Linux desktop (running `atdrive accept %u`).
 - **A link to another app's space** says so; the Spaces folder (#28) shows those (`spaces.include`).
-- **Clickability:** many email and chat apps don't make `atdrive://` links clickable. If that's a
-  real problem, the smallest fix is one static redirect page (the key stays in the fragment).
+- **Clickability:** many email and chat apps don't make `atdrive://` links clickable. Links
+  become `https://` pages of the web client, which open ATDrive where it's installed (#100, see
+  *Web client → Links in the browser*).
 
 ### Pending shares
 
@@ -926,6 +934,123 @@ the drive.
   App Group's defaults (`SpacesShare`). Spotlight is off by default (`spaces.spotlight`): items
   carry `com.apple.metadata:kMDItemSupportFileType = MDSystemFile`, which keeps them out of
   Spotlight's results. It's deprecated and undocumented, so check it on a real Mac.
+
+## Web client
+
+ATDrive in a browser (milestone *Web interface*): a static app at `atdrive.app`, or anywhere
+someone hosts the same files, that talks to the PDS directly. It's another client of the same
+drive, as the Mac app and the CLI are, and also the page a public link opens for people who
+don't have ATDrive.
+
+**The MVP reads:** sign in, browse, search, filter, preview and download, offline included, on
+plain and encrypted drives; and public links, signed out. Changing files comes after (#106).
+
+### What makes it possible
+
+Checked against `bluesky-social/atproto` `main` on 2026-12-08:
+
+- **The PDS serves browsers:** CORS on every XRPC route, and the space methods expose the MAC
+  headers (`Atproto-Space-Commit`, `Signature-Input`, `Signature`) "so that a browser app can read
+  the MAC from a cross-origin response" (`api/com/atproto/space/util.ts`).
+- **Everything the protocol signs is in WebCrypto:** P-256 ECDSA with raw `r || s` (request
+  signatures), ECDH P-256 and HKDF (the commit MAC's HPKE export), and OAuth's DPoP.
+- **Everything the format needs is too** (`docs/FORMAT.md`, *A web client*): nothing for a plain
+  drive; AES-GCM, HKDF, HMAC and X25519 for an encrypted one.
+- **A public space needs no account:** `authorizeSpaceSync` without a delegation token, as
+  `atdrive get` does signed out.
+
+### How it's built
+
+- **`web/` in this repo,** not its own: the format is alpha and changes, and a change should land
+  in the Swift clients and the web one in the same PR. What's shared is the format, `lexicons/`
+  and the test vectors, not code: compiling ATDriveCore to WebAssembly would bring Foundation and
+  BoringSSL for what WebCrypto and `fetch` already do.
+- **Elm owns the logic, TypeScript does the effects.** Elm decides: records' meaning, the drive
+  tree and mounts, what's readable (FORMAT.md's table), `KeyTrust`, the sync engine, download
+  plans, later `ConflictRules`. TypeScript services do what only browser APIs can: the network
+  (XRPC, OAuth, space credentials, request signatures), crypto (WebCrypto), and storage (SQLite,
+  OPFS, IndexedDB). They return results and never decide. Bytes stay on the TypeScript side; Elm
+  handles CIDs and references.
+- **Two Elm programs from one codebase:** a headless `Platform.worker` in a Web Worker, next to
+  the services, and the `Browser.application` UI. The messages between them are one Elm module
+  both import, so its encoders and decoders can't disagree.
+- **Calls into TypeScript** are `elm-concurrent-task` tasks (structured concurrency, errors,
+  responses matched to requests). Each service has a schema (`web/services/*.json`), from which
+  codegen writes the Elm wrappers and a TypeScript interface its handlers must implement: a
+  missing or mistyped handler fails `tsc`. `elm-ts-interop` covers the few plain ports (flags, the
+  OAuth redirect). Libraries aren't bound wholesale: each service is a small facade written by
+  hand, so the unsafe surface stays small.
+- **Lexicons → Elm:** codegen writes Elm types, decoders and encoders from `lexicons/` (there's
+  no existing generator for Elm).
+- **A service worker** serves `/file/<id>`: it assembles a file from cached or fetched chunks,
+  decrypts and checks them, and answers range requests. Previews (`<img>`, `<video>`, pdf.js) and
+  downloads use those URLs, so large files stream and never sit in memory.
+- **Kept in step with Swift** by the vectors: crypto (`Tests/vectors/crypto_vectors.py`), and,
+  as the logic is ported, `KeyTrust`, `ConflictRules` and the chunker. A rule changed in one
+  client changes in the vectors, and the other client's tests fail until it follows.
+
+### Links in the browser
+
+- **`/open#at=<space address>[&key=<link key>]`.** Both stay in the fragment, so the host never
+  sees what's opened or its key. The page also takes `atdrive://` links and bare addresses.
+- **Links become this page** (#100, breaking): `https://<web host>/open#…`, opening ATDrive
+  where it's installed (Universal Links on Apple platforms) and the page elsewhere. The web host
+  is `atdrive.app` unless `web.host` says otherwise.
+
+### Encrypted drives
+
+- **The browser is a device:** an X25519 key pair made with WebCrypto, its private key
+  non-extractable in IndexedDB, approved from another device (comparing request codes) or with
+  the recovery key (#102).
+- **Drive keys are imported non-extractable** (HKDF, HMAC, AES-GCM), so script can use them but
+  never read them out. Script that the host changes could still use them: see *Trust and
+  updates*.
+
+### Offline
+
+- **SQLite in the worker** (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`): records as fetched (sealed
+  ones still sealed), each space's cursor, and a full-text index of names. **Names are kept in
+  plaintext for search**, as the Mac keeps files on disk; signing out deletes everything.
+- **The Elm worker syncs:** each space's change feed (`listWriters` with its cursor, then
+  `listRepoOps`), a full listing when the feed can't resume, credentials renewed before anything
+  new is taken in, and a space that can't be read held, never emptied. It polls while a tab is
+  visible: write notifications need a server (see *Sharing → Later*).
+- **Chunks are cached in OPFS by CID,** as fetched (encrypted chunks stay encrypted). "Keep
+  offline" pins files and folders; the rest is evicted least-recently-used. The app asks for
+  persistent storage.
+- **One tab syncs:** a Web Lock elects the tab whose worker owns the database (OPFS's sync access
+  handles work only in a dedicated worker); others reach it over a `BroadcastChannel` and take
+  over when it closes.
+- **An outbox table exists from the start,** empty until changing files (#106), so that needs no
+  migration.
+
+### Trust and updates
+
+A hosted page can read whatever it holds keys for, and its host can change it (FORMAT.md, *A web
+client*). So (#105):
+
+- **Releases are immutable,** content-hashed and published with their hashes.
+- **The service worker keeps the installed version** until the user accepts an update, so a host
+  can't swap the code under someone already using it. The first load still trusts the host:
+  people who'd rather not host it themselves.
+- **No third-party origins** and a strict CSP.
+
+### Issues, in order
+
+1. #98 project setup, codegen, shared vectors
+2. #99 public links, signed out (plain and encrypted)
+3. #100 links become `https://` pages (can follow #99 at any point)
+4. #101 sign in and browse (plain drives, mounts, Spaces)
+5. #102 the browser as a device (encrypted drives)
+6. #103 offline: database, change-feed sync, chunk cache
+7. #104 search, filters, previews
+8. #105 hosting, self-hosting, updates on consent
+9. #106 changing files (after the MVP)
+
+### Not doing
+
+- **An S3-compatible API:** a separate project, not part of the web client. It needs a server:
+  S3 clients send requests to an endpoint, which a page can't be.
 
 ## Protocol notes (public beta, as of 2026-12-03)
 
