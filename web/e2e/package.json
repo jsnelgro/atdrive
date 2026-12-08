@@ -1,0 +1,14 @@
+{
+  "name": "atdrive-web-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end test of the web client against the reference PDS, run locally (separate install: the PDS is heavy).",
+  "scripts": {
+    "test": "tsx run.ts"
+  },
+  "dependencies": {
+    "@atproto/dev-env": "^0.7.30",
+    "playwright-core": "^1.65.2",
+    "tsx": "^4.23.15"
+  }
+}

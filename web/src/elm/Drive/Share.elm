@@ -1,0 +1,307 @@
+module Drive.Share exposing
+    ( Share, Owner, Problem(..)
+    , open, describe
+    )
+
+{-| Opening a link to a share, as `JoinedDrive.open` does in the Swift client: who owns it, its
+name and mode, and everything in it, read with the link's key if it's encrypted. Signed out: a
+public link (`publicRead`) needs no account.
+
+@docs Share, Owner, Problem
+@docs open, describe
+
+-}
+
+import ConcurrentTask exposing (ConcurrentTask)
+import Drive.Readable as Readable exposing (Keys, Reason)
+import Drive.Records as Records exposing (Stored)
+import Drive.Tree as Tree exposing (Tree)
+import Json.Decode as Decode
+import Lexicon.Link
+import Link exposing (Link)
+import Service.Crypto as Crypto
+import Service.Identity as Identity
+import Service.Space as Space
+
+
+{-| An opened share.
+-}
+type alias Share =
+    { link : Link
+    , owner : Owner
+    , session : String
+    , encrypted : Bool
+    , name : String
+    , isFile : Bool
+    , tree : Tree
+    }
+
+
+type alias Owner =
+    { did : String
+    , handle : Maybe String
+    }
+
+
+type Problem
+    = NotADrive
+    | OwnerUnknown Identity.Error
+    | NoKemKey
+    | SpaceProblem Space.Error
+    | NoSettings
+    | LinkKeyMissing
+    | Downgraded
+    | WrongLinkKey
+    | SettingsUnreadable Reason
+
+
+open : Link -> ConcurrentTask Problem Share
+open link =
+    if not (Link.isDrive link) then
+        ConcurrentTask.fail NotADrive
+
+    else
+        Identity.resolveDid { did = link.space.authority }
+            |> ConcurrentTask.mapError OwnerUnknown
+            |> ConcurrentTask.andThen
+                (\owner ->
+                    case owner.kemKey of
+                        Nothing ->
+                            ConcurrentTask.fail NoKemKey
+
+                        Just kemKey ->
+                            Space.connect { space = Link.spaceUri link.space, pds = owner.pds }
+                                |> ConcurrentTask.andThen
+                                    (\connected ->
+                                        Space.readRepo { session = connected.session, repo = owner.did, kemKey = kemKey }
+                                            |> ConcurrentTask.map (\repo -> ( connected.session, repo.records ))
+                                    )
+                                |> ConcurrentTask.mapError SpaceProblem
+                                |> ConcurrentTask.andThen
+                                    (\( session, records ) ->
+                                        openDrive link records
+                                            |> ConcurrentTask.map
+                                                (\opened ->
+                                                    { link = link
+                                                    , owner =
+                                                        { did = owner.did
+                                                        , handle =
+                                                            if owner.handleVerified then
+                                                                owner.handle
+
+                                                            else
+                                                                Nothing
+                                                        }
+                                                    , session = session
+                                                    , encrypted = opened.keys.encrypted
+                                                    , name = opened.name
+                                                    , isFile = opened.isFile
+                                                    , tree = opened.tree
+                                                    }
+                                                )
+                                    )
+                )
+
+
+type alias Opened =
+    { keys : Keys
+    , name : String
+    , isFile : Bool
+    , tree : Tree
+    }
+
+
+{-| Reads a share's records: the settings say its mode (sealed: encrypted), the link's key opens
+an encrypted one, and the nodes are read as the settings say.
+-}
+openDrive : Link -> List Stored -> ConcurrentTask Problem Opened
+openDrive link records =
+    let
+        space =
+            Link.spaceUri link.space
+    in
+    case Records.find "app.atdrive.settings" Records.settingsKey records of
+        Nothing ->
+            -- No settings: not a drive this can read (the PDS answers the same for a space that
+            -- isn't shared with you).
+            ConcurrentTask.fail NoSettings
+
+        Just settingsRecord ->
+            let
+                sealed =
+                    Decode.decodeValue (Decode.field "sealed" Decode.value) settingsRecord.value
+                        |> Result.toMaybe
+                        |> (/=) Nothing
+            in
+            case ( sealed, link.key ) of
+                ( False, Just _ ) ->
+                    -- The link says it's encrypted, the share says it isn't: refuse rather than
+                    -- show what the PDS could have written.
+                    ConcurrentTask.fail Downgraded
+
+                ( True, Nothing ) ->
+                    ConcurrentTask.fail LinkKeyMissing
+
+                ( False, Nothing ) ->
+                    withSettings Readable.plainDrive space settingsRecord records
+
+                ( True, Just linkKey ) ->
+                    case Records.find "app.atdrive.link" "self" records |> Maybe.map (.value >> Decode.decodeValue Lexicon.Link.linkDecoder) of
+                        Just (Ok linkRecord) ->
+                            Crypto.openLinkKeyring { space = space, linkKey = linkKey, wrapped = linkRecord.keyring }
+                                |> ConcurrentTask.mapError (\_ -> WrongLinkKey)
+                                |> ConcurrentTask.andThen
+                                    (\keyring ->
+                                        withSettings
+                                            { encrypted = True
+                                            , keyring = Just { handle = keyring.keyring, ids = List.map .id keyring.keys }
+                                            , retired = Nothing
+                                            , former = []
+                                            , converting = False
+                                            , rotating = False
+                                            }
+                                            space
+                                            settingsRecord
+                                            records
+                                    )
+
+                        _ ->
+                            -- The link was turned off (its record deleted), or never was on.
+                            ConcurrentTask.fail WrongLinkKey
+
+
+{-| Reads the settings with the keys so far, completes the keys from them (retired and former
+keys, whether the share is being converted), then reads the nodes.
+-}
+withSettings : Keys -> String -> Stored -> List Stored -> ConcurrentTask Problem Opened
+withSettings initial space settingsRecord records =
+    Records.readSettings initial space settingsRecord
+        |> ConcurrentTask.andThen
+            (\result ->
+                case result of
+                    Err reason ->
+                        ConcurrentTask.fail (SettingsUnreadable reason)
+
+                    Ok settings ->
+                        retiredKeys (Maybe.withDefault [] settings.retiredKeys)
+                            |> ConcurrentTask.andThen
+                                (\retired ->
+                                    let
+                                        keys =
+                                            { initial
+                                                | retired = retired
+                                                , former = List.map .id (Maybe.withDefault [] settings.formerKeys)
+                                                , converting = settings.converting == Just True
+                                                , rotating = settings.rotating == Just True
+                                            }
+                                    in
+                                    Records.readNodes keys space records
+                                        |> ConcurrentTask.map
+                                            (\( nodes, unreadable ) ->
+                                                { keys = keys
+                                                , name = Maybe.withDefault "Shared with me" settings.name
+                                                , isFile = settings.file == Just True
+                                                , tree = Tree.fromNodes nodes unreadable
+                                                }
+                                            )
+                                )
+            )
+
+
+retiredKeys : List String -> ConcurrentTask Problem (Maybe Readable.Keyring)
+retiredKeys keys =
+    if List.isEmpty keys then
+        ConcurrentTask.succeed Nothing
+
+    else
+        Crypto.importKeys { keys = keys }
+            |> ConcurrentTask.map (\k -> Just { handle = k.keyring, ids = List.map .id k.keys })
+            -- Keys that don't import can't open anything: the records they sealed show as
+            -- unreadable, which is what they are.
+            |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing)
+
+
+{-| A problem in words: a title, and what it means.
+-}
+describe : Problem -> { title : String, detail : String }
+describe problem =
+    case problem of
+        NotADrive ->
+            { title = "This isn't an ATDrive share"
+            , detail = "The link is to another app's data, which this page doesn't show."
+            }
+
+        OwnerUnknown Identity.NotFound ->
+            { title = "Its owner's account wasn't found"
+            , detail = "The account that shared this may have been deleted."
+            }
+
+        OwnerUnknown (Identity.Invalid { message }) ->
+            { title = "Its owner's account can't be read", detail = message }
+
+        OwnerUnknown (Identity.Network { message }) ->
+            { title = "Couldn't reach the directory of accounts", detail = message }
+
+        NoKemKey ->
+            { title = "Its owner's server can't share this"
+            , detail = "The owner's account publishes no key to verify what its server sends (#atproto_kem). Its server may not support spaces yet."
+            }
+
+        SpaceProblem error ->
+            spaceProblem error
+
+        NoSettings ->
+            spaceProblem Space.NotShared
+
+        LinkKeyMissing ->
+            { title = "This link is missing its key"
+            , detail = "The share is encrypted, and its link ends with a key after #. Ask for the whole link."
+            }
+
+        Downgraded ->
+            { title = "This share isn't what its link says"
+            , detail = "The link is for an encrypted share, but the share is no longer encrypted. Its owner may have turned encryption off, or its server may be tampering with it, so it isn't shown."
+            }
+
+        WrongLinkKey ->
+            { title = "This link no longer opens the share"
+            , detail = "Its owner may have turned the link off, or the key in the link is wrong."
+            }
+
+        SettingsUnreadable reason ->
+            { title = "This share can't be read"
+            , detail = "Its settings can't be read: " ++ Readable.reasonText reason ++ "."
+            }
+
+
+spaceProblem : Space.Error -> { title : String, detail : String }
+spaceProblem error =
+    case error of
+        Space.NotShared ->
+            { title = "Not shared, or no longer there"
+            , detail = "Its owner may have turned the link off or stopped sharing it. Its server doesn't say which."
+            }
+
+        Space.Deleted ->
+            { title = "Deleted", detail = "Its owner deleted this share." }
+
+        Space.Suspended _ ->
+            { title = "Not available for now"
+            , detail = "Its owner's account is suspended or deactivated. It may come back."
+            }
+
+        Space.AppNotAllowed ->
+            { title = "Only other apps may read this"
+            , detail = "Its owner allows only other apps to read it."
+            }
+
+        Space.Unverified { message } ->
+            { title = "Its server sent something that doesn't check out"
+            , detail = "What it sent couldn't be verified as its owner's, so it isn't shown (" ++ message ++ ")."
+            }
+
+        Space.Network { message } ->
+            { title = "Couldn't reach its owner's server", detail = message }
+
+        Space.Failed { message } ->
+            { title = "Its owner's server refused", detail = message }

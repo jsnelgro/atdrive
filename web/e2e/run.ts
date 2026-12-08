@@ -1,0 +1,218 @@
+// End to end: the reference PDS and PLC directory, run here (`@atproto/dev-env`), a plain and
+// an encrypted share written on it, and the built web client opening their public links in
+// Chrome. `npm run e2e` from web/ (needs `npm install` in web/e2e, and Chrome or Chromium:
+// `CHROME=/path/to/chrome` if it isn't found).
+
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { TestNetworkNoAppView } from '@atproto/dev-env'
+import { chromium, type Page } from 'playwright-core'
+import { createAccount, writeShare } from './fixtures.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const web = join(here, '..')
+const out = join(here, 'out')
+mkdirSync(out, { recursive: true })
+
+let failures = 0
+async function check(name: string, f: () => Promise<void>) {
+  try {
+    await f()
+    console.log(`✔ ${name}`)
+  } catch (e) {
+    failures++
+    console.log(`✘ ${name}\n  ${e instanceof Error ? e.message : e}`)
+  }
+}
+function expect(condition: boolean, message: string) {
+  if (!condition) throw new Error(message)
+}
+
+const net = await TestNetworkNoAppView.create({})
+const pds = { url: net.pds.url }
+try {
+  const alice = await createAccount(pds, 'alice.test')
+  const random = (n: number) => Uint8Array.from({ length: n }, (_, i) => (i * 7919 + (i >> 8)) & 0xff)
+  const plain = await writeShare(pds, alice, {
+    name: 'Holiday photos',
+    encrypted: false,
+    folders: [{ id: '3mfolder22222', name: 'Trip' }],
+    files: [
+      { name: 'notes.txt', parent: '3mfolder22222', contents: new TextEncoder().encode('Packing list:\n- tent\n- stove\n') },
+      { name: 'big.bin', contents: random(300_000), chunkSize: 100_000 },
+      { name: 'empty.txt', contents: new Uint8Array(0) },
+    ],
+  })
+  const encrypted = await writeShare(pds, alice, {
+    name: 'Tax papers',
+    encrypted: true,
+    folders: [],
+    files: [
+      { name: 'return.txt', contents: new TextEncoder().encode('Line 1: 42\n') },
+      { name: 'scan.bin', contents: random(250_000), chunkSize: 100_000, continued: true },
+    ],
+    strayRecord: true,
+  })
+
+  console.log('building the web client against the local PLC directory…')
+  execFileSync('npm', ['run', 'build', '--silent'], {
+    cwd: web,
+    env: { ...process.env, VITE_PLC_URL: net.plc.url },
+    stdio: 'inherit',
+  })
+  const port = 4300 + Math.floor(Math.random() * 500)
+  const preview = spawn(join(web, 'node_modules', '.bin', 'vite'), ['preview', '--port', String(port), '--strictPort'], {
+    cwd: web,
+    stdio: 'ignore',
+    detached: true,
+  })
+  const stopPreview = () => {
+    try {
+      process.kill(-preview.pid!)
+    } catch {
+      // Already gone.
+    }
+  }
+  process.on('exit', stopPreview)
+  const origin = `http://localhost:${port}`
+  for (let i = 0; i < 50; i++) {
+    try {
+      if ((await fetch(origin)).ok) break
+    } catch {
+      await new Promise((r) => setTimeout(r, 200))
+    }
+  }
+
+  const chrome =
+    process.env.CHROME ?? ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync)
+  const browser = await chromium.launch({ executablePath: chrome, headless: true })
+  const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  page.on('pageerror', (e) => console.log('  page error:', e.message))
+  const link = (space: string, key?: string) => `${origin}/open#at=${encodeURIComponent(space)}${key ? `&key=${key}` : ''}`
+  /** Fetches a URL from the page (through its service worker): status and bytes. */
+  const get = (p: Page, url: string, range?: string) =>
+    p.evaluate(
+      async ([u, r]) => {
+        const response = await fetch(u!, r ? { headers: { range: r } } : {})
+        return {
+          status: response.status,
+          bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
+          type: response.headers.get('content-type'),
+          disposition: response.headers.get('content-disposition'),
+        }
+      },
+      [url, range] as const,
+    )
+  const same = (a: number[], b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i])
+  const downloadUrl = async (p: Page, name: string) => {
+    await p.getByRole('button', { name }).click()
+    // This file's link: the previous file's may still be on screen until Elm renders again.
+    const a = p.locator(`a[download="${name}"]`)
+    await a.waitFor({ timeout: 20_000 })
+    return (await a.getAttribute('href'))!
+  }
+
+  // The service worker controls the page from its first load (clients.claim): give it a moment.
+  await page.goto(origin)
+  await page.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
+
+  await check('a plain share opens from its link, with its owner and name', async () => {
+    await page.goto(link(plain.space))
+    await page.getByRole('heading', { name: 'Holiday photos' }).waitFor({ timeout: 20_000 })
+    expect(await page.getByText('Shared by @alice.test').isVisible(), 'the owner is shown by handle')
+    expect(await page.getByText('Not encrypted').isVisible(), 'it says it isn\'t encrypted')
+    await page.screenshot({ path: join(out, 'plain-share.png') })
+  })
+
+  await check('its folders open, and a file downloads byte for byte', async () => {
+    await page.getByRole('button', { name: 'Trip' }).click()
+    const url = await downloadUrl(page, 'notes.txt')
+    const r = await get(page, url)
+    expect(r.status === 200, `status ${r.status}`)
+    expect(same(r.bytes, plain.files['notes.txt']!), 'the bytes match')
+    expect(r.disposition?.startsWith('attachment') ?? false, 'served as an attachment')
+    const preview = page.frameLocator('iframe[title="notes.txt"]').locator('body')
+    await preview.getByText('Packing list').waitFor({ timeout: 10_000 })
+    await page.screenshot({ path: join(out, 'plain-file.png') })
+  })
+
+  await check('a file of several chunks downloads whole, and in ranges', async () => {
+    await page.getByRole('button', { name: 'Holiday photos' }).click()
+    const url = await downloadUrl(page, 'big.bin')
+    const whole = await get(page, url)
+    expect(whole.status === 200 && same(whole.bytes, plain.files['big.bin']!), 'the whole file matches')
+    const part = await get(page, url, 'bytes=99990-100009')
+    expect(part.status === 206, `status ${part.status}`)
+    expect(same(part.bytes, plain.files['big.bin']!.subarray(99990, 100010)), 'a range across two chunks matches')
+  })
+
+  await check('an empty file downloads', async () => {
+    const r = await get(page, await downloadUrl(page, 'empty.txt'))
+    expect(r.status === 200 && r.bytes.length === 0, `status ${r.status}, ${r.bytes.length} bytes`)
+  })
+
+  await check('an encrypted share opens with its link key, its names decrypted', async () => {
+    await page.goto(link(encrypted.space, encrypted.linkKey))
+    await page.getByRole('heading', { name: 'Tax papers' }).waitFor({ timeout: 20_000 })
+    expect(await page.getByText('Encrypted', { exact: true }).isVisible(), 'it says it\'s encrypted')
+    expect(await page.getByText('1 item can\'t be read').isVisible(), 'the record it can\'t read is counted, not dropped')
+    await page.screenshot({ path: join(out, 'encrypted-share.png') })
+  })
+
+  await check('its files decrypt, a chunk list in continuation records included', async () => {
+    const small = await get(page, await downloadUrl(page, 'return.txt'))
+    expect(same(small.bytes, encrypted.files['return.txt']!), 'return.txt matches')
+    const big = await get(page, await downloadUrl(page, 'scan.bin'))
+    expect(same(big.bytes, encrypted.files['scan.bin']!), 'scan.bin matches')
+    const part = await get(page, await downloadUrl(page, 'scan.bin'), 'bytes=-1000')
+    expect(part.status === 206 && same(part.bytes, encrypted.files['scan.bin']!.subarray(249_000)), 'a suffix range matches')
+  })
+
+  await check('an encrypted share without its key says so', async () => {
+    await page.goto(link(encrypted.space))
+    await page.getByRole('heading', { name: 'This link is missing its key' }).waitFor({ timeout: 20_000 })
+    await page.screenshot({ path: join(out, 'missing-key.png') })
+  })
+
+  await check('a wrong key is refused', async () => {
+    await page.goto(link(encrypted.space, plain.space.length ? 'A'.repeat(43) : ''))
+    await page.getByRole('heading', { name: 'This link no longer opens the share' }).waitFor({ timeout: 20_000 })
+  })
+
+  await check('a plain share opened with a key is refused (a downgrade)', async () => {
+    await page.goto(link(plain.space, encrypted.linkKey))
+    await page.getByRole('heading', { name: 'This share isn\'t what its link says' }).waitFor({ timeout: 20_000 })
+  })
+
+  await check('a space that isn\'t public says it isn\'t shared', async () => {
+    await fetch(`${pds.url}/xrpc/com.atproto.space.updateSpace`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.accessJwt}` },
+      body: JSON.stringify({
+        space: plain.space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/'),
+        policy: { $type: 'com.atproto.memberspace.policy', publicRead: false },
+      }),
+    })
+    await page.goto(`${origin}/`)
+    await page.goto(link(plain.space))
+    await page.getByRole('heading', { name: 'Not shared, or no longer there' }).waitFor({ timeout: 20_000 })
+  })
+
+  await check('the start page opens a pasted atdrive:// link', async () => {
+    await page.goto(`${origin}/`)
+    await page.getByLabel('Link').fill(`atdrive://open?at=${encodeURIComponent(encrypted.space)}#${encrypted.linkKey}`)
+    await page.screenshot({ path: join(out, 'home.png') })
+    await page.getByRole('button', { name: 'Open' }).click()
+    await page.getByRole('heading', { name: 'Tax papers' }).waitFor({ timeout: 20_000 })
+    expect(page.url().includes('/open#at='), 'the address is the share\'s page')
+  })
+
+  await browser.close()
+  stopPreview()
+} finally {
+  await net.close()
+}
+console.log(failures ? `${failures} failed` : 'all passed')
+process.exit(failures ? 1 : 0)

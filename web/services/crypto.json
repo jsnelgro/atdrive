@@ -1,0 +1,61 @@
+{
+  "service": "crypto",
+  "description": "Encrypted drives' cryptography (docs/FORMAT.md, Cryptography), with WebCrypto. Keys never reach Elm: a keyring is a handle, and its keys are non-extractable CryptoKeys.",
+  "definitions": {
+    "KeyringInfo": {
+      "description": "A keyring the service holds: its handle, and each key's ID and fingerprint, oldest first.",
+      "properties": {
+        "keyring": { "type": "string" },
+        "keys": { "elements": { "ref": "KeyInfo" } }
+      }
+    },
+    "KeyInfo": {
+      "properties": { "id": { "type": "string" }, "fingerprint": { "type": "string" } }
+    },
+    "SealedValue": {
+      "description": "A record's `sealed` field: the key it names, and the base64 of nonce, ciphertext and tag.",
+      "properties": { "keyID": { "type": "string" }, "sealed": { "type": "string" } }
+    },
+    "UnsealError": { "enum": ["unknownKey", "authenticationFailed", "malformed"] },
+    "KeyError": { "enum": ["wrongKey", "invalidKey"] }
+  },
+  "functions": {
+    "openLinkKeyring": {
+      "description": "An encrypted share's keyring, from its link record's `keyring` (base64) and the link key (base64url, from the link). `wrongKey` if it doesn't open.",
+      "args": {
+        "properties": {
+          "space": { "type": "string" },
+          "linkKey": { "type": "string" },
+          "wrapped": { "type": "string" }
+        }
+      },
+      "returns": { "ref": "KeyringInfo" },
+      "errors": { "ref": "KeyError" }
+    },
+    "importKeys": {
+      "description": "A keyring of raw keys (base64), oldest first: the retired keys a drive's settings publish.",
+      "args": { "properties": { "keys": { "elements": { "type": "string" } } } },
+      "returns": { "ref": "KeyringInfo" },
+      "errors": { "ref": "KeyError" }
+    },
+    "unseal": {
+      "description": "Opens a sealed record with the keyring's key it names, checking it was sealed for this space, collection and record key. Returns the sealed fields as JSON.",
+      "args": {
+        "properties": {
+          "keyring": { "type": "string" },
+          "sealed": { "ref": "SealedValue" },
+          "space": { "type": "string" },
+          "collection": { "type": "string" },
+          "rkey": { "type": "string" }
+        }
+      },
+      "returns": { "properties": { "value": { "type": "json" } } },
+      "errors": { "ref": "UnsealError" }
+    },
+    "forget": {
+      "description": "Drops a keyring.",
+      "args": { "properties": { "keyring": { "type": "string" } } },
+      "returns": { "type": "unit" }
+    }
+  }
+}

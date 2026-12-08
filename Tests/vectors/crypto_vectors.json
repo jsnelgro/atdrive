@@ -1,0 +1,28 @@
+{
+  "approval": "13817 56975 50237 39346",
+  "chunk": "2d3721082d09ecb9460eb8dfac731a504ddc3aca70ade9857fbdcf",
+  "chunkID": "D8eYAVbzHBPtTPb8wF9ey4wVMFVNyzGL0QRQNKQv5+8",
+  "chunkerSeed": "9de4cb1a0dee7be65dcefed7a26e5202e428e9cfa2fc1f6c681516b9a6d896a3",
+  "ct": "6RTGGnEqmiTXJnvtxW2McyalmayX2QzPQ6N+gXS70EqHbHO7fzL2X6uxb96Ye5mov3z/S9Tie8RsRfcKc5ocMCz9pdRCjAXRHSFV+qE4yrM",
+  "devicePrivateKey": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+  "enc": "YFpyXSpK3+6xop4X7dYhwbdZPujNvESsbEq24vgF0jw",
+  "fingerprint": "3beb7a57a809dfa1ff6b8b2cc00976738e7d3fc69c3ea0b737bbec79477f1e46",
+  "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "keyID": "19a109e328d0060e",
+  "link": "wMHCw8TFxsfIycrLm1tBMvLO/y4AZZKoI5ABuq4Cg6AjzB6POfQmYCbzcEFQXsqYKxn0/AaLd6xP8Xv3zVx/nylQoH2S16LxYL6nQDUTnwt3xYgTJtYxk+Tlakw",
+  "linkKey": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+  "recovery": "sLGys7S1tre4ubq7surOhXaASA0i+YRvE67fiKhkH9pNLk6FBBqqAy2JiCj/ZztusZ6BYJNd3mjWi4XFU6zpiVhHwxbpGkT7kgt9mj1AqaNNhHdBloHVC3B+CbY",
+  "recoveryKey": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+  "request": "75072 13784 51285 79643",
+  "sealing": "oKGio6SlpqeoqaqrVgWNW76n6K8RN+nPsSg4pGsH2DBDWLKZ7L+FeP09DKBLKyembSf1nAhtmTrm+A",
+  "sealingRecord": {
+    "collection": "app.atdrive.node",
+    "payload": "{\"name\":\"notes.txt\",\"size\":42}",
+    "rkey": "3jzfcijpj2z2a"
+  },
+  "secondKey": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoM",
+  "secondKeyID": "f213ce917cfeb78c",
+  "sender": "ST6C/HRGSlkmiBdiPSBTxeuOLMSpiLT+4XnsawENUx0",
+  "space": "at://did:plc:test/space/app.atdrive.drive/default",
+  "verification": "72489 95147 36810 81200 30401 64284 64238 07180"
+}

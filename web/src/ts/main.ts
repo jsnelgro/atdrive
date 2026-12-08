@@ -1,0 +1,39 @@
+// The page: the Elm UI (Main.elm), the worker it talks to, and the service worker that serves
+// files from the worker.
+
+// @ts-expect-error: compiled by vite-plugin-elm
+import { Elm } from '../elm/Main.elm'
+import type { PortMessage } from './fileProtocol.ts'
+import Worker from './worker.ts?worker'
+
+type Ports = {
+  toWorker: { subscribe(f: (value: unknown) => void): void }
+  fromWorker: { send(value: unknown): void }
+}
+
+const worker = new Worker()
+const app = Elm.Main.init({ flags: { origin: location.origin } }) as { ports: Ports }
+
+app.ports.toWorker.subscribe((value) => worker.postMessage({ type: 'elm', value }))
+worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {
+  if (event.data.type === 'elm') app.ports.fromWorker.send(event.data.value)
+}
+
+/** Gives the service worker a port to this tab's worker, which serves `/file/…` URLs. */
+function connect(serviceWorker: ServiceWorker) {
+  const channel = new MessageChannel()
+  worker.postMessage({ type: 'port', port: channel.port1 }, [channel.port1])
+  serviceWorker.postMessage({ type: 'atdrive-port' } satisfies PortMessage, [channel.port2])
+}
+
+if ('serviceWorker' in navigator) {
+  const url = import.meta.env.DEV ? '/src/ts/sw.ts' : '/sw.js'
+  navigator.serviceWorker
+    .register(url, { type: import.meta.env.DEV ? 'module' : 'classic', scope: '/' })
+    .catch((e) => console.error('the service worker failed to register:', e))
+  // A new service worker (the first, or an update) controls the page once it's claimed it.
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
+  })
+  if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
+}

@@ -1,0 +1,30 @@
+{
+  "service": "files",
+  "description": "Serving files to the page: a plan Elm made is registered here, and the service worker streams it from the chunks (fetched, checked, decrypted) at the URLs this returns.",
+  "definitions": {
+    "Chunk": {
+      "description": "One chunk: its blob's CID and size as stored, and for an encrypted chunk its ID (base64), which decrypts it.",
+      "properties": { "cid": { "type": "string" }, "size": { "type": "int" } },
+      "optionalProperties": { "id": { "type": "string" } }
+    }
+  },
+  "functions": {
+    "register": {
+      "description": "Registers a file to serve from `repo`'s blobs in the session's space. `size` is the file's (plaintext) size, `sha256` its hex digest, checked when the whole file is served. Returns its URL, and the same URL as an attachment (a download).",
+      "args": {
+        "properties": {
+          "session": { "type": "string" },
+          "repo": { "type": "string" },
+          "name": { "type": "string" },
+          "mimeType": { "type": "string" },
+          "size": { "type": "int" },
+          "chunks": { "elements": { "ref": "Chunk" } }
+        },
+        "optionalProperties": { "sha256": { "type": "string" } }
+      },
+      "returns": {
+        "properties": { "url": { "type": "string" }, "downloadUrl": { "type": "string" } }
+      }
+    }
+  }
+}

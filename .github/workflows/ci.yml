@@ -24,6 +24,18 @@ jobs:
       - name: Static build (x86_64)
         run: scripts/build-static.sh x86_64
 
+  # The web client (web/): unit tests and the build, then end to end against the reference PDS
+  # in the runner's Chrome.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test, build, and run end to end
+        run: scripts/test-web.sh --e2e
+
   macos:
     runs-on: macos-latest
     steps:

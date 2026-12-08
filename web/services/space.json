@@ -1,0 +1,64 @@
+{
+  "service": "space",
+  "description": "Reading a space as someone other than its owner (0016, credential flow): a credential from the space's host, bound to a fresh P-256 key, signed requests, and verified commits. Signed out for now: only a public space lets that through.",
+  "definitions": {
+    "Error": {
+      "description": "Why a space couldn't be read. `network` and `failed` say nothing about the space itself.",
+      "discriminator": "kind",
+      "mapping": {
+        "notShared": {},
+        "deleted": {},
+        "suspended": { "properties": { "reason": { "type": "string" } } },
+        "appNotAllowed": {},
+        "unverified": { "properties": { "message": { "type": "string" } } },
+        "network": { "properties": { "message": { "type": "string" } } },
+        "failed": {
+          "properties": { "message": { "type": "string" } },
+          "optionalProperties": { "error": { "type": "string" }, "status": { "type": "int" } }
+        }
+      }
+    },
+    "StoredRecord": {
+      "description": "A record as the repo holds it, in atproto JSON (bytes as {\"$bytes\"}, blobs as blob refs), its CID checked against the verified commit.",
+      "properties": {
+        "collection": { "type": "string" },
+        "rkey": { "type": "string" },
+        "cid": { "type": "string" },
+        "value": { "type": "json" }
+      }
+    }
+  },
+  "functions": {
+    "connect": {
+      "description": "Gets a credential for `space` (its at:// address) from `pds`, its authority's PDS. The session renews it as needed.",
+      "args": { "properties": { "space": { "type": "string" }, "pds": { "type": "string" } } },
+      "returns": {
+        "properties": { "session": { "type": "string" } },
+        "optionalProperties": { "spaceRev": { "type": "string" } }
+      },
+      "errors": { "ref": "Error" }
+    },
+    "readRepo": {
+      "description": "Every record `repo` has in the session's space, in one verified listing: the commit checked with its MAC (keyed by `kemKey`, the repo owner's #atproto_kem), and every record's CID against it.",
+      "args": {
+        "properties": {
+          "session": { "type": "string" },
+          "repo": { "type": "string" },
+          "kemKey": { "type": "string" }
+        }
+      },
+      "returns": {
+        "properties": {
+          "rev": { "type": "string" },
+          "records": { "elements": { "ref": "StoredRecord" } }
+        }
+      },
+      "errors": { "ref": "Error" }
+    },
+    "disconnect": {
+      "description": "Forgets a session and its credential.",
+      "args": { "properties": { "session": { "type": "string" } } },
+      "returns": { "type": "unit" }
+    }
+  }
+}
