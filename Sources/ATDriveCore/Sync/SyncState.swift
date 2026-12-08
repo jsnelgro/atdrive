@@ -8,6 +8,12 @@ public enum SyncError: Error, CustomStringConvertible, Equatable {
     case otherAccount(folder: String, owner: String)
     case alreadyRunning(String)
     case notAFolder(String)
+    /// The folder is (in) ATDrive's own Finder folder (`CloudFolders`).
+    case insideFinderFolder(String)
+    /// The folder is in one another sync app keeps (`CloudFolders`).
+    case insideCloudFolder(folder: String, app: String)
+    /// The folder has one another sync app keeps inside it (`CloudFolders`).
+    case containsCloudFolder(folder: String, cloud: String)
 
     public var description: String {
         switch self {
@@ -27,6 +33,16 @@ public enum SyncError: Error, CustomStringConvertible, Equatable {
             "\(folder) is already being synced by another `atdrive sync`"
         case .notAFolder(let path):
             "\(path) is not a folder"
+        case .insideFinderFolder(let folder):
+            "\(folder) is in ATDrive's Finder folder, which Finder already keeps in sync with the drive. Syncing "
+                + "it again would upload every change twice, and the sync's own files over and over. Use it as "
+                + "it is, or sync a folder outside ~/Library/CloudStorage"
+        case .insideCloudFolder(let folder, let app):
+            "\(folder) is in a folder that \(app) keeps in sync. Two sync apps on one folder keep sending each "
+                + "other's changes round: choose a folder outside ~/Library/CloudStorage and iCloud Drive"
+        case .containsCloudFolder(let folder, let cloud):
+            "\(folder) has \(cloud) inside it, which other sync apps keep in sync. Two sync apps on one folder "
+                + "keep sending each other's changes round: choose a folder that doesn't contain it"
         }
     }
 }

@@ -111,7 +111,9 @@ integration (menu-bar app + File Provider extension) is macOS only.
     move local files to this computer's trash (`SystemTrash.swift`: the freedesktop.org spec on Linux).
   - `Sync/`: two-way folder sync (`atdrive sync`, the Linux "drive folder"). `SyncPlan` is the pure
     three-way merge (last agreed state vs. folder vs. drive, keyed by node ID); `FolderSync` /
-    `SyncRun` apply it with POSIX calls; `FolderWatcher` is inotify. See PLAN.md, "Folder sync".
+    `SyncRun` apply it with POSIX calls; `FolderWatcher` is inotify. `CloudFolders` keeps it out
+    of folders other sync apps keep on a Mac (ATDrive's own Finder folder would loop). See
+    PLAN.md, "Folder sync".
 - `Sources/atdrive`: the CLI (swift-argument-parser). Commands are thin; logic belongs in the core.
 - `Sources/Mac` (targets added in Package.swift only `#if os(macOS)`, Swift 5 language mode):
   - `FileProvider/`: `NSFileProviderReplicatedExtension`. `DriveIndex` caches trees by repo

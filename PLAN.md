@@ -142,7 +142,10 @@ moved).
   contents. A folder deleted on the drive that still holds ignored files here stays here (and
   stays in the state, so putting something new in it brings it back on the drive).
 - **Guards:** it stops if the folder or `.atdrive` disappears, refuses a folder synced with
-  another account, and takes a lock so only one sync runs per folder. Files changed in the last
+  another account, and takes a lock so only one sync runs per folder. On a Mac it refuses a
+  folder another sync app keeps (`CloudFolders`: `~/Library/CloudStorage`, iCloud Drive), above
+  all ATDrive's own Finder folder, where Finder would upload `.atdrive` and loop; the extension
+  keeps `SyncIgnore`'s names on the Mac too, in case one gets in. Files changed in the last
   couple of seconds wait (they may still be being written).
 
 ## Conflict rules
