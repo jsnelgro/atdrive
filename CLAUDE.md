@@ -127,7 +127,8 @@ integration (menu-bar app + File Provider extension) is macOS only.
     that loads the library, as Xcode does.
   - `App/`: SwiftUI `MenuBarExtra`. Signs in, adds the File Provider domain, polls with
     `signalEnumerator`, and keeps `~/atdrive` (`sync.folder`) a link to the Finder folder
-    (`AppModel.keepFolderLinked`; the sandbox lets it touch `~/atdrive` only).
+    (`AppModel.keepFolderLinked`; the sandbox lets it into `~/atdrive`, and anywhere else once
+    chosen in Settings: `FolderAccess`, a security-scoped bookmark).
   - `Support/`: shared by both. App Group container (the ID comes from Info.plist
     `ATDriveAppGroup`, filled in at build time) and the domain. `FinderRequests.swift`: how
     Finder's actions (sharing, Restore Previous Version…) reach the app (the extension can't show

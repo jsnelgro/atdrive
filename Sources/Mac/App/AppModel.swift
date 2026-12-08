@@ -204,7 +204,8 @@ final class AppModel {
         driveMode = nil
         lastChecked = nil
         // The link would point at nothing once the drive leaves Finder.
-        FinderLink.remove(linkedFolder ?? syncFolder)
+        let link = linkedFolder ?? syncFolder
+        _ = await FolderAccess.reaching(Self.parent(of: link)) { FinderLink.remove(link) }
         linkedFolder = nil
         folderNote = nil
         if let container = AppGroup.containerURL { FinderFolderRecord.delete(container: container) }
@@ -550,8 +551,16 @@ final class AppModel {
             if FinderFolderRecord.load(container: container) != record { try? record.save(container: container) }
         }
         let path = syncFolder
+        if let linkedFolder, linkedFolder != path {
+            _ = await FolderAccess.reaching(Self.parent(of: linkedFolder)) { FinderLink.remove(linkedFolder) }
+            self.linkedFolder = nil
+        }
+        await FolderAccess.reaching(Self.parent(of: path)) { await placeLink(at: path, to: finder) }
+    }
+
+    /// `keepFolderLinked`, with access to the folder the link goes in.
+    private func placeLink(at path: String, to finder: URL) async {
         let shown = syncFolderDisplay
-        if let linkedFolder, linkedFolder != path { FinderLink.remove(linkedFolder) }
         var note: String?
         if FinderLink.existing(at: path) == .syncedFolder {
             guard let joined = await joinedDrive() else { return }
@@ -581,12 +590,32 @@ final class AppModel {
                     + "sync.folder in ~/.config/atdrive/config.toml to another place."
             }
         } catch {
-            // Most likely outside what the app may touch (~/atdrive): the atdrive command can.
+            // Most likely a place the sandbox doesn't let the app into, until it's chosen.
             note =
-                "Couldn't put a link to your drive at \(shown) (\(error.localizedDescription)). Run `atdrive sync` "
-                + "in Terminal (with the atdrive command inside ATDrive) to make it."
+                "Couldn't put a link to your drive at \(shown) (\(error.localizedDescription)). Choose where it "
+                + "goes in Settings (Choose…), which lets ATDrive in there, or run `atdrive sync` (the atdrive "
+                + "command inside ATDrive) to make it."
         }
         setFolderNote(note)
+    }
+
+    private static func parent(of path: String) -> String {
+        URL(fileURLWithPath: path).deletingLastPathComponent().path
+    }
+
+    /// Asks where the link to the drive goes (a folder; the link keeps its name), lets the app
+    /// into that folder from now on (`FolderAccess`), saves it as `sync.folder`, and moves the
+    /// link there.
+    func chooseSyncFolder() {
+        let current = URL(fileURLWithPath: syncFolder)
+        guard
+            let chosen = FolderAccess.choose(
+                name: current.lastPathComponent, startingIn: current.deletingLastPathComponent())
+        else { return }
+        let home = UserConfig.home.path
+        let written = chosen.hasPrefix(home + "/") ? "~" + chosen.dropFirst(home.count) : chosen
+        updateConfig { $0.syncFolder = written }
+        Task { await keepFolderLinked() }
     }
 
     /// Shows it in Settings, and in the menu when it's news.

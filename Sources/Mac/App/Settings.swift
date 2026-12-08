@@ -222,10 +222,15 @@ struct SettingsView: View {
                     )
                 }
                 if app.signedInHandle != nil {
-                    LabeledContent("Your drive in Terminal", value: app.syncFolderDisplay)
+                    LabeledContent("Your drive in Terminal") {
+                        HStack {
+                            Text(app.syncFolderDisplay)
+                            Button("Choose…") { app.chooseSyncFolder() }
+                        }
+                    }
                     Text(
                         app.folderNote
-                            ?? "A link to your drive's folder in Finder, which keeps it in sync. sync.folder in config.toml puts it elsewhere."
+                            ?? "A link to your drive's folder in Finder, which keeps it in sync. It's sync.folder in config.toml."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
