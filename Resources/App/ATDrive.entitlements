@@ -9,8 +9,11 @@
 	<!-- Sign-in: the browser redirects back to a listener on 127.0.0.1. -->
 	<key>com.apple.security.network.server</key>
 	<true/>
-	<!-- Download… from a link: saving into the folder the user picks. -->
+	<!-- Download… from a link: saving into the folder the user picks. Settings > Choose…: the
+	     folder the link to the drive goes in (sync.folder), remembered as a bookmark. -->
 	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.bookmarks.app-scope</key>
 	<true/>
 	<!-- Settings: ~/.config/atdrive/config.toml, the same file the atdrive CLI reads. "/.config"
 	     (no trailing slash: that path alone, not what's in it) lets it create ~/.config if there's
@@ -19,6 +22,11 @@
 	<array>
 		<string>/.config</string>
 		<string>/.config/atdrive/</string>
+		<!-- ~/atdrive (sync.folder's default): a link to the drive's Finder folder, so it's at a
+		     short path in Terminal. A folder `atdrive sync` kept there is synced once more and
+		     moved to the Trash first, so its contents too. Anywhere else is chosen in Settings. -->
+		<string>/atdrive</string>
+		<string>/atdrive/</string>
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>

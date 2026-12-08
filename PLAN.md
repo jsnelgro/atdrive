@@ -145,7 +145,12 @@ moved).
   another account, and takes a lock so only one sync runs per folder. On a Mac it refuses a
   folder another sync app keeps (`CloudFolders`: `~/Library/CloudStorage`, iCloud Drive), above
   all ATDrive's own Finder folder, where Finder would upload `.atdrive` and loop; the extension
-  keeps `SyncIgnore`'s names on the Mac too, in case one gets in. Files changed in the last
+  keeps `SyncIgnore`'s names on the Mac too, in case one gets in.
+- **On a Mac with the app** there's no second copy: `sync.folder` (`~/atdrive`) is a link to the
+  Finder folder, which the app keeps (`FinderLink`; mended when the Finder folder's name changes,
+  removed at sign-out). It replaces only its own links. A folder `atdrive sync` kept there is
+  synced once more (`FinderLink.retire`; not while another sync holds its lock) and moved to the
+  Trash, with what only it had (ignored, unsyncable) listed. Files changed in the last
   couple of seconds wait (they may still be being written).
 
 ## Conflict rules

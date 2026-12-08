@@ -36,7 +36,7 @@ public enum UserConfig {
 
     /// The real home folder. Sandboxed, `FileManager`'s is the app's container; the app's
     /// entitlements let it into `~/.config/atdrive` there and nowhere else.
-    static var home: URL {
+    public static var home: URL {
         if let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir {
             return URL(fileURLWithPath: String(cString: directory), isDirectory: true)
         }

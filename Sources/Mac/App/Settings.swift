@@ -221,6 +221,21 @@ struct SettingsView: View {
                         "New things they ignore stay on this Mac, as do those .atdriveignore files ignore (always) and ignore.patterns in config.toml lists."
                     )
                 }
+                if app.signedInHandle != nil {
+                    LabeledContent("Your drive in Terminal") {
+                        HStack {
+                            Text(app.syncFolderDisplay)
+                            Button("Choose…") { app.chooseSyncFolder() }
+                        }
+                    }
+                    Text(
+                        app.folderNote
+                            ?? "A link to your drive's folder in Finder, which keeps it in sync. It's sync.folder in config.toml."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Saved in ~/.config/atdrive/config.toml, which the atdrive command uses too.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

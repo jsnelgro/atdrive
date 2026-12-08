@@ -140,8 +140,10 @@ public final class FolderSync {
 
     /// One pass. `checkRemote: false` skips checking the drive unless something changed here
     /// (use it when woken by a local change, between regular checks of the drive).
+    /// `downloading: false` leaves new and changed files on the drive for the next pass: for a
+    /// last pass before the folder is put away (`FinderLink.retire`), which only has to send.
     @discardableResult
-    public func sync(checkRemote: Bool = true) async throws -> Result {
+    public func sync(checkRemote: Bool = true, downloading: Bool = true) async throws -> Result {
         guard LocalFS.isFolder(root) else { throw SyncError.folderMissing(root) }
         guard LocalFS.exists(folder.stateFile) else { throw SyncError.stateMissing(root) }
         recoverStaging()
@@ -212,7 +214,7 @@ public final class FolderSync {
         do {
             try run.arrangeFolder()
             try await run.updateDrive()
-            try await run.download()
+            if downloading { try await run.download() }
         } catch {
             failure = error
         }

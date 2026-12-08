@@ -113,7 +113,9 @@ integration (menu-bar app + File Provider extension) is macOS only.
   - `Sync/`: two-way folder sync (`atdrive sync`, the Linux "drive folder"). `SyncPlan` is the pure
     three-way merge (last agreed state vs. folder vs. drive, keyed by node ID); `FolderSync` /
     `SyncRun` apply it with POSIX calls; `FolderWatcher` is inotify. `CloudFolders` keeps it out
-    of folders other sync apps keep on a Mac (ATDrive's own Finder folder would loop). See
+    of folders other sync apps keep on a Mac (ATDrive's own Finder folder would loop). On a Mac
+    with the app, `sync.folder` is instead a link to the Finder folder (`FinderLink`, kept by the
+    app; a folder `atdrive sync` kept there is synced once more and moved to the Trash). See
     PLAN.md, "Folder sync".
 - `Sources/atdrive`: the CLI (swift-argument-parser). Commands are thin; logic belongs in the core.
 - `Sources/Mac` (targets added in Package.swift only `#if os(macOS)`, Swift 5 language mode):
@@ -124,7 +126,9 @@ integration (menu-bar app + File Provider extension) is macOS only.
     gives executables one. `build-app.sh` links a code-free executable with `-e _NSExtensionMain`
     that loads the library, as Xcode does.
   - `App/`: SwiftUI `MenuBarExtra`. Signs in, adds the File Provider domain, polls with
-    `signalEnumerator`.
+    `signalEnumerator`, and keeps `~/atdrive` (`sync.folder`) a link to the Finder folder
+    (`AppModel.keepFolderLinked`; the sandbox lets it into `~/atdrive`, and anywhere else once
+    chosen in Settings: `FolderAccess`, a security-scoped bookmark).
   - `Support/`: shared by both. App Group container (the ID comes from Info.plist
     `ATDriveAppGroup`, filled in at build time) and the domain. `FinderRequests.swift`: how
     Finder's actions (sharing, Restore Previous Version…) reach the app (the extension can't show
