@@ -60,11 +60,7 @@ atdrive rm -r /archive/taxes
 Get the latest api by running `atdrive` or `atdrive --help`:
 
 ```txt
-OVERVIEW: A file drive stored privately in your atproto
-account (atproto spaces).
-
-Paths in the drive always start from the top:
-/photos/cat.jpg. Start with
+Paths in the drive always start from the top: /photos/cat.jpg. Start with
 `atdrive login <handle>`.
 
 USAGE: atdrive <subcommand>
@@ -74,12 +70,10 @@ OPTIONS:
   -h, --help              Show help information.
 
 SUBCOMMANDS:
-  login                   Sign in through your account's
-                          sign-in page in the browser.
-  logout                  Log out and revoke the saved
-                          session.
-  whoami                  Show the logged-in account and
-                          where its drive lives.
+  login                   Sign in through your account's sign-in page in the
+                          browser.
+  logout                  Log out and revoke the saved session.
+  whoami                  Show the logged-in account and where its drive lives.
   ls                      List a folder.
   tree                    Show a folder and everything in it.
   put                     Upload files or folders.
@@ -87,37 +81,34 @@ SUBCOMMANDS:
   cat                     Print a file to standard output.
   mkdir                   Create folders.
   mv                      Rename or move a file or folder.
-  rm                      Delete files or folders (they go to
-                          the trash).
-  sync                    Keep a folder on this computer in
-                          sync with the drive.
-  share                   Share a file or folder with people,
-                          or, naming nobody, with a public
-                          link.
-  unshare                 Take people off a share, or, naming
-                          nobody, stop sharing it.
-  shares                  What you share (with whom, and its
-                          link), and what's shared with you.
-  accept                  Add something shared with you to your
-                          drive: one waiting for you, or from
-                          its link.
-  decline                 Say no to something shared with you:
-                          it stops waiting for you.
-  verify                  Check someone's sharing key with a
-                          code you both compare.
-  history                 Show what changed: when, how, on
-                          which device, and where.
-  restore                 Bring something back: from the
-                          trash, or as it was before its last
-                          change.
-  trash                   What's in the trash (`--all`: with
-                          what was deleted along with its
-                          folder).
-  encryption              Whether the drive is encrypted, and
-                          what's left to convert; turning it
-                          on or off.
-  devices                 The devices that hold the drive's
-                          keys, and those asking for them.
+  rm                      Delete files or folders (they go to the trash).
+  sync                    Keep a folder on this computer in sync with the drive.
+  share                   Share a file or folder with people, or, naming
+                          nobody, with a public link.
+  unshare                 Take people off a share, or, naming nobody, stop
+                          sharing it.
+  shares                  What you share (with whom, and its link), and what's
+                          shared with you.
+  accept                  Add something shared with you to your drive: one
+                          waiting for you, or from its link.
+  decline                 Say no to something shared with you: it stops waiting
+                          for you.
+  verify                  Check someone's sharing key with a code you both
+                          compare.
+  history                 Show what changed: when, how, on which device, and
+                          where.
+  restore                 Bring something back: from the trash, or as it was
+                          before its last change.
+  trash                   What's in the trash (`--all`: with what was deleted
+                          along with its folder).
+  encryption              Whether the drive is encrypted, and what's left to
+                          convert; turning it on or off.
+  devices                 The devices that hold the drive's keys, and those
+                          asking for them.
+  config                  Show this computer's settings, and where they and
+                          your secrets are kept.
+  spaces                  List the spaces in your Spaces folder: other apps'
+                          data, and spaces shared with you.
   dev                     For developing and testing ATDrive.
 
   See 'atdrive help <subcommand>' for detailed help.
