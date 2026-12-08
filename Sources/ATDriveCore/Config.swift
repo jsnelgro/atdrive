@@ -13,6 +13,18 @@ public struct LocalConfig: Sendable, Equatable {
 
     public static let minimumSyncInterval = 5
 
+    /// The synced folder: what `atdrive sync` keeps in sync when it isn't given one, and what
+    /// `atdrive sync --install` keeps in sync. As written in the file: `~` is the home folder
+    /// (`syncFolderPath`).
+    public var syncFolder = "~/atdrive"
+
+    /// `syncFolder` as a path, `~` being `home`.
+    public func syncFolderPath(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+        let path =
+            syncFolder == "~" ? home : syncFolder.hasPrefix("~/") ? home + syncFolder.dropFirst() : syncFolder
+        return URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
     /// Show what's in every space you're in (other apps' data, and spaces shared with you) as a
     /// read-only folder at the top of the drive (`spacesFolder`): in Finder, a synced folder and
     /// the CLI. Off by default: it downloads other people's data, and (once ATDrive's scope is
@@ -69,6 +81,18 @@ public struct LocalConfig: Sendable, Equatable {
                 return nil
             },
             value: { .integer($0.syncInterval) }),
+        Setting(
+            key: "sync.folder",
+            help: "The folder atdrive sync keeps in sync when it isn't given one (~ is your home folder).",
+            read: { config, value in
+                guard case .string(let folder) = value else { return "must be text, in quotes" }
+                guard folder == "~" || folder.hasPrefix("~/") || folder.hasPrefix("/") else {
+                    return "must be a full path: starting with / or ~/"
+                }
+                config.syncFolder = folder
+                return nil
+            },
+            value: { .string($0.syncFolder) }),
         Setting(
             key: "spaces.enabled",
             help:
@@ -159,9 +183,10 @@ public struct LocalConfig: Sendable, Equatable {
 
 /// `config.toml`: `LocalConfig` as a file.
 ///
-/// The CLI's is `$ATDRIVE_CONFIG_DIR/config.toml`, or `$XDG_CONFIG_HOME/atdrive/config.toml`
-/// (`~/.config/atdrive/config.toml`). The Mac app, which can't see your shell's variables, always
-/// uses `~/.config/atdrive/config.toml`.
+/// The CLI's is `$ATDRIVE_CONFIG_DIR/config.toml`, or else `~/.config/atdrive/config.toml`
+/// (on Linux, `$XDG_CONFIG_HOME/atdrive/config.toml` if that's set). The Mac app, which can't see
+/// your shell's variables, always uses `~/.config/atdrive/config.toml`; so on a Mac the CLI does
+/// too, unless `ATDRIVE_CONFIG_DIR` says otherwise (`isTheMacApps` tells).
 public struct ConfigFile: Sendable {
     public let url: URL
 
@@ -169,12 +194,22 @@ public struct ConfigFile: Sendable {
         self.url = url
     }
 
+    /// Whether the CLI follows `XDG_CONFIG_HOME`: not on a Mac, where the app can't.
+    #if os(macOS)
+        public static let followsXDGConfigHome = false
+    #else
+        public static let followsXDGConfigHome = true
+    #endif
+
     /// The CLI's.
-    public static func standard(environment: [String: String] = ProcessInfo.processInfo.environment) -> ConfigFile {
+    public static func standard(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        followingXDG: Bool = followsXDGConfigHome
+    ) -> ConfigFile {
         let directory: URL
         if let configured = environment["ATDRIVE_CONFIG_DIR"], !configured.isEmpty {
             directory = URL(fileURLWithPath: (configured as NSString).expandingTildeInPath, isDirectory: true)
-        } else if let xdg = environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
+        } else if followingXDG, let xdg = environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
             directory = URL(fileURLWithPath: xdg, isDirectory: true).appendingPathComponent("atdrive")
         } else {
             directory = FileManager.default.homeDirectoryForCurrentUser
@@ -187,6 +222,11 @@ public struct ConfigFile: Sendable {
     /// home folder, not its container).
     public static func inHome(_ home: URL) -> ConfigFile {
         ConfigFile(url: home.appendingPathComponent(".config/atdrive/config.toml"))
+    }
+
+    /// Whether this is the file the Mac app reads (`inHome`), for home folder `home`.
+    public func isTheMacApps(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        url.standardizedFileURL.path == Self.inHome(home).url.standardizedFileURL.path
     }
 
     /// The settings, and how each came to be.

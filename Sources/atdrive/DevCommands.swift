@@ -67,17 +67,18 @@ enum IgnoredCommand {
         - In the drive, by the ignore files in it: things that got in before they were ignored, or from somewhere that doesn't ignore them. Your own files only: not shares, or the Spaces folder.
         A synced folder's own .atdrive folder never counts.
 
-        The synced folder is the one `atdrive sync --install` set up, or else ~/atdrive (--folder names another). Either way, it has to be one `atdrive sync` keeps in sync with this drive: any other folder is refused.
+        The synced folder is the one `atdrive sync --install` set up, or else sync.folder in config.toml (~/atdrive unless set; --folder names another). Either way, it has to be one `atdrive sync` keeps in sync with this drive: any other folder is refused.
         """
     static let folderHelp: ArgumentHelp =
-        "The synced folder (default: the one `atdrive sync --install` set up, or ~/atdrive)."
+        "The synced folder (default: the one `atdrive sync --install` set up, or sync.folder in config.toml)."
 
     static func find(folder named: String?) async throws -> (JoinedDrive, IgnoredFiles.Found) {
-        let settings = try ConfigFile.standard().load().ignore
+        let config = try ConfigFile.standard().load()
+        let settings = config.ignore
         let context = try await Context.load()
         func expand(_ path: String) -> String { NSString(string: path).expandingTildeInPath }
         let folder = try IgnoredFiles.folder(
-            named: named.map(expand), installed: Service.installedFolder, standard: expand("~/atdrive"),
+            named: named.map(expand), installed: Service.installedFolder, standard: config.syncFolderPath(),
             drive: context.drive)
         switch folder {
         case .named(let path), .standard(let path): print("Synced folder: \(path)")
@@ -88,7 +89,8 @@ enum IgnoredCommand {
             )
         case .none(nil):
             print(
-                "No synced folder (none set up by `atdrive sync --install`, and ~/atdrive isn't one): only the drive.")
+                "No synced folder (none set up by `atdrive sync --install`, and \(config.syncFolderPath()) isn't one): only the drive."
+            )
         }
         return (context.joined, try await IgnoredFiles.find(in: context.joined, folder: folder, settings: settings))
     }
