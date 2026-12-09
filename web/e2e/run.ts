@@ -406,7 +406,14 @@ try {
     await focusOn(page, 'packing.ts')
     await page.keyboard.press('Enter')
     await addressIs(page, (url) => url.hash.includes('&path=/Trip/packing.ts') && !url.hash.includes('q='), 'changed')
+    // The page, not only the address (which changes first): opened in its folder, no search.
+    const opened = page.getByRole('heading', { name: 'packing.ts' })
+    await opened.waitFor({ timeout: 10_000 })
+    await page.locator('.rows:not(.results)').waitFor({ timeout: 10_000 })
     await page.goBack()
+    // And the page again, once it has heard of Back (which comes after the address changes):
+    // typing before that would be undone by it.
+    await opened.waitFor({ state: 'detached', timeout: 10_000 })
     await found.getByRole('link', { name: /packing\.ts/ }).waitFor({ timeout: 10_000 })
     expect((await page.locator('#search').inputValue()) === 'pack', 'the search box has it again')
     // A filter alone lists what's in the share of that kind.
