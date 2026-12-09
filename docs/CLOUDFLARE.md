@@ -20,7 +20,7 @@ comment on it.
 - `web/hosting/cloudflare/worker.ts`: runs only for `/client-metadata.json` (below) and
   `/.well-known/apple-app-site-association` (served as JSON); everything else is the files.
 - `scripts/deploy-web.sh`: `build` (no credentials), then `preview <name>`, `delete <name>` or
-  `production`. It builds the way a release is built (`scripts/build-web-release.sh`, then the
+  `production`, and `check <url>` (the page answers, and `client-metadata.json` names its host). It builds the way a release is built (`scripts/build-web-release.sh`, then the
   archive's `configure.sh`, which checks every file against `release.json` and prints the
   fingerprint), so my.atdrive.app serves the published release byte for byte.
 - `.github/workflows/web-preview.yml` (pull requests, `main`) and `web-deploy.yml` (releases,

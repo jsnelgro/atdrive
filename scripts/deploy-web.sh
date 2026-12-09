@@ -11,6 +11,8 @@
 #       Deletes the Preview <name>.
 #   scripts/deploy-web.sh production
 #       Deploys web/.deploy/site to my.atdrive.app (and atdrive-web.<subdomain>.workers.dev).
+#   scripts/deploy-web.sh check <url>
+#       Checks a deployment answers: the page, a route, and client-metadata.json for its host.
 #
 # `build` builds the web client of <dir> (a checkout; this repository by default), so a pull
 # request's code can be built with this checkout's deploy files, and without the credentials the
@@ -32,7 +34,7 @@ placeholder=https://atdrive-host.invalid
 site="$root/web/.deploy/site"
 
 fail() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 wrangler() { (cd "$root/web" && npx --yes "wrangler@$wrangler_version" "$@"); }
 
@@ -111,6 +113,26 @@ case "${1:-}" in
   production)
     need_site
     wrangler deploy
+    ;;
+  check)
+    url=${2%/}
+    [[ "$url" =~ ^https://[a-z0-9.-]+$ ]] || fail "check takes https://<host>"
+    # A new hostname can take a few seconds to answer everywhere.
+    for attempt in 1 2 3 4 5 6; do
+      curl -fsS -o /dev/null "$url/" 2>/dev/null && break
+      ((attempt < 6)) || fail "$url/ doesn't answer"
+      sleep 10
+    done
+    for path in / /open /oauth/callback; do
+      type=$(curl -fsS -o /dev/null -w '%{content_type}' "$url$path") || fail "$url$path failed"
+      [[ "$type" == text/html* ]] || fail "$url$path is $type, not the page"
+    done
+    curl -fsS "$url/client-metadata.json" | node -e '
+      const want = process.argv[1] + "/client-metadata.json"
+      const { client_id } = JSON.parse(require("fs").readFileSync(0, "utf8"))
+      if (client_id !== want) { console.error(`client_id is ${client_id}, not ${want}`); process.exit(1) }
+    ' "$url" || fail "$url/client-metadata.json doesn't name $url"
+    echo "$url answers, and signs in as $url/client-metadata.json."
     ;;
   *) usage ;;
 esac

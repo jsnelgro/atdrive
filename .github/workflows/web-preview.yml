@@ -127,6 +127,8 @@ jobs:
           [[ "$url" == https://* ]] || { echo "::error::No Preview URL"; exit 1; }
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "Preview: $url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check it answers
+        run: scripts/deploy-web.sh check "${{ steps.deploy.outputs.url }}"
       # One comment per pull request, updated on each deploy.
       - name: Comment
         if: env.PR != ''
