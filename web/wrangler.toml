@@ -1,0 +1,28 @@
+# ATDrive's web client on Cloudflare: my.atdrive.app, and a Preview of each pull request
+# (docs/CLOUDFLARE.md). Deploy with scripts/deploy-web.sh, which builds the release, checks it
+# with configure.sh and puts it in .deploy/site; running wrangler by hand deploys whatever's there.
+#
+# It's Workers static assets: the release's files as they are, with its `_headers` (the CSP and
+# caching) and every unknown path serving index.html. The script (hosting/cloudflare/worker.ts)
+# runs only for the paths in `run_worker_first`, to write the OAuth client's metadata for the
+# host it's asked on, so signing in works on every Preview's own URL as well as on my.atdrive.app.
+name = "atdrive-web"
+main = "hosting/cloudflare/worker.ts"
+compatibility_date = "2026-12-01"
+
+# Production: my.atdrive.app (the atdrive.app zone must be in the same Cloudflare account;
+# wrangler adds the DNS record and certificate), and atdrive-web.<subdomain>.workers.dev.
+routes = [{ pattern = "my.atdrive.app", custom_domain = true }]
+workers_dev = true
+# Previews (`wrangler preview --name pr-123`) at pr-123-atdrive-web.<subdomain>.workers.dev.
+preview_urls = true
+
+[assets]
+directory = "./.deploy/site"
+binding = "ASSETS"
+# Every path that isn't a file is the one page (`/open#…`, `/oauth/callback`, `/#/…`).
+not_found_handling = "single-page-application"
+# Files exactly at their paths: no redirect from /index.html to /, which the service worker
+# fetches by name (docs/SELF-HOSTING.md: no redirects). `/` falls back to index.html.
+html_handling = "none"
+run_worker_first = ["/client-metadata.json", "/.well-known/apple-app-site-association"]

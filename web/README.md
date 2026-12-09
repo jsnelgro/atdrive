@@ -25,7 +25,8 @@ metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, whi
 published (and the page moves itself to 127.0.0.1, where sign-in sends you back). On a real host,
 build with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build`: that writes
 `dist/client-metadata.json`, whose URL is the client ID. Serve `dist/` with every unknown path
-falling back to `index.html` (`/open`, `/oauth/callback`).
+falling back to `index.html` (`/open`, `/oauth/callback`). my.atdrive.app, and a Preview of
+each pull request, are on Cloudflare: `../docs/CLOUDFLARE.md`.
 
 **An encrypted drive** is read as one of its devices (docs/FORMAT.md, *Device keys and the
 keyring*). The browser makes its own X25519 key pair (the private key non-extractable, in

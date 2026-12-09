@@ -1,0 +1,169 @@
+# A Preview of the web client for each pull request, on Cloudflare (docs/CLOUDFLARE.md): its
+# own URL, pr-<number>-atdrive-web.<subdomain>.workers.dev, updated on each push, posted as a
+# comment on the pull request, and deleted when it closes. `main` has one too
+# (main-atdrive-web.…).
+#
+# A pull request whose base isn't main (one stacked on another) doesn't run this; comment
+# `/preview` on it (the owner and collaborators only) to deploy it anyway. That also works for
+# one opened before this workflow existed.
+#
+# The pull request's code is built in a job with no credentials. Only the built files go on to
+# the job that has the Cloudflare token, which runs this repository's deploy files, not the pull
+# request's build. Pull requests from forks get no Preview by themselves.
+#
+# Needs the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID; without them it
+# skips, with a note. Keep this thin: the deploy is scripts/deploy-web.sh.
+name: Web preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
+    paths: ["web/**", "lexicons/**", "scripts/*web*", "Sources/ATDriveCore/Version.swift", ".github/workflows/web-preview.yml"]
+
+permissions:
+  contents: read
+
+# One run at a time per pull request (or main), the newest winning. A comment that isn't
+# `/preview` gets a group of its own, so it can't cancel a deploy.
+concurrency:
+  group: >-
+    web-preview-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}${{
+    github.event_name == 'issue_comment' && !startsWith(github.event.comment.body, '/preview') &&
+    format('-comment-{0}', github.event.comment.id) || '' }}
+  cancel-in-progress: true
+
+env:
+  PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+
+jobs:
+  build:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action != 'closed' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'push' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/preview') &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.configured.outputs.configured }}
+      sha: ${{ steps.build.outputs.sha }}
+    steps:
+      - name: Cloudflare credentials
+        id: configured
+        env:
+          CONFIGURED: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+          [[ "$CONFIGURED" == true ]] ||
+            echo "::notice::No Preview: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (docs/CLOUDFLARE.md)."
+      # The deploy files: the pull request's own (merged into its base), or main's for a comment
+      # or a push.
+      - uses: actions/checkout@v4
+        if: steps.configured.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      # What's previewed: the pull request as pushed (its head), or main.
+      - uses: actions/checkout@v4
+        if: steps.configured.outputs.configured == 'true' && env.PR != ''
+        with:
+          ref: refs/pull/${{ env.PR }}/head
+          path: .pr
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.configured.outputs.configured == 'true'
+        with:
+          node-version: 22
+      - name: Build
+        id: build
+        if: steps.configured.outputs.configured == 'true'
+        run: |
+          source=.
+          [[ -z "$PR" ]] || source=.pr
+          scripts/deploy-web.sh build --source "$source"
+          echo "sha=$(git -C "$source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.configured.outputs.configured == 'true'
+        with:
+          name: site
+          path: web/.deploy/site
+          include-hidden-files: true
+          retention-days: 3
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: web/.deploy/site
+      - name: Deploy
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          name=main
+          [[ -z "$PR" ]] || name="pr-$PR"
+          url=$(scripts/deploy-web.sh preview "$name" | tail -n 1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Preview: $url" >> "$GITHUB_STEP_SUMMARY"
+      # One comment per pull request, updated on each deploy.
+      - name: Comment
+        if: env.PR != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.deploy.outputs.url }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          marker='<!-- atdrive-web-preview -->'
+          body="$marker
+          **Web preview:** $URL
+
+          Built from $SHA. Each push updates it (comment \`/preview\` to redeploy); it's deleted when this closes."
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+          if [[ -n "$id" ]]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" > /dev/null
+          fi
+
+  delete:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Delete the Preview
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            echo "::notice::No Cloudflare credentials: nothing to delete."
+          else
+            scripts/deploy-web.sh delete "pr-$PR" || echo "::warning::Couldn't delete the Preview pr-$PR (it may never have been deployed)."
+          fi
