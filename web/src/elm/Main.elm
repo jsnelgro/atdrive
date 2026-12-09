@@ -166,7 +166,49 @@ type alias Viewer =
     , scroll : Scroll
     , cursor : Int
     , large : Set String
+    , menu : Maybe Menu
     }
+
+
+{-| A file's or folder's actions, open: for which node, where on screen (fixed, in pixels), the
+item the keyboard is on, and the element to give the keyboard back to when it closes.
+-}
+type alias Menu =
+    { node : String
+    , left : Float
+    , top : Float
+    , focus : Int
+    , opener : String
+    }
+
+
+{-| Where a menu opens: under a button (its element's ID), or where the pointer was (a right
+click), from a row (the element given back the keyboard).
+-}
+type MenuAt
+    = AtElement String
+    | AtPoint String Float Float
+
+
+{-| Where a menu's anchor is, on screen, and the screen's size.
+-}
+type alias Anchor =
+    { x : Float
+    , y : Float
+    , width : Float
+    , height : Float
+    , screenWidth : Float
+    , screenHeight : Float
+    }
+
+
+{-| What a menu offers: a link, a download, something done, or a note.
+-}
+type Entry
+    = Go String String
+    | Save String String String
+    | Act String Msg
+    | Info String
 
 
 {-| What the name index found: for which text, the node IDs, best first, and whether there were
@@ -207,6 +249,7 @@ newViewer source link share =
     , scroll = { top = 0, height = 600 }
     , cursor = 0
     , large = Set.empty
+    , menu = Nothing
     }
 
 
@@ -239,6 +282,11 @@ type Msg
     | ListFocus Bool
     | ShowLarge String
     | Tick Time.Posix
+    | OpenMenu String MenuAt
+    | MenuPlaced String String Anchor
+    | CloseMenu Bool
+    | MenuKey String
+    | Chosen Msg
     | NoOp
     | Unlock Unlocking
     | TypedRecoveryKey String
@@ -265,7 +313,7 @@ subscriptions model =
     Sub.batch
         [ pageSubscriptions model
         , Browser.Events.onVisibilityChange VisibilityChanged
-        , Time.every 60000 Tick
+        , Time.every 20000 Tick
         , windowFocused (\_ -> Poll)
         , case model.account of
             In _ ->
@@ -735,7 +783,8 @@ update msg model =
             changeSearch True Search.none model
 
         Scrolled scroll ->
-            mapViewer (\v -> ( { v | scroll = scroll }, Cmd.none )) model
+            -- A menu stays where it opened: it goes when what it's for moves.
+            mapViewer (\v -> ( { v | scroll = scroll, menu = Nothing }, Cmd.none )) model
 
         ListKey key ->
             case model.page of
@@ -765,6 +814,180 @@ update msg model =
 
         Tick now ->
             ( { model | now = Time.posixToMillis now }, Cmd.none )
+
+        OpenMenu id at ->
+            mapViewer
+                (\v ->
+                    let
+                        ( prepared, cmd ) =
+                            case Tree.get id v.share.tree of
+                                Just node ->
+                                    if node.kind == File then
+                                        prepare id v
+
+                                    else
+                                        ( v, Cmd.none )
+
+                                Nothing ->
+                                    ( v, Cmd.none )
+
+                        screen viewport =
+                            ( viewport.viewport.width, viewport.viewport.height )
+
+                        place =
+                            case at of
+                                AtElement element ->
+                                    Task.map2
+                                        (\e viewport ->
+                                            { x = e.element.x - e.viewport.x
+                                            , y = e.element.y - e.viewport.y
+                                            , width = e.element.width
+                                            , height = e.element.height
+                                            , screenWidth = Tuple.first (screen viewport)
+                                            , screenHeight = Tuple.second (screen viewport)
+                                            }
+                                        )
+                                        (Browser.Dom.getElement element)
+                                        Browser.Dom.getViewport
+                                        |> Task.attempt
+                                            (\result ->
+                                                case result of
+                                                    Ok anchor ->
+                                                        MenuPlaced id element anchor
+
+                                                    Err _ ->
+                                                        NoOp
+                                            )
+
+                                AtPoint opener x y ->
+                                    Browser.Dom.getViewport
+                                        |> Task.perform
+                                            (\viewport ->
+                                                MenuPlaced id
+                                                    opener
+                                                    { x = x
+                                                    , y = y
+                                                    , width = 0
+                                                    , height = 0
+                                                    , screenWidth = Tuple.first (screen viewport)
+                                                    , screenHeight = Tuple.second (screen viewport)
+                                                    }
+                                            )
+                    in
+                    ( prepared, Cmd.batch [ cmd, place ] )
+                )
+                model
+
+        MenuPlaced id opener anchor ->
+            mapViewer
+                (\v ->
+                    let
+                        entries =
+                            Tree.get id v.share.tree |> Maybe.map (menuEntries model v) |> Maybe.withDefault []
+
+                        width =
+                            232
+
+                        height =
+                            toFloat (List.length entries) * 40 + 52
+
+                        -- Under a button, its right edge with the button's; at a point, from it.
+                        left =
+                            if anchor.width > 0 then
+                                anchor.x + anchor.width - width
+
+                            else
+                                anchor.x
+
+                        below =
+                            anchor.y + anchor.height + 4
+
+                        top =
+                            if below + height > anchor.screenHeight && anchor.y - height - 4 > 0 then
+                                anchor.y - height - 4
+
+                            else
+                                below
+                    in
+                    ( { v
+                        | menu =
+                            Just
+                                { node = id
+                                , left = clamp 8 (max 8 (anchor.screenWidth - width - 8)) left
+                                , top = max 8 top
+                                , focus = 0
+                                , opener = opener
+                                }
+                      }
+                    , focusMenuItem 0
+                    )
+                )
+                model
+
+        CloseMenu giveBack ->
+            mapViewer
+                (\v ->
+                    case v.menu of
+                        Just menu ->
+                            ( { v | menu = Nothing }
+                            , if giveBack then
+                                Browser.Dom.focus menu.opener |> Task.attempt (\_ -> NoOp)
+
+                              else
+                                Cmd.none
+                            )
+
+                        Nothing ->
+                            ( v, Cmd.none )
+                )
+                model
+
+        MenuKey key ->
+            mapViewer
+                (\v ->
+                    case v.menu of
+                        Just menu ->
+                            let
+                                count =
+                                    Tree.get menu.node v.share.tree |> Maybe.map (menuEntries model v >> List.length) |> Maybe.withDefault 0
+
+                                to i =
+                                    let
+                                        focus =
+                                            modBy (max 1 count) i
+                                    in
+                                    ( { v | menu = Just { menu | focus = focus } }, focusMenuItem focus )
+                            in
+                            case key of
+                                "ArrowDown" ->
+                                    to (menu.focus + 1)
+
+                                "ArrowUp" ->
+                                    to (menu.focus - 1)
+
+                                "Home" ->
+                                    to 0
+
+                                "End" ->
+                                    to (count - 1)
+
+                                _ ->
+                                    ( { v | menu = Nothing }, Browser.Dom.focus menu.opener |> Task.attempt (\_ -> NoOp) )
+
+                        Nothing ->
+                            ( v, Cmd.none )
+                )
+                model
+
+        Chosen chosen ->
+            let
+                ( closed, closeCmd ) =
+                    update (CloseMenu True) model
+
+                ( done, cmd ) =
+                    update chosen closed
+            in
+            ( done, Cmd.batch [ closeCmd, cmd ] )
 
         NoOp ->
             ( model, Cmd.none )
@@ -831,12 +1054,19 @@ update msg model =
 -}
 select : String -> Viewer -> ( Viewer, Cmd Msg )
 select id viewer =
+    prepare id { viewer | selected = Just id }
+
+
+{-| Asks the worker for a file's address, the first time (for its preview, or its download).
+-}
+prepare : String -> Viewer -> ( Viewer, Cmd Msg )
+prepare id viewer =
     case Dict.get id viewer.files of
         Just (Ready _) ->
-            ( { viewer | selected = Just id }, Cmd.none )
+            ( viewer, Cmd.none )
 
         Just Preparing ->
-            ( { viewer | selected = Just id }, Cmd.none )
+            ( viewer, Cmd.none )
 
         _ ->
             let
@@ -844,12 +1074,16 @@ select id viewer =
                     Dict.size viewer.requests + 1
             in
             ( { viewer
-                | selected = Just id
-                , files = Dict.insert id Preparing viewer.files
+                | files = Dict.insert id Preparing viewer.files
                 , requests = Dict.insert request id viewer.requests
               }
             , send (PrepareFile { request = request, file = id, from = viewer.source })
             )
+
+
+focusMenuItem : Int -> Cmd Msg
+focusMenuItem i =
+    Browser.Dom.focus ("menu-item-" ++ String.fromInt i) |> Task.attempt (\_ -> NoOp)
 
 
 mapForm : (HomeForm -> ( HomeForm, Cmd Msg )) -> Model -> ( Model, Cmd Msg )
@@ -1867,7 +2101,145 @@ viewShare model viewer =
 
           else
             text ""
+        , case viewer.menu |> Maybe.andThen (\menu -> Tree.get menu.node share.tree |> Maybe.map (Tuple.pair menu)) of
+            Just ( menu, node ) ->
+                menuView model viewer menu node
+
+            Nothing ->
+                text ""
         ]
+
+
+{-| What can be done with a file or folder, in the order the menu has them.
+-}
+menuEntries : Model -> Viewer -> Node -> List Entry
+menuEntries model viewer node =
+    let
+        opening =
+            if node.kind == File then
+                if viewer.selected == Just node.id then
+                    []
+
+                else
+                    [ Go "Preview" (addressOf viewer (Just node.id)) ]
+
+            else if viewer.folder == Just node.id then
+                []
+
+            else
+                [ Go "Open" (addressOf viewer (Just node.id)) ]
+
+        download =
+            if node.kind == File then
+                case Dict.get node.id viewer.files of
+                    Just (Ready { downloadUrl }) ->
+                        [ Save "Download" downloadUrl node.name ]
+
+                    Just (Unavailable why) ->
+                        [ Info ("Can't be downloaded: " ++ why) ]
+
+                    _ ->
+                        [ Info "Download (getting it ready…)" ]
+
+            else
+                []
+
+        offline =
+            if viewer.source /= FromHome || Dict.member node.id viewer.share.held then
+                []
+
+            else
+                case Offline.keptBy (pinsOf model) viewer.share.tree node.id of
+                    Just by ->
+                        if by == node.id then
+                            [ Act "Stop keeping offline" (KeepOffline node.id False) ]
+
+                        else
+                            [ Info ("Kept offline with " ++ (Tree.get by viewer.share.tree |> Maybe.map .name |> Maybe.withDefault "a folder above")) ]
+
+                    Nothing ->
+                        [ Act "Keep offline" (KeepOffline node.id True) ]
+    in
+    opening ++ download ++ offline
+
+
+{-| A file's or folder's menu, over everything (a click outside closes it). On a narrow
+screen the style sheet makes it a sheet at the bottom.
+-}
+menuView : Model -> Viewer -> Menu -> Node -> Html Msg
+menuView model viewer menu node =
+    let
+        item i attributes =
+            [ Attr.id ("menu-item-" ++ String.fromInt i)
+            , Attr.attribute "role" "menuitem"
+            , Attr.tabindex -1
+            , class "menu-item"
+            ]
+                ++ attributes
+
+        entry i e =
+            case e of
+                Go label address ->
+                    a (item i [ href address, onClick (CloseMenu False) ]) [ text label ]
+
+                Save label address name ->
+                    a (item i [ href address, Attr.download name, onClick (CloseMenu True) ]) [ text label ]
+
+                Act label msg ->
+                    button (item i [ onClick (Chosen msg) ]) [ text label ]
+
+                Info note ->
+                    span (item i [ class "note", Attr.attribute "aria-disabled" "true" ]) [ text note ]
+
+        keys =
+            Html.Events.custom "keydown"
+                (Decode.field "key" Decode.string
+                    |> Decode.andThen
+                        (\key ->
+                            if List.member key [ "ArrowDown", "ArrowUp", "Home", "End", "Escape", "Tab" ] then
+                                Decode.succeed { message = MenuKey key, stopPropagation = True, preventDefault = True }
+
+                            else
+                                Decode.fail "not the menu's"
+                        )
+                )
+    in
+    div []
+        [ div
+            [ class "menu-backdrop"
+            , onClick (CloseMenu False)
+            , Html.Events.on "wheel" (Decode.succeed (CloseMenu False))
+            , Html.Events.on "touchmove" (Decode.succeed (CloseMenu False))
+            , Html.Events.preventDefaultOn "contextmenu" (Decode.succeed ( CloseMenu False, True ))
+            ]
+            []
+        , div
+            [ class "menu"
+            , Attr.attribute "role" "menu"
+            , Attr.attribute "aria-label" ("Actions for " ++ node.name)
+            , Attr.style "left" (String.fromFloat menu.left ++ "px")
+            , Attr.style "top" (String.fromFloat menu.top ++ "px")
+            , keys
+            ]
+            (p [ class "menu-title" ] [ text node.name ] :: List.indexedMap entry (menuEntries model viewer node))
+        ]
+
+
+{-| The button that opens a node's menu.
+-}
+moreButton : String -> String -> Node -> Html Msg
+moreButton element label node =
+    button
+        [ class "more"
+        , Attr.id element
+        , Attr.type_ "button"
+        , Attr.attribute "aria-label" label
+        , Attr.attribute "aria-haspopup" "menu"
+        , Attr.title "More"
+        , Attr.tabindex -1
+        , onClick (OpenMenu node.id (AtElement element))
+        ]
+        [ span [ class "dots" ] [] ]
 
 
 {-| Searching the folder you're in (and everything in it) by name, and filters. `/` comes here
@@ -2084,6 +2456,17 @@ path viewer =
                 )
                 crumbs
             )
+        , -- The folder you're in has a menu too (keeping it offline), in your own drive.
+          case viewer.folder |> Maybe.andThen (\id -> Tree.get id viewer.share.tree) of
+            Just folder ->
+                if viewer.source == FromHome && not (Dict.member folder.id viewer.share.held) then
+                    moreButton "menu-for-folder" ("Actions for " ++ folder.name) folder
+
+                else
+                    text ""
+
+            Nothing ->
+                text ""
         ]
 
 
@@ -2342,6 +2725,13 @@ row model viewer index node =
                  else
                     "false"
                 )
+
+            -- A right click (or the menu key) opens its menu.
+            , Html.Events.preventDefaultOn "contextmenu"
+                (Decode.map2 (\x y -> ( OpenMenu node.id (AtPoint ("row-" ++ String.fromInt index) x y), True ))
+                    (Decode.field "clientX" Decode.float)
+                    (Decode.field "clientY" Decode.float)
+                )
             ]
             [ span [ class ("icon " ++ iconClass node) ] []
             , span [ class "name" ]
@@ -2366,6 +2756,7 @@ row model viewer index node =
             , span [ class "created muted" ] [ text (day model node.createdAt) ]
             , span [ class "modified muted" ] [ text (day model node.modifiedAt) ]
             ]
+        , moreButton ("menu-for-" ++ String.fromInt index) ("Actions for " ++ node.name) node
         ]
 
 
@@ -2413,13 +2804,12 @@ isMarkdown node =
 fileView : Model -> Viewer -> Node -> Html Msg
 fileView model viewer node =
     let
-        mimeType =
-            Mime.fromName node.name
+        kind =
+            Mime.preview (Mime.fromName node.name)
 
-        time label value =
-            value
-                |> Maybe.andThen Timestamp.parse
-                |> Maybe.map (\t -> label ++ " " ++ Timestamp.formatDateTime model.zone t)
+        -- Offline, a file this browser doesn't keep can't be shown.
+        unavailable =
+            viewer.source == FromHome && isOffline model && not (Set.member node.id (availableOf model))
     in
     div [ class "file card" ]
         [ div [ class "file-head" ]
@@ -2431,49 +2821,34 @@ fileView model viewer node =
               )
                 []
                 [ text node.name ]
-            , if viewer.share.isFile then
-                text ""
-
-              else
-                a [ class "close", href (addressOf viewer viewer.folder), Attr.attribute "aria-label" "Close" ] [ text "×" ]
-            ]
-        , p [ class "muted" ]
-            [ text
-                (String.join " · "
-                    (List.filterMap identity
-                        [ Mime.describe node.name
-                        , Maybe.map formatSize node.size
-                        , time "Created" node.createdAt
-                        , time "Modified" node.modifiedAt
-                        ]
-                    )
-                )
-            ]
-        , if viewer.source == FromHome then
-            div [ class "offline-file" ]
-                [ keepControl model viewer node.id
-                , if Set.member node.id (availableOf model) then
-                    span [ class "muted" ] [ text "Available offline" ]
-
-                  else if isOffline model then
-                    span [ class "problem" ] [ text "Not available offline: it opens once you're online." ]
+            , div [ class "file-actions" ]
+                [ moreButton "menu-for-file" ("Actions for " ++ node.name) node
+                , if viewer.share.isFile then
+                    text ""
 
                   else
-                    text ""
+                    a [ class "close", href (addressOf viewer viewer.folder), Attr.attribute "aria-label" "Close" ] [ text "×" ]
                 ]
+            ]
+        , if unavailable then
+            p [ class "problem" ] [ text "Not available offline: it opens once you're online." ]
 
           else
             text ""
         , case Dict.get node.id viewer.files of
             Just (Ready { url, downloadUrl }) ->
                 div []
-                    [ -- Offline, a file this browser doesn't keep can't be shown (it says so above).
-                      if viewer.source == FromHome && isOffline model && not (Set.member node.id (availableOf model)) then
+                    [ if unavailable then
                         text ""
 
                       else
-                        preview model viewer node (Mime.preview mimeType) url
-                    , a [ class "button primary", href downloadUrl, Attr.download node.name ] [ text "Download" ]
+                        preview model viewer node kind url
+                    , -- The menu has it; a page that's one file, or one with nothing to show, has it here too.
+                      if viewer.share.isFile || kind == Mime.NoPreview then
+                        a [ class "button primary", href downloadUrl, Attr.download node.name ] [ text "Download" ]
+
+                      else
+                        text ""
                     ]
 
             Just (Unavailable message) ->
@@ -2494,11 +2869,17 @@ driveInfo model viewer =
             Just state ->
                 let
                     at =
-                        state.syncedAt |> Maybe.map (Time.millisToPosix >> Timestamp.formatDateTime model.zone)
+                        state.syncedAt
+                            |> Maybe.map
+                                (\t ->
+                                    ( Timestamp.ago model.now t
+                                    , Timestamp.formatDateTime model.zone (Time.millisToPosix t)
+                                    )
+                                )
                 in
                 case ( state.unreachable, at ) of
-                    ( Just why, Just when ) ->
-                        span [ class "sync offline", Attr.title why ] [ text ("Offline · as of " ++ when) ]
+                    ( Just why, Just ( ago, when ) ) ->
+                        span [ class "sync offline", Attr.title (why ++ " (synced " ++ when ++ ")") ] [ text ("Offline · synced " ++ ago) ]
 
                     ( Just why, Nothing ) ->
                         span [ class "sync offline", Attr.title why ] [ text "Offline" ]
@@ -2509,8 +2890,8 @@ driveInfo model viewer =
 
                         else
                             case at of
-                                Just when ->
-                                    span [ class "sync" ] [ text ("Synced " ++ when) ]
+                                Just ( ago, when ) ->
+                                    span [ class "sync", Attr.title when ] [ text ("Synced " ++ ago) ]
 
                                 Nothing ->
                                     text ""
@@ -2519,37 +2900,16 @@ driveInfo model viewer =
                 text ""
         , case viewer.folder of
             Just id ->
-                if Dict.member id viewer.share.held then
-                    text ""
+                case Offline.keptBy (pinsOf model) viewer.share.tree id of
+                    Just _ ->
+                        span [ class "kept-note" ] [ text "Kept offline" ]
 
-                else
-                    keepControl model viewer id
+                    Nothing ->
+                        text ""
 
             Nothing ->
                 text ""
         ]
-
-
-{-| Keeping a file or folder offline: a toggle, or what keeps it already.
--}
-keepControl : Model -> Viewer -> String -> Html Msg
-keepControl model viewer id =
-    case Offline.keptBy (pinsOf model) viewer.share.tree id of
-        Just by ->
-            if by == id then
-                button [ class "keep on", onClick (KeepOffline id False), Attr.attribute "aria-pressed" "true", Attr.title "Stop keeping it offline" ]
-                    [ text "Kept offline" ]
-
-            else
-                span [ class "keep-note" ]
-                    [ text
-                        ("Kept offline with "
-                            ++ (Tree.get by viewer.share.tree |> Maybe.map .name |> Maybe.withDefault "a folder above")
-                        )
-                    ]
-
-        Nothing ->
-            button [ class "keep", onClick (KeepOffline id True), Attr.attribute "aria-pressed" "false" ] [ text "Keep offline" ]
 
 
 {-| Marks on a row: kept offline, or available offline (every chunk here).
@@ -2569,55 +2929,41 @@ offlineMarks model viewer node =
         []
 
 
-{-| What this browser keeps of the drive.
+{-| What this browser is doing with what it keeps, when it's doing anything: fetching files to
+keep offline, or a problem.
 -}
 storage : Model -> Html msg
 storage model =
     case model.offline of
         Just state ->
-            p [ class "muted note storage" ]
-                (List.filterMap identity
-                    [ Just
-                        (text
-                            ("This browser keeps "
-                                ++ formatSize state.kept
-                                ++ " offline and "
-                                ++ formatSize (max 0 (state.cached - state.kept))
-                                ++ " of recently opened files"
-                                ++ (case state.quota of
-                                        Just quota ->
-                                            ", of the " ++ formatSize quota ++ " it may use."
+            let
+                parts =
+                    List.filterMap identity
+                        [ if state.fetching > 0 then
+                            Just
+                                (text
+                                    ("Fetching "
+                                        ++ String.fromInt state.fetching
+                                        ++ (if state.fetching == 1 then
+                                                " file"
 
-                                        Nothing ->
-                                            "."
-                                   )
-                            )
-                        )
-                    , if state.fetching > 0 then
-                        Just
-                            (text
-                                (" Fetching "
-                                    ++ String.fromInt state.fetching
-                                    ++ (if state.fetching == 1 then
-                                            " file"
-
-                                        else
-                                            " files"
-                                       )
-                                    ++ " to keep offline…"
+                                            else
+                                                " files"
+                                           )
+                                        ++ " to keep offline…"
+                                    )
                                 )
-                            )
 
-                      else
-                        Nothing
-                    , if not state.persisted && not (List.isEmpty state.pinned) then
-                        Just (text " The browser may clear it if it runs short of space.")
+                          else
+                            Nothing
+                        , state.problem |> Maybe.map (\problem -> span [ class "problem" ] [ text (" " ++ problem) ])
+                        ]
+            in
+            if List.isEmpty parts then
+                text ""
 
-                      else
-                        Nothing
-                    , state.problem |> Maybe.map (\problem -> span [ class "problem" ] [ text (" " ++ problem) ])
-                    ]
-                )
+            else
+                p [ class "muted note storage" ] parts
 
         Nothing ->
             text ""

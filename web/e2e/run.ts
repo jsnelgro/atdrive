@@ -228,12 +228,24 @@ try {
       [url, range] as const,
     )
   const same = (a: number[], b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i])
+  /** Opens a file and takes its download link from its menu (⋮ on the preview). */
   const downloadUrl = async (p: Page, name: string) => {
     await p.getByRole('link', { name }).click()
-    // This file's link: the previous file's may still be on screen until Elm renders again.
-    const a = p.locator(`a[download="${name}"]`)
+    // This file's preview: the previous file's may still be on screen until Elm renders again.
+    await p.locator('.file-head').getByText(name, { exact: true }).waitFor({ timeout: 20_000 })
+    await p.locator('#menu-for-file').click()
+    const a = p.locator(`.menu a[download="${name}"]`)
     await a.waitFor({ timeout: 20_000 })
-    return (await a.getAttribute('href'))!
+    const href = (await a.getAttribute('href'))!
+    await p.keyboard.press('Escape')
+    await p.locator('.menu').waitFor({ state: 'detached', timeout: 5_000 })
+    return href
+  }
+  /** Keeps the folder that's open offline, from its menu. */
+  const keepFolder = async (p: Page) => {
+    await p.locator('#menu-for-folder').click()
+    await p.getByRole('menuitem', { name: 'Keep offline' }).click()
+    await p.locator('.share-head .kept-note').waitFor({ timeout: 10_000 })
   }
 
   /** Waits for the address to be what's wanted (written as typing pauses, or as a key moves). */
@@ -698,6 +710,35 @@ try {
     await home$()
   })
 
+  await check("a file's actions are in its menu, from ⋮ or a right click, and the keyboard works it", async () => {
+    await openFolder('Media')
+    const row = signedIn.locator('.rows li', { hasText: 'tone.wav' })
+    await row.locator('a.row').click({ button: 'right' })
+    const menu = signedIn.getByRole('menu', { name: 'Actions for tone.wav' })
+    await menu.waitFor({ timeout: 5_000 })
+    await menu.locator('a[download="tone.wav"]').waitFor({ timeout: 20_000 })
+    const items = await menu.getByRole('menuitem').allTextContents()
+    expect(items.join() === ['Preview', 'Download', 'Keep offline'].join(), `items: ${items.join(', ')}`)
+    // The keyboard is in it: down to Download, then Escape gives it back to the row.
+    await signedIn.waitForFunction(() => document.activeElement?.id === 'menu-item-0', null, { timeout: 5_000 })
+    await signedIn.keyboard.press('ArrowDown')
+    await signedIn.waitForFunction(() => document.activeElement?.id === 'menu-item-1', null, { timeout: 5_000 })
+    await signedIn.keyboard.press('Escape')
+    await menu.waitFor({ state: 'detached', timeout: 5_000 })
+    await focusOn(signedIn, 'tone.wav')
+    // ⋮ on the row; Preview opens it, and the menu goes.
+    await row.getByRole('button', { name: 'Actions for tone.wav' }).click()
+    await menu.getByRole('menuitem', { name: 'Preview' }).click()
+    await menu.waitFor({ state: 'detached', timeout: 5_000 })
+    await signedIn.locator('.preview audio').waitFor({ timeout: 20_000 })
+    // A click outside closes it.
+    await signedIn.locator('#menu-for-file').click()
+    await menu.waitFor({ timeout: 5_000 })
+    await signedIn.mouse.click(5, 5)
+    await menu.waitFor({ state: 'detached', timeout: 5_000 })
+    await home$()
+  })
+
   await check("a mount that can't be read is held, with why, not shown empty", async () => {
     await openFolder('Old stuff')
     await signedIn.getByRole('alert').filter({ hasText: 'Deleted' }).waitFor({ timeout: 10_000 })
@@ -796,8 +837,7 @@ try {
 
   await check('Keep offline on a folder fetches its files, and marks them', async () => {
     await openIn(off, 'Trip')
-    await off.getByRole('button', { name: 'Keep offline' }).click()
-    await off.getByRole('button', { name: 'Kept offline' }).waitFor({ timeout: 10_000 })
+    await keepFolder(off)
     // map.bin is two chunks.
     await until('map.bin is cached', async () => (await cachedChunks(off)) === 3, 30_000)
     await off.locator('li', { hasText: 'map.bin' }).getByLabel('Available offline').waitFor({ timeout: 20_000 })
@@ -832,8 +872,7 @@ try {
 
   await check('kept offline, every kind of preview shows with the network off, and search works', async () => {
     await openIn(off, 'Media')
-    await off.getByRole('button', { name: 'Keep offline' }).click()
-    await off.getByRole('button', { name: 'Kept offline' }).waitFor({ timeout: 10_000 })
+    await keepFolder(off)
     await until('Media is fetched', async () => (await off.locator('li .mark.available').count()) === 5, 30_000)
     // Online once, so pdf.js itself is loaded: reloading offline needs the release cache (#105).
     await downloadUrl(off, 'Annual report.pdf')

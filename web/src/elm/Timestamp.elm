@@ -1,9 +1,9 @@
-module Timestamp exposing (parse, formatDay, formatDateTime)
+module Timestamp exposing (parse, formatDay, formatDateTime, ago)
 
 {-| Record times (RFC 3339, as atproto writes them) as instants, and shown in the reader's own
 time zone.
 
-@docs parse, formatDay, formatDateTime
+@docs parse, formatDay, formatDateTime, ago
 
 -}
 
@@ -191,3 +191,28 @@ monthName month =
 
         Dec ->
             "Dec"
+
+
+{-| How long before `now` a time was (both in milliseconds), as people say it: "just now",
+"5m ago", "3h ago", "2d ago", "5w ago". A time after `now` (a clock behind) is "just now".
+-}
+ago : Int -> Int -> String
+ago now time =
+    let
+        minutes =
+            (now - time) // 60000
+    in
+    if minutes < 1 then
+        "just now"
+
+    else if minutes < 60 then
+        String.fromInt minutes ++ "m ago"
+
+    else if minutes < 60 * 24 then
+        String.fromInt (minutes // 60) ++ "h ago"
+
+    else if minutes < 60 * 24 * 7 then
+        String.fromInt (minutes // (60 * 24)) ++ "d ago"
+
+    else
+        String.fromInt (minutes // (60 * 24 * 7)) ++ "w ago"
