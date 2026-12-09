@@ -1,0 +1,40 @@
+{
+  "name": "atdrive-web",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "dependencies": {
+    "@andrewmacmurray/elm-concurrent-task": "^2.0.0",
+    "@atproto/crypto": "^0.5.9",
+    "@atproto/lex-data": "^0.1.12",
+    "@atproto/lex-json": "^0.2.0",
+    "@atproto/oauth-client-browser": "^0.5.22",
+    "@atproto/space": "^0.1.1",
+    "@atproto/syntax": "^0.8.0",
+    "@noble/hashes": "^2.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "elm": "^0.19.3-0",
+    "elm-format": "^0.8.8",
+    "elm-test": "^0.19.3-0",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vite-plugin-elm": "^4.0.0",
+    "vitest": "^5.1.2"
+  },
+  "description": "ATDrive's web client: Elm for the logic, TypeScript for the browser's APIs. See PLAN.md, Web client.",
+  "scripts": {
+    "gen": "tsx codegen/main.ts",
+    "dev": "npm run gen && vite",
+    "build": "npm run gen && vite build",
+    "preview": "vite preview",
+    "typecheck": "npm run gen && tsc --noEmit",
+    "test": "npm run gen && npm run test:ts && npm run test:elm",
+    "test:ts": "vitest run",
+    "test:elm": "elm-test --compiler node_modules/.bin/elm",
+    "e2e": "cd e2e && npm test",
+    "format": "elm-format src/elm tests --yes"
+  }
+}

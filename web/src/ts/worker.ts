@@ -1,0 +1,36 @@
+// The worker: the Elm program that decides (Worker.elm), and the services it calls.
+
+import * as ConcurrentTask from '@andrewmacmurray/elm-concurrent-task'
+import type { Handlers } from '../../generated/ts/services.ts'
+// @ts-expect-error: compiled by vite-plugin-elm
+import { Elm } from '../elm/Worker.elm'
+import { authHandlers } from './services/auth.ts'
+import { cryptoHandlers } from './services/crypto.ts'
+import { deviceHandlers } from './services/device.ts'
+import { filesHandlers, servePort } from './services/files.ts'
+import { identityHandlers } from './services/identity.ts'
+import { spaceHandlers } from './services/space.ts'
+
+/** Every service: `tsc` fails here if one is missing or doesn't match its schema. */
+const handlers: Handlers = { ...authHandlers, ...cryptoHandlers, ...deviceHandlers, ...filesHandlers, ...identityHandlers, ...spaceHandlers }
+
+type Ports = {
+  fromPage: { send(value: unknown): void }
+  toPage: { subscribe(f: (value: unknown) => void): void }
+  send: ConcurrentTask.ElmPorts['send']
+  receive: ConcurrentTask.ElmPorts['receive']
+}
+
+const app = Elm.Worker.init() as { ports: Ports }
+
+ConcurrentTask.register({
+  tasks: handlers as unknown as ConcurrentTask.Tasks,
+  ports: { send: app.ports.send, receive: app.ports.receive },
+})
+
+app.ports.toPage.subscribe((value) => self.postMessage({ type: 'elm', value }))
+
+self.onmessage = (event: MessageEvent<{ type: string; value?: unknown; port?: MessagePort }>) => {
+  if (event.data.type === 'elm') app.ports.fromPage.send(event.data.value)
+  else if (event.data.type === 'port' && event.data.port) servePort(event.data.port)
+}

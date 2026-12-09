@@ -1,8 +1,9 @@
 # ATDrive
 
 A Dropbox-style drive stored in atproto spaces (permissioned data, public beta since Dec 2026).
-Pure Swift: one SwiftPM package, no .xcodeproj. The CLI runs on macOS and Linux. The Finder
-integration (menu-bar app + File Provider extension) is macOS only.
+Swift: one SwiftPM package, no .xcodeproj. The CLI runs on macOS and Linux. The Finder
+integration (menu-bar app + File Provider extension) is macOS only. The one exception is the web
+client in `web/` (Elm and TypeScript; `web/README.md`).
 
 ## Commands
 
@@ -39,6 +40,10 @@ integration (menu-bar app + File Provider extension) is macOS only.
   project has moved or been copied since its last build (`scripts/lib/build-path.sh`): SwiftPM's
   caches record the folder, and a moved one fails with "missing required module 'SwiftShims'".
 - `scripts/format.sh`: formatting (config in `.swift-format`).
+- `scripts/test-web.sh`: the web client's checks, as CI runs them (`--e2e` also runs it end to
+  end against the reference PDS in Chrome). In `web/`: `npm run dev`, `npm test`, `npm run
+  format` (elm-format). No package.elm-lang.org in the sandbox? `python3 web/scripts/elm-offline.py`
+  fills Elm's package cache from GitHub; don't hunt for another way.
 - `scripts/build-app.sh` / `scripts/run-app.sh` (macOS): build `build/ATDrive.app` (and install
   and launch it). Signing needs an Apple Development certificate; `ALLOW_ADHOC=1` builds
   without one (it can't add the drive to Finder).
@@ -143,7 +148,15 @@ integration (menu-bar app + File Provider extension) is macOS only.
 - `Tests/ATDriveCoreTests`: Swift Testing. `FakePDS` is an in-memory transport for drive-logic
   tests: several accounts (`addAccount`, `as(did)`), spaces with policies and members,
   credentials, MACs, DID documents and public repos.
-- `lexicons/`: schemas for our NSIDs. Update them together with `Records.swift`.
+- `lexicons/`: schemas for our NSIDs. Update them together with `Records.swift` (the web client
+  generates its Elm decoders from them).
+- `web/`: the web client (see `web/README.md`). **Elm decides, TypeScript does effects:** the
+  logic is Elm (`src/elm/`: a `Platform.worker` in a Web Worker, and the page), the browser's APIs
+  are narrow TypeScript services (`src/ts/services/`) that return results and never decide. Elm
+  calls them as `elm-concurrent-task` tasks generated from `web/services/*.json` (`npm run gen`,
+  into the ignored `web/generated/`, with the `Handlers` type the services must satisfy). Keys
+  stay in the crypto service as non-extractable CryptoKeys. A format change lands in both
+  clients: `Tests/vectors/crypto_vectors.py --json` writes the vectors both test against.
 
 ## Conventions
 

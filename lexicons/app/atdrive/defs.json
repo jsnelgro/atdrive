@@ -78,6 +78,10 @@
         "linkKey": {
           "type": "bytes",
           "description": "An encrypted share opened from its link (or, for its owner, whose link is on): the 32-byte link key."
+        },
+        "encrypted": {
+          "type": "boolean",
+          "description": "Whether the space was encrypted when it was mounted. A space that was can't become plain: its settings saying so would be the PDS's doing."
         }
       }
     }

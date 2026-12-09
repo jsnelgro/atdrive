@@ -7,8 +7,8 @@ import Testing
 /// Known answers, so the formats can't drift without a test failing: what's stored has to stay
 /// readable. Expected values were computed independently with Python's `cryptography` (HKDF,
 /// HMAC, AES-GCM, X25519), and HPKE's auth mode with a separate implementation of RFC 9180 on
-/// top of it: `Tests/vectors/crypto_vectors.py` prints the sealing, recovery-wrap, device-wrap
-/// and pairing-code values below.
+/// top of it: `Tests/vectors/crypto_vectors.py` prints the values below, and writes them to
+/// `crypto_vectors.json` for the web client's tests.
 @Suite struct CryptoVectorTests {
     private struct Sample: Codable, Equatable {
         var name: String
@@ -64,6 +64,18 @@ import Testing
             "sLGys7S1tre4ubq7surOhXaASA0i+YRvE67fiKhkH9pNLk6FBBqqAy2JiCj/ZztusZ6BYJNd3mjWi4XFU6zpiVhHwxbpGkT7kgt9mj1AqaNNhHdBloHVC3B+CbY"
         #expect(wrapped.sealed.data == Self.base64(expected))
         #expect(try Keyring(unwrapping: wrapped, with: recoveryKey, space: FakePDS.space) == keyring)
+    }
+
+    @Test func linkWrap() throws {
+        // A public link's keyring (`ShareLink`): sealed with the link key, the keyring info as
+        // associated data.
+        let sealed = Self.base64(
+            "wMHCw8TFxsfIycrLm1tBMvLO/y4AZZKoI5ABuq4Cg6AjzB6POfQmYCbzcEFQXsqYKxn0/AaLd6xP8Xv3zVx/nylQoH2S16LxYL6nQDUTnwt3xYgTJtYxk+Tlakw"
+        )
+        let raw = try AES.GCM.open(
+            AES.GCM.SealedBox(combined: sealed), using: ShareLink.wrappingKey(Self.bytes(192..<224)),
+            authenticating: KeyWrapping.info(space: FakePDS.space))
+        #expect(try Keyring(rawRepresentation: raw) == Keyring([key, secondKey]))
     }
 
     @Test func deviceWrap() throws {

@@ -1,0 +1,33 @@
+{
+  "service": "identity",
+  "description": "Who a DID is: its PDS, handle and keys, from its DID document (the PLC directory, or did:web).",
+  "definitions": {
+    "Error": {
+      "description": "Why a DID couldn't be resolved.",
+      "discriminator": "kind",
+      "mapping": {
+        "notFound": {},
+        "invalid": { "properties": { "message": { "type": "string" } } },
+        "network": { "properties": { "message": { "type": "string" } } }
+      }
+    }
+  },
+  "functions": {
+    "resolveDid": {
+      "description": "Resolves a DID's document. `handle` is the one it claims; `handleVerified` says whether that handle's own PDS resolves it back to this DID.",
+      "args": { "properties": { "did": { "type": "string" } } },
+      "returns": {
+        "properties": {
+          "did": { "type": "string" },
+          "pds": { "type": "string" },
+          "handleVerified": { "type": "boolean" }
+        },
+        "optionalProperties": {
+          "handle": { "type": "string" },
+          "kemKey": { "type": "string" }
+        }
+      },
+      "errors": { "ref": "Error" }
+    }
+  }
+}
