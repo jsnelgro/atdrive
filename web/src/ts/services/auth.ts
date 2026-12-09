@@ -135,9 +135,14 @@ function authError(e: unknown) {
 }
 
 export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'auth:restore' | 'auth:signOut'> = {
-  'auth:signIn': async ({ input }) => {
+  'auth:signIn': async ({ input, returnTo }) => {
     try {
-      const url = await oauth().authorize(input.trim().replace(/^@/, ''), { scope: clientMetadata(self.location.origin).scope })
+      // `state` is the library's app state: kept with the sign-in's own state in this origin's
+      // IndexedDB, never sent (the authorization server gets a random one).
+      const url = await oauth().authorize(input.trim().replace(/^@/, ''), {
+        scope: clientMetadata(self.location.origin).scope,
+        state: returnTo,
+      })
       return { url: url.href }
     } catch (e) {
       return { error: authError(e) }
@@ -148,10 +153,10 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     try {
       signedOut = false
       rememberDevices()
-      const { session } = await oauth().callback(new URLSearchParams(params))
+      const { session, state } = await oauth().callback(new URLSearchParams(params))
       await accounts.set('current', session.did)
       current = session
-      return await account(session)
+      return { account: await account(session), returnTo: state ?? null }
     } catch (e) {
       return { error: authError(e) }
     }
