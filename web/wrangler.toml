@@ -17,6 +17,10 @@ workers_dev = true
 # Previews (`wrangler preview --name pr-123`) at pr-123-atdrive-web.<subdomain>.workers.dev.
 preview_urls = true
 
+# What Previews have that production doesn't (they inherit only `assets` and the compatibility
+# settings): nothing, as the site has no bindings or variables. Wrangler wants the block anyway.
+[previews]
+
 [assets]
 directory = "./.deploy/site"
 binding = "ASSETS"
