@@ -2467,7 +2467,12 @@ fileView model viewer node =
         , case Dict.get node.id viewer.files of
             Just (Ready { url, downloadUrl }) ->
                 div []
-                    [ preview model viewer node (Mime.preview mimeType) url
+                    [ -- Offline, a file this browser doesn't keep can't be shown (it says so above).
+                      if viewer.source == FromHome && isOffline model && not (Set.member node.id (availableOf model)) then
+                        text ""
+
+                      else
+                        preview model viewer node (Mime.preview mimeType) url
                     , a [ class "button primary", href downloadUrl, Attr.download node.name ] [ text "Download" ]
                     ]
 

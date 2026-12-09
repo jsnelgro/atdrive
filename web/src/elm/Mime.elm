@@ -64,7 +64,62 @@ describe name =
         ext =
             String.toUpper (extension name)
     in
-    case category (fromName name) of
+    case Dict.get (extension name) described of
+        Just known ->
+            Just known
+
+        Nothing ->
+            describeAs ext (category (fromName name))
+
+
+{-| What some types are called, where "<EXT> document" would read oddly.
+-}
+described : Dict String String
+described =
+    Dict.fromList
+        [ ( "md", "Markdown document" )
+        , ( "markdown", "Markdown document" )
+        , ( "txt", "Plain text" )
+        , ( "pdf", "PDF document" )
+        , ( "json", "JSON" )
+        , ( "csv", "CSV spreadsheet" )
+        , ( "ts", "TypeScript" )
+        , ( "tsx", "TypeScript" )
+        , ( "js", "JavaScript" )
+        , ( "mjs", "JavaScript" )
+        , ( "jsx", "JavaScript" )
+        , ( "py", "Python" )
+        , ( "swift", "Swift" )
+        , ( "elm", "Elm" )
+        , ( "rs", "Rust" )
+        , ( "go", "Go" )
+        , ( "rb", "Ruby" )
+        , ( "java", "Java" )
+        , ( "kt", "Kotlin" )
+        , ( "c", "C" )
+        , ( "h", "C header" )
+        , ( "cpp", "C++" )
+        , ( "sh", "Shell script" )
+        , ( "css", "CSS" )
+        , ( "yaml", "YAML" )
+        , ( "yml", "YAML" )
+        , ( "toml", "TOML" )
+        , ( "sql", "SQL" )
+        , ( "docx", "Word document" )
+        , ( "doc", "Word document" )
+        , ( "xlsx", "Excel spreadsheet" )
+        , ( "xls", "Excel spreadsheet" )
+        , ( "pptx", "PowerPoint presentation" )
+        , ( "ppt", "PowerPoint presentation" )
+        , ( "key", "Keynote presentation" )
+        , ( "pages", "Pages document" )
+        , ( "numbers", "Numbers spreadsheet" )
+        ]
+
+
+describeAs : String -> Category -> Maybe String
+describeAs ext kind =
+    case kind of
         ArchiveFile ->
             Just (ext ++ " archive")
 
