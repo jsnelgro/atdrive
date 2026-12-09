@@ -19,6 +19,7 @@ import Link
 import MarkdownView
 import Mime
 import Protocol exposing (Account, FromWorker(..), Pending, ShareView, Source(..), ToWorker(..), Unlocking(..))
+import Release
 import Task
 import Time
 import Timestamp
@@ -35,15 +36,27 @@ port toWorker : Decode.Value -> Cmd msg
 port fromWorker : (Decode.Value -> msg) -> Sub msg
 
 
+{-| From the service worker: which release is installed, and whether another is waiting
+(`Release`).
+-}
+port releaseStatus : (Decode.Value -> msg) -> Sub msg
+
+
+{-| To the service worker: check for an update now, or install the one offered (`Release`).
+-}
+port toServiceWorker : Decode.Value -> Cmd msg
+
+
 
 -- MODEL
 
 
-{-| When this copy of the page was built (RFC 3339), and from which commit (`+` if it had
-uncommitted changes), for the footer.
+{-| Which version this copy of the page is, when it was built (RFC 3339), and from which commit
+(`+` if it had uncommitted changes), for the footer.
 -}
 type alias Flags =
     { origin : String
+    , version : String
     , built : String
     , commit : String
     }
@@ -54,6 +67,7 @@ type alias Model =
     , origin : String
     , built : String
     , commit : String
+    , release : Release.Model
     , zone : Time.Zone
     , page : Page
     , nextRequest : Int
@@ -146,6 +160,7 @@ type Msg
     | Unlock Unlocking
     | TypedRecoveryKey String
     | CheckApproval
+    | ReleaseMsg Release.Msg
 
 
 main : Program Flags Model Msg
@@ -162,6 +177,11 @@ main =
 
 subscriptions : Model -> Sub Msg
 subscriptions model =
+    Sub.batch [ releaseStatus (ReleaseMsg << Release.Got), pageSubscriptions model ]
+
+
+pageSubscriptions : Model -> Sub Msg
+pageSubscriptions model =
     case model.page of
         Locked { busy, locked } ->
             case ( busy, locked.lock ) of
@@ -183,6 +203,7 @@ init flags url key =
         , origin = flags.origin
         , built = flags.built
         , commit = flags.commit
+        , release = Release.init flags.version
         , zone = Time.utc
         , page = Starting
         , nextRequest = 1
@@ -396,6 +417,10 @@ update msg model =
 
         CloseFile ->
             mapViewer (\v -> ( { v | selected = Nothing }, Cmd.none )) model
+
+        ReleaseMsg releaseMsg ->
+            Release.update toServiceWorker releaseMsg model.release
+                |> Tuple.mapFirst (\release -> { model | release = release })
 
         GotZone zone ->
             ( { model | zone = zone }, Cmd.none )
@@ -660,15 +685,18 @@ view model =
                 [ a [ class "wordmark", href "/" ] [ text "ATDrive" ]
                 , accountArea model
                 ]
+            , Release.banner ReleaseMsg model.release
             , main_ [] [ page model ]
             , footer [ class "foot" ]
-                [ text
-                    ("Built "
-                        ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
-                        ++ " · "
-                        ++ model.commit
-                    )
-                ]
+                (Release.footerText ReleaseMsg model.release
+                    ++ [ text
+                            (" · built "
+                                ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
+                                ++ " from "
+                                ++ model.commit
+                            )
+                       ]
+                )
             ]
         ]
     }

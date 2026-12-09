@@ -14,5 +14,5 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/ts", "generated/ts", "codegen", "tests", "vite.config.ts"]
+  "include": ["src/ts", "generated/ts", "codegen", "tests", "vite", "vite.config.ts"]
 }

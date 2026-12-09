@@ -23,9 +23,17 @@ npm run format     # elm-format
 **Signing in** uses atproto OAuth, from the worker (`src/ts/services/auth.ts`; the client's
 metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, which needs nothing
 published (and the page moves itself to 127.0.0.1, where sign-in sends you back). On a real host,
-build with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build`: that writes
-`dist/client-metadata.json`, whose URL is the client ID. Serve `dist/` with every unknown path
-falling back to `index.html` (`/open`, `/oauth/callback`).
+`client-metadata.json` (its URL is the client ID) is the one file that differs per host: build
+with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build` to write it, or fill in
+`dist/client-metadata.template.json` with `hosting/configure.sh` as a release does.
+
+**Hosting** it, yours or `my.atdrive.app`: [docs/SELF-HOSTING.md](../docs/SELF-HOSTING.md). `npm
+run build` makes a release: `dist/release.json` lists every file's SHA-256, and its own SHA-256
+is the release's fingerprint (`vite/hosting.ts`). The build is reproducible, puts the CSP
+(`src/ts/csp.ts`) in `index.html`, and writes `_headers`. The service worker installs a release
+and serves it until the person accepts an update (`src/ts/release/serviceWorker.ts`, the banner
+in `src/elm/Release.elm`); not on the dev server, where everything comes from Vite.
+`../scripts/build-web-release.sh` packs the release as published.
 
 **An encrypted drive** is read as one of its devices (docs/FORMAT.md, *Device keys and the
 keyring*). The browser makes its own X25519 key pair (the private key non-extractable, in
@@ -65,7 +73,8 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
   the service worker).
 - `src/ts/worker.ts`, `main.ts`, `sw.ts` — wiring: the worker, the page, and the service worker
   that serves `/file/…` URLs from the worker (protocol in `fileProtocol.ts`), so previews and
-  downloads stream and never sit in memory.
+  downloads stream and never sit in memory, and everything else from the installed release
+  (`release/`).
 
 **Calls from Elm to TypeScript** are `elm-concurrent-task` tasks. Each service has a schema in
 `services/*.json` (the language is in `codegen/schema.ts`); `npm run gen` writes
@@ -89,6 +98,10 @@ shares, home drives with mounts, and invites on it the way the Swift client does
 opens links in Chrome, and signs in through the PDS's own sign-in and consent pages (`CHROME=/path/to/chrome` if it isn't found). Screenshots go to `e2e/out/`.
 
 ## Safety
+
+- The page runs only its own release's code: a CSP with no inline script, no eval and no other
+  origin, Trusted Types (`src/ts/trustedTypes.ts`), and updates only when the person accepts
+  them (*Hosting*, above).
 
 - A link's key is only ever in a fragment: no server sees it.
 - Files are served from this origin, so nothing that could run is shown inline: HTML, SVG and

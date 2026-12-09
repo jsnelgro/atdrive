@@ -1,8 +1,13 @@
 /// <reference lib="webworker" />
 // The service worker: serves `/file/<tab>.<token>/<name>` from the tab's worker, which fetches,
-// checks and decrypts the chunks (see fileProtocol.ts). Nothing else is intercepted.
+// checks and decrypts the chunks (see fileProtocol.ts); and the page and its code from the
+// installed release, which changes only when the person accepts an update (release/serviceWorker.ts).
+//
+// Nothing per-release belongs here (no version, no file list): a release that doesn't change
+// this file's code leaves `sw.js` byte for byte the same, and the browser keeps this one.
 
 import type { PortMessage, ToServiceWorker, ToWorker } from './fileProtocol.ts'
+import * as release from './release/serviceWorker.ts'
 
 declare const self: ServiceWorkerGlobalScope
 
@@ -11,10 +16,14 @@ const tabs = new Map<string, MessagePort>()
 let nextRequest = 1
 const waiting = new Map<number, (message: ToServiceWorker) => void>()
 
-self.addEventListener('install', () => void self.skipWaiting())
+self.addEventListener('install', (event) => {
+  void self.skipWaiting()
+  event.waitUntil(release.onInstall().catch((e) => console.warn('ATDrive: installing the release failed:', e)))
+})
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()))
 
 self.addEventListener('message', (event) => {
+  if (release.onMessage(event)) return
   const data = event.data as PortMessage
   const port = event.ports[0]
   if (data?.type !== 'atdrive-port' || !port) return
@@ -28,7 +37,10 @@ self.addEventListener('message', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   const m = url.origin === self.location.origin ? /^\/file\/([\w-]+)\.([\w-]+)\//.exec(url.pathname) : null
-  if (!m) return
+  if (!m) {
+    if (release.handlesRequest(event.request)) event.respondWith(release.respond(event.request))
+    return
+  }
   event.respondWith(serve(m[1]!, m[2]!, url.searchParams.get('download') === '1', event.request.headers.get('range')))
 })
 

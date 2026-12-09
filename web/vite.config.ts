@@ -1,43 +1,13 @@
-import { execSync } from 'node:child_process'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig } from 'vite'
 import elm from 'vite-plugin-elm'
-import { clientMetadata } from './src/ts/oauthMetadata.ts'
-
-/** The commit this is built from (`+` if the tree has changes), for the page's footer. */
-function commit(): string {
-  try {
-    const hash = execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim()
-    const dirty = execSync('git status --porcelain -- .', { encoding: 'utf8' }).trim() !== ''
-    return hash + (dirty ? '+' : '')
-  } catch {
-    return 'unknown'
-  }
-}
-
-/**
- * `client-metadata.json`, for the host the build is for (`ATDRIVE_WEB_ORIGIN`, such as
- * `https://my.atdrive.app`): its URL is the OAuth client ID. Without it, only localhost (a
- * loopback client) can sign in.
- */
-function oauthClient(): Plugin {
-  return {
-    name: 'atdrive-oauth-client',
-    generateBundle() {
-      const origin = process.env.ATDRIVE_WEB_ORIGIN
-      if (!origin) return
-      this.emitFile({
-        type: 'asset',
-        fileName: 'client-metadata.json',
-        source: JSON.stringify(clientMetadata(origin), null, 2) + '\n',
-      })
-    },
-  }
-}
+import { built, commit, hosting, version } from './vite/hosting.ts'
 
 export default defineConfig({
-  plugins: [elm(), oauthClient()],
+  // `hosting`: the CSP, release.json, the OAuth client's metadata and `_headers` (vite/hosting.ts).
+  plugins: [elm(), hosting()],
   define: {
-    __ATDRIVE_BUILT__: JSON.stringify(new Date().toISOString()),
+    __ATDRIVE_VERSION__: JSON.stringify(version()),
+    __ATDRIVE_BUILT__: JSON.stringify(built()),
     __ATDRIVE_COMMIT__: JSON.stringify(commit()),
   },
   worker: { format: 'es', plugins: () => [elm()] },
