@@ -231,7 +231,7 @@ type Msg
     | GotText String (Result Http.Error String)
     | SearchTyped String
     | TypingPaused Int
-    | SetCriteria Criteria
+    | SetCriteria (Criteria -> Criteria)
     | ClearSearch
     | Scrolled Scroll
     | ListKey String
@@ -721,8 +721,15 @@ update msg model =
                 )
                 model
 
-        SetCriteria criteria ->
-            changeSearch True criteria model
+        SetCriteria change ->
+            -- A change, not the whole criteria: the page may not have been drawn again since
+            -- the last one (a filter picked just after Clear), and what it was drawn with is old.
+            case model.page of
+                Viewing viewer ->
+                    changeSearch True (change viewer.criteria) model
+
+                _ ->
+                    ( model, Cmd.none )
 
         ClearSearch ->
             changeSearch True Search.none model
@@ -1872,7 +1879,7 @@ searchBar model viewer =
         c =
             viewer.criteria
 
-        choice : String -> String -> List a -> (a -> String) -> (a -> String) -> Maybe a -> (Maybe a -> Criteria) -> Html Msg
+        choice : String -> String -> List a -> (a -> String) -> (a -> String) -> Maybe a -> (Maybe a -> Criteria -> Criteria) -> Html Msg
         choice name anyLabel all toName toLabel current set =
             Html.select
                 [ class
@@ -1928,14 +1935,14 @@ searchBar model viewer =
                 []
             ]
         , div [ class "filters", Attr.attribute "role" "group", Attr.attribute "aria-label" "Filters" ]
-            ([ choice "kind" "Any kind" Search.kinds Search.kindName Search.kindLabel c.kind (\v -> { c | kind = v })
-             , choice "modified" "Any time" Search.withins Search.withinName Search.withinLabel c.modified (\v -> { c | modified = v })
-             , choice "size" "Any size" Search.sizes Search.sizeName Search.sizeLabel c.size (\v -> { c | size = v })
+            ([ choice "kind" "Any kind" Search.kinds Search.kindName Search.kindLabel c.kind (\v x -> { x | kind = v })
+             , choice "modified" "Any time" Search.withins Search.withinName Search.withinLabel c.modified (\v x -> { x | modified = v })
+             , choice "size" "Any size" Search.sizes Search.sizeName Search.sizeLabel c.size (\v x -> { x | size = v })
              ]
                 ++ (if viewer.source == FromHome then
-                        [ choice "shared" "Shared or not" Search.sharings Search.sharingName Search.sharingLabel c.shared (\v -> { c | shared = v })
+                        [ choice "shared" "Shared or not" Search.sharings Search.sharingName Search.sharingLabel c.shared (\v x -> { x | shared = v })
                         , label [ class "filter check" ]
-                            [ input [ Attr.type_ "checkbox", Attr.checked c.offline, Html.Events.onCheck (\on -> SetCriteria { c | offline = on }) ] []
+                            [ input [ Attr.type_ "checkbox", Attr.checked c.offline, Html.Events.onCheck (\on -> SetCriteria (\x -> { x | offline = on })) ] []
                             , text "Available offline"
                             ]
                         ]
