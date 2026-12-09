@@ -72,6 +72,9 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
     the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`), syncs what's kept
     here (`Drive/Sync.elm`) and decides what's kept offline (`Drive/Offline.elm`).
   - `Main.elm`, the page; `Location.elm`, where in a drive or share its address says.
+  - `Drive/Search.elm`: what a search and its filters match (`#/Photos?q=…&kind=image` in the
+    address), and name matching where there's no index; `Highlight.elm`, code highlighted for
+    previews.
   - `Protocol.elm` — what the two say to each other; both import it, so they can't disagree.
 - `src/ts/services/` — the side effects, each a narrow service that returns results and never
   decides: `auth.ts` (OAuth sign-in and out: the session and its DPoP key in IndexedDB, the key
@@ -87,6 +90,9 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
 - `src/ts/worker.ts`, `main.ts`, `sw.ts` — wiring: the worker, the page, and the service worker
   that serves `/file/…` URLs from the worker (protocol in `fileProtocol.ts`), so previews and
   downloads stream and never sit in memory.
+- `src/ts/elements/` — custom elements Elm puts in the page: `<pdf-view src>` (pdf.js, imported
+  when first needed, reading by range from those URLs; its decoders' WebAssembly is served from
+  `/pdfjs/`, by a plugin in `vite.config.ts`).
 
 **Calls from Elm to TypeScript** are `elm-concurrent-task` tasks. Each service has a schema in
 `services/*.json` (the language is in `codegen/schema.ts`); `npm run gen` writes
@@ -108,6 +114,10 @@ the vectors: `tests/ts/vectors.test.ts` checks the crypto against
 shares, home drives with mounts, and invites on it the way the Swift client does
 (`e2e/fixtures.ts`, written independently of the client's code), builds the client against them,
 opens links in Chrome, and signs in through the PDS's own sign-in and consent pages (`CHROME=/path/to/chrome` if it isn't found). Screenshots go to `e2e/out/`.
+
+`E2E_ONLY='<part of a check's name>|…'` runs some checks. `E2E_BIG=<n>` sets the files in the large
+shared folder (5,000); `E2E_BIG_HOME=<n>` adds a drive of that many files and times searching it
+(about a minute and a half for 50,000).
 
 ## Safety
 

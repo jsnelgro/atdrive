@@ -3,6 +3,7 @@
 
 // @ts-expect-error: compiled by vite-plugin-elm
 import { Elm } from '../elm/Main.elm'
+import { definePdfView } from './elements/pdfView.ts'
 import type { PortMessage } from './fileProtocol.ts'
 import Worker from './worker.ts?worker'
 
@@ -21,6 +22,8 @@ if (location.hostname === 'localhost') {
   location.replace(`${location.protocol}//127.0.0.1${location.port ? `:${location.port}` : ''}${location.pathname}${location.search}${location.hash}`)
 }
 
+definePdfView()
+
 const worker = new Worker()
 const app = Elm.Main.init({ flags: { origin: location.origin, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ } }) as { ports: Ports }
 
@@ -32,6 +35,19 @@ app.ports.toWorker.subscribe((value) => {
   worker.postMessage({ type: 'elm', value })
 })
 window.addEventListener('focus', () => app.ports.windowFocused?.send(null))
+
+// `/` searches (the search box is Elm's, `#search`), from anywhere but a field being typed in.
+// Here because only a listener on the document sees a key pressed with nothing focused, and
+// only it can keep the browser from taking it (Firefox's quick find).
+document.addEventListener('keydown', (event) => {
+  if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return
+  const search = document.getElementById('search')
+  if (!search) return
+  event.preventDefault()
+  search.focus()
+})
 worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {
   if (event.data.type === 'elm') app.ports.fromWorker.send(event.data.value)
 }

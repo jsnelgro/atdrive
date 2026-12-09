@@ -174,6 +174,7 @@ export async function writeShare(
     })
   }
   const files: Record<string, Uint8Array> = {}
+  const uploaded = new Map<string, unknown>()
   for (const file of opts.files) {
     files[file.name] = file.contents
     const id = nextTid()
@@ -183,13 +184,23 @@ export async function writeShare(
     for (let offset = 0; offset < file.contents.length || offset === 0; offset += size) {
       const plain = file.contents.subarray(offset, offset + size)
       const chunk = key ? await encryptChunk(key, plain) : undefined
+      // A plain chunk already uploaded (many files the same) is referred to again, as the
+      // clients do.
+      const known = chunk ? undefined : uploaded.get(sha256hex(plain))
+      if (known) {
+        blobs.push(known)
+        if (file.contents.length === 0) break
+        continue
+      }
       const upload = await fetch(`${pds.url}/xrpc/com.atproto.repo.uploadBlob`, {
         method: 'POST',
         headers: { authorization: `Bearer ${account.accessJwt}`, 'content-type': 'application/octet-stream' },
         body: chunk ? chunk.ciphertext : plain,
       })
       if (!upload.ok) throw new Error(`uploadBlob: ${upload.status} ${await upload.text()}`)
-      blobs.push(((await upload.json()) as { blob: unknown }).blob)
+      const blob = ((await upload.json()) as { blob: unknown }).blob
+      blobs.push(blob)
+      if (!chunk) uploaded.set(sha256hex(plain), blob)
       if (chunk) chunkIDs.push(b64(chunk.id))
       if (file.contents.length === 0) break
     }

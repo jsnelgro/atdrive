@@ -1037,6 +1037,34 @@ kept offline, because a browser gives a site a limited, evictable share of the d
   migration.
 - **Reloading offline** needs the page itself kept: the release cache (#105).
 
+### Search, filters and previews
+
+Built (#104).
+
+- **Search is by name, from the index** (SQLite FTS5, each word a prefix, best match first),
+  answered by the tab that syncs; where there's no index yet (or the index finds nothing, as
+  just after signing in), the Elm worker searches the tree it has. A public link searches in the
+  page. Results show where each one is, and stay within the folder searched from unless "Search
+  all of …" is picked. On a drive of 50,000 files a keystroke takes about 0.2 s, once the names
+  are indexed (indexing again after a sync writes only the names that changed).
+- **Filters:** kind (folders, images, video, audio, documents, archives, from `Mime.elm`),
+  modified within a day / week / month / year, size, shared with me (in someone else's space
+  mounted here) or by me (in a space of this account's mounted here), and kept offline. Sorting by name, date or size,
+  folders first. The search and its filters are in the address (`#/Photos?q=…&kind=image`, or
+  `&q=…` after a link's `path=`), written once typing pauses.
+- **The list is virtualized** (rows of a fixed height, only those on screen drawn), and works by
+  keyboard: arrows, Home/End and Page Up/Down move, Enter opens, Space previews, `/` searches,
+  Escape closes the preview or clears the search, Backspace goes up.
+- **Previews** read `/file/…` from the service worker, so they fetch only what they show and are
+  cached within the same limits: images (over 50 MB only when asked, unless kept offline), video
+  and audio (seeking by range), PDFs (`<pdf-view>`, a custom element around pdf.js, loaded when
+  first needed, in its own worker, by range, with a text layer to select from), text and code
+  highlighted in Elm (`Highlight.elm`, the first megabyte), and Markdown rendered. Anything else
+  gets its details and a download button. All of it works under the strict CSP (#105) and
+  offline for a file that's kept offline.
+- **Not yet:** pdf.js's CMaps and standard fonts aren't shipped (PDFs that need them, CJK ones
+  in particular, may draw wrongly), and search is by name only, not contents.
+
 ### Trust and updates
 
 A hosted page can read whatever it holds keys for, and its host can change it (FORMAT.md, *A web
@@ -1056,7 +1084,7 @@ client*). So (#105):
 4. #101 sign in and browse (plain drives, mounts, Spaces)
 5. #102 the browser as a device (encrypted drives)
 6. #103 offline: database, change-feed sync, chunk cache
-7. #104 search, filters, previews
+7. #104 search, filters, previews (built)
 8. #105 hosting, self-hosting, updates on consent
 9. #106 changing files (after the MVP)
 

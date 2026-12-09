@@ -4,23 +4,30 @@ port module Main exposing (main)
 (`Worker`), which this talks to in `Protocol` messages.
 -}
 
+import Array exposing (Array)
 import Browser
+import Browser.Dom
 import Browser.Events
 import Browser.Navigation as Nav
 import Dict exposing (Dict)
 import Drive.Device as Device exposing (Lock(..), Refusal(..))
 import Drive.Offline as Offline
+import Drive.Search as Search exposing (Criteria)
 import Drive.Sort as Sort exposing (Sort)
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
-import Html exposing (Html, a, button, div, footer, form, h1, h2, header, iframe, img, input, label, li, main_, nav, ol, p, section, span, text, ul)
+import Highlight
+import Html exposing (Html, a, button, div, footer, form, h1, h2, header, img, input, label, li, main_, nav, option, p, section, span, text, ul)
 import Html.Attributes as Attr exposing (class, href)
 import Html.Events exposing (onClick, onInput, onSubmit)
+import Html.Keyed
+import Html.Lazy
 import Http
 import Json.Decode as Decode
 import Link
 import Location
 import MarkdownView
 import Mime
+import Process
 import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
 import Set exposing (Set)
 import Task
@@ -64,9 +71,12 @@ type alias Model =
     , built : String
     , commit : String
     , zone : Time.Zone
+    , now : Int
     , page : Page
     , nextRequest : Int
     , sort : Sort
+    , searchSort : Maybe Sort
+    , listFocused : Bool
     , renderMarkdown : Bool
     , account : AccountState
     , url : Url
@@ -126,6 +136,16 @@ emptyForm =
 {-| A share or your drive, open. `link`: a share's own address (`Link.webUrl`, without a path).
 `folder` and `selected` are where the page's address says (`Location`); `notFound`, the path it
 gave, if it went further than what's there.
+
+Searching: `criteria` is what's looked for, as typed; `written`, what the address says (it's
+written once typing pauses); `found`, what the name index found for `criteria.text` (`request`
+the latest asked for). Searching looks in `folder` and everything below it.
+
+`items` is what the list shows (the folder, or what was found), worked out when any of that
+changes rather than at each frame; only the rows in view (`scroll`) are drawn. `cursor` is the
+row the keyboard is on. `texts`: text files' contents, for previews (the first `textLimit`
+bytes).
+
 -}
 type alias Viewer =
     { source : Source
@@ -136,7 +156,57 @@ type alias Viewer =
     , notFound : Maybe String
     , files : Dict String FileState
     , requests : Dict Int String
-    , markdown : Dict String (Result String String)
+    , texts : Dict String (Result String String)
+    , criteria : Criteria
+    , written : Criteria
+    , found : Maybe Matches
+    , request : Int
+    , typing : Int
+    , items : Array Node
+    , scroll : Scroll
+    , cursor : Int
+    , large : Set String
+    }
+
+
+{-| What the name index found: for which text, the node IDs, best first, and whether there were
+more than were asked for.
+-}
+type alias Matches =
+    { text : String
+    , ids : List String
+    , more : Bool
+    }
+
+
+{-| Where the list is scrolled to, and how tall its window is (pixels).
+-}
+type alias Scroll =
+    { top : Float
+    , height : Float
+    }
+
+
+newViewer : Source -> String -> ShareView -> Viewer
+newViewer source link share =
+    { source = source
+    , link = link
+    , share = share
+    , folder = Nothing
+    , selected = Nothing
+    , notFound = Nothing
+    , files = Dict.empty
+    , requests = Dict.empty
+    , texts = Dict.empty
+    , criteria = Search.none
+    , written = Search.none
+    , found = Nothing
+    , request = 0
+    , typing = 0
+    , items = Array.empty
+    , scroll = { top = 0, height = 600 }
+    , cursor = 0
+    , large = Set.empty
     }
 
 
@@ -158,7 +228,18 @@ type Msg
     | GotZone Time.Zone
     | SortBy Sort.Key
     | RenderMarkdown Bool
-    | GotMarkdown String (Result Http.Error String)
+    | GotText String (Result Http.Error String)
+    | SearchTyped String
+    | TypingPaused Int
+    | SetCriteria Criteria
+    | ClearSearch
+    | Scrolled Scroll
+    | ListKey String
+    | FocusList
+    | ListFocus Bool
+    | ShowLarge String
+    | Tick Time.Posix
+    | NoOp
     | Unlock Unlocking
     | TypedRecoveryKey String
     | CheckApproval
@@ -184,6 +265,7 @@ subscriptions model =
     Sub.batch
         [ pageSubscriptions model
         , Browser.Events.onVisibilityChange VisibilityChanged
+        , Time.every 60000 Tick
         , windowFocused (\_ -> Poll)
         , case model.account of
             In _ ->
@@ -223,9 +305,12 @@ init flags url key =
         , built = flags.built
         , commit = flags.commit
         , zone = Time.utc
+        , now = 0
         , page = Starting
         , nextRequest = 1
         , sort = Sort.default
+        , searchSort = Nothing
+        , listFocused = False
         , renderMarkdown = True
         , account = Checking
         , url = url
@@ -236,7 +321,7 @@ init flags url key =
         , available = Set.empty
         , visible = True
         }
-        |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here ])
+        |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here, Task.perform Tick Time.now ])
 
 
 {-| What an address shows: a link opens its share; the start page is your drive, or signing in;
@@ -339,11 +424,67 @@ route url modelBefore =
                         openHome model
 
 
-{-| Shows where the page's address says, in what's open.
+{-| Shows where the page's address says, in what's open: the folder or file, and what's
+searched for there. Moving to another folder (or search) puts the keyboard on where you came
+from, if it's listed (going up), or else on the first row.
 -}
 goTo : Viewer -> Model -> ( Model, Cmd Msg )
 goTo viewer model =
-    Tuple.mapFirst (\v -> { model | page = Viewing v }) (locate model.url viewer)
+    let
+        ( located, cmd ) =
+            locate model.url viewer
+
+        wanted =
+            Search.fromParams (Location.searchParams model.url)
+
+        -- The address is behind what's typed while it waits to be written: what's typed stays.
+        ( searched, searchCmd, afterSearch ) =
+            if wanted == viewer.written then
+                ( located, Cmd.none, model )
+
+            else
+                search model { located | criteria = wanted, written = wanted }
+
+        moved =
+            viewer.folder /= searched.folder || Search.isActive viewer.criteria /= Search.isActive searched.criteria
+
+        refreshed =
+            refresh afterSearch searched
+
+        ( placed, scrollCmd ) =
+            if moved then
+                let
+                    from =
+                        viewer.folder
+                            |> Maybe.map (\id -> Set.fromList (id :: List.map .id (Tree.ancestors id viewer.share.tree)))
+                            |> Maybe.withDefault Set.empty
+
+                    at =
+                        orElse (refreshed.selected |> Maybe.andThen (indexOf refreshed.items)) (findIndex (\n -> Set.member n.id from) refreshed.items)
+                in
+                scrollTo (Maybe.withDefault 0 at) { refreshed | cursor = 0, scroll = { top = 0, height = refreshed.scroll.height } } True
+
+            else
+                case refreshed.selected |> Maybe.andThen (indexOf refreshed.items) of
+                    Just i ->
+                        scrollTo i refreshed False
+
+                    Nothing ->
+                        ( refreshed, Cmd.none )
+    in
+    ( { afterSearch | page = Viewing placed }
+    , Cmd.batch
+        [ cmd
+        , searchCmd
+        , scrollCmd
+        , if moved && model.listFocused then
+            -- The keyboard stays in the list (the row it was on is gone).
+            focusRow placed.cursor
+
+          else
+            Cmd.none
+        ]
+    )
 
 
 locate : Url -> Viewer -> ( Viewer, Cmd Msg )
@@ -542,7 +683,84 @@ update msg model =
             ( { model | zone = zone }, Cmd.none )
 
         SortBy key ->
-            ( { model | sort = Sort.toggle key model.sort }, Cmd.none )
+            let
+                sorted =
+                    case model.page of
+                        Viewing viewer ->
+                            if Search.isActive viewer.criteria then
+                                { model | searchSort = Just (Sort.toggle key (Maybe.withDefault { key = Sort.Name, ascending = False } model.searchSort)) }
+
+                            else
+                                { model | sort = Sort.toggle key model.sort }
+
+                        _ ->
+                            { model | sort = Sort.toggle key model.sort }
+            in
+            ( refreshModel sorted, Cmd.none )
+
+        SearchTyped text ->
+            case model.page of
+                Viewing viewer ->
+                    let
+                        criteria =
+                            viewer.criteria
+                    in
+                    changeSearch False { criteria | text = text } model
+
+                _ ->
+                    ( model, Cmd.none )
+
+        TypingPaused typing ->
+            mapViewer
+                (\v ->
+                    if v.typing == typing then
+                        writeSearch model v
+
+                    else
+                        ( v, Cmd.none )
+                )
+                model
+
+        SetCriteria criteria ->
+            changeSearch True criteria model
+
+        ClearSearch ->
+            changeSearch True Search.none model
+
+        Scrolled scroll ->
+            mapViewer (\v -> ( { v | scroll = scroll }, Cmd.none )) model
+
+        ListKey key ->
+            case model.page of
+                Viewing viewer ->
+                    listKey key model viewer
+
+                _ ->
+                    ( model, Cmd.none )
+
+        FocusList ->
+            case model.page of
+                Viewing viewer ->
+                    let
+                        ( v, cmd ) =
+                            scrollTo viewer.cursor viewer False
+                    in
+                    ( { model | page = Viewing v }, Cmd.batch [ cmd, focusRow v.cursor ] )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        ListFocus focused ->
+            ( { model | listFocused = focused }, Cmd.none )
+
+        ShowLarge id ->
+            mapViewer (\v -> ( { v | large = Set.insert id v.large }, Cmd.none )) model
+
+        Tick now ->
+            ( { model | now = Time.posixToMillis now }, Cmd.none )
+
+        NoOp ->
+            ( model, Cmd.none )
 
         RenderMarkdown render ->
             ( { model | renderMarkdown = render }, Cmd.none )
@@ -587,14 +805,14 @@ update msg model =
         KeepOffline id on ->
             ( model, send (Protocol.KeepOffline { id = id, on = on }) )
 
-        GotMarkdown file result ->
+        GotText file result ->
             mapViewer
                 (\v ->
                     ( { v
-                        | markdown =
+                        | texts =
                             Dict.insert file
                                 (Result.mapError (\_ -> "it couldn't be read") result)
-                                v.markdown
+                                v.texts
                       }
                     , Cmd.none
                     )
@@ -645,6 +863,18 @@ mapViewer f model =
 
         _ ->
             ( model, Cmd.none )
+
+
+{-| The list worked out again (the order changed, or what filters see).
+-}
+refreshModel : Model -> Model
+refreshModel model =
+    case model.page of
+        Viewing viewer ->
+            { model | page = Viewing (refresh model viewer) }
+
+        _ ->
+            model
 
 
 fromTheWorker : FromWorker -> Model -> ( Model, Cmd Msg )
@@ -699,20 +929,7 @@ fromTheWorker fromWorkerMessage model =
                 ( model, Cmd.none )
 
             else
-                let
-                    viewer =
-                        { source = opening.source
-                        , link = opening.link
-                        , share = share
-                        , folder = Nothing
-                        , selected = Nothing
-                        , notFound = Nothing
-                        , files = Dict.empty
-                        , requests = Dict.empty
-                        , markdown = Dict.empty
-                        }
-                in
-                goTo viewer model
+                goTo (newViewer opening.source opening.link share) model
 
         ( ShareFailed { request, title, detail }, Opening opening ) ->
             if request /= opening.request then
@@ -761,7 +978,20 @@ fromTheWorker fromWorkerMessage model =
                     same id _ =
                         version viewer.share.tree id == version share.tree id
                 in
-                goTo { viewer | share = share, files = Dict.filter same viewer.files, markdown = Dict.filter same viewer.markdown } model
+                -- What was found is asked for again: the index follows the drive.
+                goTo { viewer | share = share, files = Dict.filter same viewer.files, texts = Dict.filter same viewer.texts, found = Nothing } model
+                    |> (\( m, cmd ) ->
+                            case m.page of
+                                Viewing v ->
+                                    let
+                                        ( searched, searchCmd, afterSearch ) =
+                                            search m v
+                                    in
+                                    ( { afterSearch | page = Viewing (refresh afterSearch searched) }, Cmd.batch [ cmd, searchCmd ] )
+
+                                _ ->
+                                    ( m, cmd )
+                       )
 
             else
                 ( model, Cmd.none )
@@ -770,18 +1000,7 @@ fromTheWorker fromWorkerMessage model =
             -- Your drive couldn't be reached, and now it could.
             case ( model.account, Link.fromUrl model.url ) of
                 ( In _, Nothing ) ->
-                    goTo
-                        { source = FromHome
-                        , link = ""
-                        , share = share
-                        , folder = Nothing
-                        , selected = Nothing
-                        , notFound = Nothing
-                        , files = Dict.empty
-                        , requests = Dict.empty
-                        , markdown = Dict.empty
-                        }
-                        model
+                    goTo (newViewer FromHome "" share) model
 
                 _ ->
                     ( model, Cmd.none )
@@ -790,7 +1009,31 @@ fromTheWorker fromWorkerMessage model =
             ( { model | sync = Just state }, Cmd.none )
 
         ( Offline state, _ ) ->
-            ( { model | offline = Just state, pins = Set.fromList state.pinned, available = Set.fromList state.available }, Cmd.none )
+            let
+                updated =
+                    { model | offline = Just state, pins = Set.fromList state.pinned, available = Set.fromList state.available }
+            in
+            case model.page of
+                Viewing viewer ->
+                    if viewer.criteria.offline then
+                        ( refreshModel updated, Cmd.none )
+
+                    else
+                        ( updated, Cmd.none )
+
+                _ ->
+                    ( updated, Cmd.none )
+
+        ( Found { request, ids }, Viewing viewer ) ->
+            if request /= viewer.request then
+                ( model, Cmd.none )
+
+            else
+                let
+                    found =
+                        { viewer | found = Just { text = String.trim viewer.criteria.text, ids = ids, more = List.length ids >= searchLimit } }
+                in
+                ( { model | page = Viewing (refresh model found) }, Cmd.none )
 
         ( GoSignIn { url }, _ ) ->
             ( model, Nav.load url )
@@ -808,11 +1051,20 @@ fromTheWorker fromWorkerMessage model =
             mapViewer
                 (\v ->
                     ( { v | files = Dict.insert file (Ready { url = url, downloadUrl = downloadUrl }) v.files }
-                    , -- Markdown is fetched to render (the service worker serves it, from this tab's worker).
+                    , -- Text is fetched to show (the service worker serves it, from this tab's
+                      -- worker): only its start, so only the chunks that holds are fetched.
                       case Tree.get file v.share.tree of
                         Just node ->
-                            if isMarkdown node then
-                                Http.get { url = url, expect = Http.expectString (GotMarkdown file) }
+                            if Mime.preview (Mime.fromName node.name) == Mime.Text then
+                                Http.request
+                                    { method = "GET"
+                                    , headers = [ Http.header "Range" ("bytes=0-" ++ String.fromInt (textLimit - 1)) ]
+                                    , url = url
+                                    , body = Http.emptyBody
+                                    , expect = Http.expectString (GotText file)
+                                    , timeout = Nothing
+                                    , tracker = Nothing
+                                    }
 
                             else
                                 Cmd.none
@@ -828,6 +1080,459 @@ fromTheWorker fromWorkerMessage model =
 
         _ ->
             ( model, Cmd.none )
+
+
+
+-- SEARCHING AND THE LIST
+
+
+{-| How many matches the name index is asked for. What's shown is what of them is in the
+folder searched and passes the filters.
+-}
+searchLimit : Int
+searchLimit =
+    5000
+
+
+{-| Looks for `criteria.text` by name: in the drive's index (the worker answers), or in a share's
+tree here (no index for those). Filters need nothing looked up.
+-}
+search : Model -> Viewer -> ( Viewer, Cmd Msg, Model )
+search model viewer =
+    let
+        text =
+            String.trim viewer.criteria.text
+    in
+    if List.isEmpty (Search.words text) then
+        ( { viewer | found = Nothing }, Cmd.none, model )
+
+    else if Maybe.map .text viewer.found == Just text then
+        ( viewer, Cmd.none, model )
+
+    else
+        case viewer.source of
+            FromHome ->
+                ( { viewer | request = model.nextRequest }
+                , send (Protocol.Search { request = model.nextRequest, query = text, limit = searchLimit })
+                , { model | nextRequest = model.nextRequest + 1 }
+                )
+
+            FromLink ->
+                let
+                    ids =
+                        Search.byName text (Dict.values viewer.share.tree.nodes)
+                in
+                ( { viewer | found = Just { text = text, ids = List.take searchLimit ids, more = List.length ids > searchLimit } }, Cmd.none, model )
+
+
+{-| Works out what the list shows.
+-}
+refresh : Model -> Viewer -> Viewer
+refresh model viewer =
+    let
+        items =
+            Array.fromList (listed model viewer)
+    in
+    { viewer | items = items, cursor = clamp 0 (max 0 (Array.length items - 1)) viewer.cursor }
+
+
+listed : Model -> Viewer -> List Node
+listed model viewer =
+    let
+        tree =
+            viewer.share.tree
+
+        criteria =
+            viewer.criteria
+
+        wanted =
+            Search.words criteria.text
+    in
+    if not (Search.isActive criteria) then
+        Tree.children viewer.folder tree |> Sort.sort model.sort
+
+    else
+        let
+            candidates =
+                if List.isEmpty wanted then
+                    Dict.values tree.nodes |> List.filter (Search.inScope tree viewer.folder)
+
+                else
+                    -- What was found for what's typed, or for less of it (narrowed here until
+                    -- the index answers).
+                    case viewer.found of
+                        Just found ->
+                            found.ids
+                                |> List.filterMap (\id -> Tree.get id tree)
+                                |> List.filter (\n -> Search.inScope tree viewer.folder n && Search.nameMatches wanted n.name)
+
+                        Nothing ->
+                            []
+
+            matching =
+                List.filter (Search.matches (searchContext model viewer) criteria) candidates
+        in
+        case ( model.searchSort, wanted ) of
+            ( Just order, _ ) ->
+                Sort.sort order matching
+
+            ( Nothing, [] ) ->
+                Sort.sort model.sort matching
+
+            ( Nothing, _ ) ->
+                -- Best match first.
+                matching
+
+
+searchContext : Model -> Viewer -> Search.Context
+searchContext model viewer =
+    { now = model.now
+    , me =
+        case model.account of
+            In account ->
+                Just account.did
+
+            _ ->
+                Nothing
+    , owners = viewer.share.owners
+    , offline =
+        \node ->
+            if node.kind == File then
+                Set.member node.id model.available
+
+            else
+                Offline.keptBy model.pins viewer.share.tree node.id /= Nothing
+    }
+
+
+{-| The address of a node in what's open, with what's searched for.
+-}
+searchAddress : Viewer -> Maybe String -> Criteria -> String
+searchAddress viewer node criteria =
+    let
+        trail =
+            node |> Maybe.map (\id -> Location.steps id viewer.share.tree) |> Maybe.withDefault []
+    in
+    case viewer.source of
+        FromLink ->
+            Location.shareSearchUrl viewer.link trail (Search.toParams criteria)
+
+        FromHome ->
+            Location.homeSearchUrl trail (Search.toParams criteria)
+
+
+{-| Writes what's searched for in the address: a new step in the history when searching starts,
+the same step as it changes.
+-}
+writeSearch : Model -> Viewer -> ( Viewer, Cmd Msg )
+writeSearch model viewer =
+    let
+        address =
+            searchAddress viewer viewer.folder viewer.criteria
+
+        go =
+            if Search.isActive viewer.written then
+                Nav.replaceUrl
+
+            else
+                Nav.pushUrl
+    in
+    if viewer.criteria == viewer.written then
+        ( viewer, Cmd.none )
+
+    else
+        ( { viewer | written = viewer.criteria }, go model.key address )
+
+
+{-| A change to what's searched for: looked for, listed, and written in the address (`now`, or
+once typing pauses).
+-}
+changeSearch : Bool -> Criteria -> Model -> ( Model, Cmd Msg )
+changeSearch now criteria model =
+    case model.page of
+        Viewing viewer ->
+            let
+                wasActive =
+                    Search.isActive viewer.criteria
+
+                ( searched, searchCmd, afterSearch ) =
+                    search model { viewer | criteria = criteria, typing = viewer.typing + 1 }
+
+                -- A new search starts at the top, in its best order.
+                ( started, sortReset ) =
+                    if wasActive /= Search.isActive criteria then
+                        ( { searched | cursor = 0, scroll = { top = 0, height = searched.scroll.height } }, True )
+
+                    else
+                        ( searched, False )
+
+                afterSort =
+                    if sortReset then
+                        { afterSearch | searchSort = Nothing }
+
+                    else
+                        afterSearch
+
+                refreshed =
+                    refresh afterSort started
+
+                ( written, writeCmd ) =
+                    if now then
+                        writeSearch afterSort refreshed
+
+                    else
+                        ( refreshed, Process.sleep 500 |> Task.perform (\_ -> TypingPaused refreshed.typing) )
+            in
+            ( { afterSort | page = Viewing written }
+            , Cmd.batch
+                [ searchCmd
+                , writeCmd
+                , if sortReset then
+                    setScroll 0
+
+                  else
+                    Cmd.none
+                ]
+            )
+
+        _ ->
+            ( model, Cmd.none )
+
+
+{-| A row's height in pixels (as the style sheet has it): a search result has its folder under
+its name.
+-}
+rowHeight : Viewer -> Float
+rowHeight viewer =
+    if Search.isActive viewer.criteria then
+        52
+
+    else
+        40
+
+
+{-| Puts the keyboard on row `i`, scrolling it into view (`center`: in the middle).
+-}
+scrollTo : Int -> Viewer -> Bool -> ( Viewer, Cmd Msg )
+scrollTo i viewer center =
+    let
+        h =
+            rowHeight viewer
+
+        y =
+            toFloat i * h
+
+        { top, height } =
+            viewer.scroll
+
+        newTop =
+            if center then
+                max 0 (y - height / 2 + h / 2)
+
+            else if y < top then
+                y
+
+            else if y + h > top + height then
+                y + h - height
+
+            else
+                top
+    in
+    ( { viewer | cursor = i, scroll = { top = newTop, height = height } }
+    , if newTop /= top || center then
+        setScroll newTop
+
+      else
+        Cmd.none
+    )
+
+
+{-| Puts the keyboard's focus on a row (drawn by then: it's in view).
+-}
+focusRow : Int -> Cmd Msg
+focusRow i =
+    Browser.Dom.focus ("row-" ++ String.fromInt i) |> Task.attempt (\_ -> NoOp)
+
+
+setScroll : Float -> Cmd Msg
+setScroll top =
+    Browser.Dom.setViewportOf "rows" 0 top
+        |> Task.andThen (\_ -> Browser.Dom.getViewportOf "rows")
+        |> Task.attempt
+            (\result ->
+                case result of
+                    Ok v ->
+                        Scrolled { top = v.viewport.y, height = v.viewport.height }
+
+                    Err _ ->
+                        NoOp
+            )
+
+
+{-| What a key does in the list.
+-}
+listKey : String -> Model -> Viewer -> ( Model, Cmd Msg )
+listKey key model viewer =
+    let
+        count =
+            Array.length viewer.items
+
+        current =
+            Array.get viewer.cursor viewer.items
+
+        pageRows =
+            max 1 (floor (viewer.scroll.height / rowHeight viewer) - 1)
+
+        move i =
+            if count == 0 then
+                ( model, Cmd.none )
+
+            else
+                let
+                    ( v, cmd ) =
+                        scrollTo (clamp 0 (count - 1) i) viewer False
+                in
+                ( { model | page = Viewing v }, Cmd.batch [ cmd, focusRow v.cursor ] )
+
+        searching =
+            Search.isActive viewer.criteria
+
+        go address =
+            ( model, Nav.pushUrl model.key address )
+
+        here =
+            -- This folder, still searching.
+            searchAddress viewer viewer.folder viewer.criteria
+    in
+    case key of
+        "ArrowDown" ->
+            move (viewer.cursor + 1)
+
+        "ArrowUp" ->
+            move (viewer.cursor - 1)
+
+        "Home" ->
+            move 0
+
+        "End" ->
+            move (count - 1)
+
+        "PageDown" ->
+            move (viewer.cursor + pageRows)
+
+        "PageUp" ->
+            move (viewer.cursor - pageRows)
+
+        "Enter" ->
+            case current of
+                Just node ->
+                    go (addressOf viewer (Just node.id))
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        " " ->
+            -- A preview of the file, beside the list (in a folder, at its address; among
+            -- search results, in place).
+            case current of
+                Just node ->
+                    if node.kind /= File then
+                        ( model, Cmd.none )
+
+                    else if viewer.selected == Just node.id then
+                        if searching then
+                            ( { model | page = Viewing { viewer | selected = Nothing } }, Cmd.none )
+
+                        else
+                            go here
+
+                    else if searching then
+                        let
+                            ( selected, cmd ) =
+                                select node.id viewer
+                        in
+                        ( { model | page = Viewing selected }, cmd )
+
+                    else
+                        go (addressOf viewer (Just node.id))
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        "Escape" ->
+            if viewer.selected /= Nothing then
+                if searching then
+                    ( { model | page = Viewing { viewer | selected = Nothing } }, Cmd.none )
+
+                else
+                    go here
+
+            else if searching then
+                go (addressOf viewer viewer.folder)
+
+            else
+                ( model, Cmd.none )
+
+        "Backspace" ->
+            up model viewer
+
+        "Alt+ArrowUp" ->
+            up model viewer
+
+        _ ->
+            ( model, Cmd.none )
+
+
+{-| To the folder above (where Back would go, if you came down).
+-}
+up : Model -> Viewer -> ( Model, Cmd Msg )
+up model viewer =
+    case viewer.folder of
+        Just id ->
+            ( model
+            , Nav.pushUrl model.key
+                (addressOf viewer (Tree.get id viewer.share.tree |> Maybe.andThen .parent |> Maybe.andThen (\p -> Tree.get p viewer.share.tree) |> Maybe.map .id))
+            )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+indexOf : Array Node -> String -> Maybe Int
+indexOf items id =
+    findIndex (\n -> n.id == id) items
+
+
+findIndex : (Node -> Bool) -> Array Node -> Maybe Int
+findIndex good items =
+    let
+        go i =
+            case Array.get i items of
+                Just node ->
+                    if good node then
+                        Just i
+
+                    else
+                        go (i + 1)
+
+                Nothing ->
+                    Nothing
+    in
+    go 0
+
+
+{-| How much of a text file is shown (a preview fetches only that much of it).
+-}
+textLimit : Int
+textLimit =
+    1000000
+
+
+{-| Images larger than this are previewed when asked (it fetches the whole file).
+-}
+imageLimit : Int
+imageLimit =
+    50000000
 
 
 
@@ -1095,6 +1800,11 @@ viewShare model viewer =
               else
                 driveInfo model viewer
             ]
+        , if share.isFile then
+            text ""
+
+          else
+            searchBar model viewer
         , case viewer.notFound of
             Just missing ->
                 p [ class "problem note", Attr.attribute "role" "alert" ]
@@ -1102,7 +1812,7 @@ viewShare model viewer =
 
             Nothing ->
                 text ""
-        , if viewer.source == FromHome && viewer.folder == Nothing && not (List.isEmpty model.pending) then
+        , if viewer.source == FromHome && viewer.folder == Nothing && not (Search.isActive viewer.criteria) && not (List.isEmpty model.pending) then
             pendingShares model
 
           else
@@ -1147,6 +1857,127 @@ viewShare model viewer =
                 ]
         , if viewer.source == FromHome then
             storage model
+
+          else
+            text ""
+        ]
+
+
+{-| Searching the folder you're in (and everything in it) by name, and filters. `/` comes here
+(src/ts/main.ts); the down arrow goes on to what's found.
+-}
+searchBar : Model -> Viewer -> Html Msg
+searchBar model viewer =
+    let
+        c =
+            viewer.criteria
+
+        choice : String -> String -> List a -> (a -> String) -> (a -> String) -> Maybe a -> (Maybe a -> Criteria) -> Html Msg
+        choice name anyLabel all toName toLabel current set =
+            Html.select
+                [ class
+                    ("filter "
+                        ++ name
+                        ++ (if current == Nothing then
+                                ""
+
+                            else
+                                " on"
+                           )
+                    )
+                , Attr.attribute "aria-label" anyLabel
+                , onInput (\v -> SetCriteria (set (all |> List.filter (\x -> toName x == v) |> List.head)))
+                ]
+                (option [ Attr.value "", Attr.selected (current == Nothing) ] [ text anyLabel ]
+                    :: List.map (\x -> option [ Attr.value (toName x), Attr.selected (current == Just x) ] [ text (toLabel x) ]) all
+                )
+
+        here =
+            viewer.folder |> Maybe.andThen (\id -> Tree.get id viewer.share.tree) |> Maybe.map .name |> Maybe.withDefault viewer.share.name
+
+        searching =
+            Search.isActive c
+
+        count =
+            Array.length viewer.items
+    in
+    div [ class "search" ]
+        [ form [ class "search-box", onSubmit FocusList, Attr.attribute "role" "search" ]
+            [ label [ Attr.for "search", class "visually-hidden" ] [ text "Search" ]
+            , input
+                [ Attr.id "search"
+                , Attr.type_ "search"
+                , Attr.value c.text
+                , onInput SearchTyped
+                , Attr.placeholder ("Search " ++ here)
+                , Attr.attribute "autocomplete" "off"
+                , Attr.attribute "aria-keyshortcuts" "/"
+                , Attr.spellcheck False
+                , Html.Events.preventDefaultOn "keydown"
+                    (Decode.field "key" Decode.string
+                        |> Decode.andThen
+                            (\key ->
+                                if key == "ArrowDown" then
+                                    Decode.succeed ( FocusList, True )
+
+                                else
+                                    Decode.fail "typed"
+                            )
+                    )
+                ]
+                []
+            ]
+        , div [ class "filters", Attr.attribute "role" "group", Attr.attribute "aria-label" "Filters" ]
+            ([ choice "kind" "Any kind" Search.kinds Search.kindName Search.kindLabel c.kind (\v -> { c | kind = v })
+             , choice "modified" "Any time" Search.withins Search.withinName Search.withinLabel c.modified (\v -> { c | modified = v })
+             , choice "size" "Any size" Search.sizes Search.sizeName Search.sizeLabel c.size (\v -> { c | size = v })
+             ]
+                ++ (if viewer.source == FromHome then
+                        [ choice "shared" "Shared or not" Search.sharings Search.sharingName Search.sharingLabel c.shared (\v -> { c | shared = v })
+                        , label [ class "filter check" ]
+                            [ input [ Attr.type_ "checkbox", Attr.checked c.offline, Html.Events.onCheck (\on -> SetCriteria { c | offline = on }) ] []
+                            , text "Available offline"
+                            ]
+                        ]
+
+                    else
+                        []
+                   )
+                ++ [ if searching then
+                        button [ class "link clear", onClick ClearSearch ] [ text "Clear" ]
+
+                     else
+                        text ""
+                   ]
+            )
+        , if searching then
+            p [ class "found muted", Attr.attribute "aria-live" "polite" ]
+                [ text
+                    ((if count == 1 then
+                        "1 found"
+
+                      else
+                        String.fromInt count ++ " found"
+                     )
+                        ++ (if viewer.folder == Nothing then
+                                ""
+
+                            else
+                                " in " ++ here
+                           )
+                        ++ (if Maybe.map .more viewer.found == Just True then
+                                " (the best " ++ String.fromInt searchLimit ++ " matches by name: type more to narrow it down)"
+
+                            else
+                                ""
+                           )
+                    )
+                , if viewer.folder == Nothing then
+                    text ""
+
+                  else
+                    a [ class "subtle", href (searchAddress viewer Nothing c) ] [ text ("Search all of " ++ viewer.share.name) ]
+                ]
 
           else
             text ""
@@ -1252,41 +2083,165 @@ path viewer =
 listing : Model -> Viewer -> Html Msg
 listing model viewer =
     let
-        items =
-            Tree.children viewer.folder viewer.share.tree |> Sort.sort model.sort
+        searching =
+            Search.isActive viewer.criteria
 
         held =
             viewer.folder |> Maybe.andThen (\folder -> Dict.get folder viewer.share.held)
+
+        count =
+            Array.length viewer.items
+
+        sort =
+            if searching then
+                model.searchSort
+
+            else
+                Just model.sort
     in
     div [ class "listing", Attr.attribute "role" "region", Attr.attribute "aria-label" "Contents" ]
         [ div [ class "list-head" ]
             [ span [] []
-            , column model Sort.Name "Name"
-            , column model Sort.Size "Size"
-            , column model Sort.Created "Created"
-            , column model Sort.Modified "Modified"
+            , column sort Sort.Name "Name"
+            , column sort Sort.Size "Size"
+            , column sort Sort.Created "Created"
+            , column sort Sort.Modified "Modified"
             ]
-        , case held of
-            Just why ->
+        , case ( held, searching ) of
+            ( Just why, False ) ->
                 -- A mount that can't be read: held, never shown as empty.
                 p [ class "empty problem", Attr.attribute "role" "alert" ] [ text why ]
 
-            Nothing ->
-                if List.isEmpty items then
-                    p [ class "empty muted" ] [ text "Empty folder" ]
+            _ ->
+                if count == 0 then
+                    p [ class "empty muted" ]
+                        [ text
+                            (if not searching then
+                                "Empty folder"
+
+                             else if not (List.isEmpty (Search.words viewer.criteria.text)) && viewer.found == Nothing then
+                                "Searching…"
+
+                             else
+                                "Nothing found"
+                            )
+                        ]
 
                 else
-                    ul [] (List.map (row model viewer) items)
+                    rows model viewer
         ]
 
 
-{-| A column heading, which sorts by it.
+{-| The list's rows: only those in view are drawn (and a few around them), so a folder of tens
+of thousands is as quick as a small one. Every row is the same height (`rowHeight`). The keyboard
+works the list from here: arrows, Home, End, Page Up and Down move; Enter opens; Space previews a
+file; Escape closes the preview, or the search; Backspace goes up.
 -}
-column : Model -> Sort.Key -> String -> Html Msg
-column model key name =
+rows : Model -> Viewer -> Html Msg
+rows model viewer =
+    let
+        h =
+            rowHeight viewer
+
+        count =
+            Array.length viewer.items
+
+        overscan =
+            8
+
+        first =
+            max 0 (floor (viewer.scroll.top / h) - overscan)
+
+        last =
+            min (count - 1) (ceiling ((viewer.scroll.top + viewer.scroll.height) / h) + overscan)
+
+        searching =
+            Search.isActive viewer.criteria
+    in
+    div
+        [ Attr.id "rows"
+        , class
+            (if searching then
+                "rows results"
+
+             else
+                "rows"
+            )
+        , Attr.tabindex -1
+        , Html.Events.on "focusin" (Decode.succeed (ListFocus True))
+        , -- Focus going elsewhere on the page; not a row that went away (no `relatedTarget`).
+          Html.Events.on "focusout"
+            (Decode.field "relatedTarget" (Decode.nullable Decode.value)
+                |> Decode.andThen
+                    (\to ->
+                        if to == Nothing then
+                            Decode.fail "nowhere"
+
+                        else
+                            Decode.succeed (ListFocus False)
+                    )
+            )
+        , Html.Events.on "scroll"
+            (Decode.map2 (\top height -> Scrolled { top = top, height = height })
+                (Decode.at [ "target", "scrollTop" ] Decode.float)
+                (Decode.at [ "target", "clientHeight" ] Decode.float)
+            )
+        , Html.Events.preventDefaultOn "keydown" keyDecoder
+        ]
+        [ Html.Keyed.ul [ Attr.style "height" (String.fromFloat (toFloat count * h) ++ "px") ]
+            (List.range first last
+                |> List.filterMap (\i -> Array.get i viewer.items |> Maybe.map (\node -> ( node.id, row model viewer i node )))
+            )
+        ]
+
+
+{-| The keys the list takes (and keeps from the page: no scrolling on Space or the arrows).
+-}
+keyDecoder : Decode.Decoder ( Msg, Bool )
+keyDecoder =
+    Decode.map4
+        (\key alt ctrl meta ->
+            if ctrl || meta then
+                Nothing
+
+            else if alt then
+                if key == "ArrowUp" then
+                    Just "Alt+ArrowUp"
+
+                else
+                    Nothing
+
+            else if List.member key [ "ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter", " ", "Escape", "Backspace" ] then
+                Just key
+
+            else
+                Nothing
+        )
+        (Decode.field "key" Decode.string)
+        (Decode.field "altKey" Decode.bool)
+        (Decode.field "ctrlKey" Decode.bool)
+        (Decode.field "metaKey" Decode.bool)
+        |> Decode.andThen
+            (\key ->
+                case key of
+                    Just k ->
+                        Decode.succeed ( ListKey k, True )
+
+                    Nothing ->
+                        Decode.fail "not a key the list takes"
+            )
+
+
+{-| A column heading, which sorts by it. (`Nothing`: best match first, among search results.)
+-}
+column : Maybe Sort -> Sort.Key -> String -> Html Msg
+column sort key name =
     let
         current =
-            model.sort.key == key
+            Maybe.map .key sort == Just key
+
+        ascending =
+            Maybe.map .ascending sort == Just True
     in
     button
         [ class
@@ -1304,7 +2259,7 @@ column model key name =
             (if not current then
                 "none"
 
-             else if model.sort.ascending then
+             else if ascending then
                 "ascending"
 
              else
@@ -1317,7 +2272,7 @@ column model key name =
                 (if not current then
                     ""
 
-                 else if model.sort.ascending then
+                 else if ascending then
                     "↑"
 
                  else
@@ -1327,13 +2282,23 @@ column model key name =
         ]
 
 
-row : Model -> Viewer -> Node -> Html Msg
-row model viewer node =
+row : Model -> Viewer -> Int -> Node -> Html Msg
+row model viewer index node =
+    let
+        searching =
+            Search.isActive viewer.criteria
+    in
     li
-        [ class
+        [ Attr.style "transform" ("translateY(" ++ String.fromFloat (toFloat index * rowHeight viewer) ++ "px)")
+        , class
             (String.join " "
                 [ if viewer.selected == Just node.id then
                     "selected"
+
+                  else
+                    ""
+                , if index == viewer.cursor then
+                    "cursor"
 
                   else
                     ""
@@ -1351,9 +2316,36 @@ row model viewer node =
                 ]
             )
         ]
-        [ a [ class "row", href (addressOf viewer (Just node.id)) ]
+        [ -- One row is in the page's tab order: the one the keyboard is on.
+          a
+            [ class "row"
+            , Attr.id ("row-" ++ String.fromInt index)
+            , href (addressOf viewer (Just node.id))
+            , Attr.tabindex
+                (if index == viewer.cursor then
+                    0
+
+                 else
+                    -1
+                )
+            , Attr.attribute "aria-current"
+                (if viewer.selected == Just node.id then
+                    "true"
+
+                 else
+                    "false"
+                )
+            ]
             [ span [ class ("icon " ++ iconClass node) ] []
-            , span [ class "name" ] (text node.name :: offlineMarks model viewer node)
+            , span [ class "name" ]
+                (span [ class "title" ] (text node.name :: offlineMarks model viewer node)
+                    :: (if searching then
+                            [ span [ class "where muted" ] [ text (whereIs viewer node) ] ]
+
+                        else
+                            []
+                       )
+                )
             , span [ class "size muted" ]
                 [ text
                     (case node.kind of
@@ -1368,6 +2360,13 @@ row model viewer node =
             , span [ class "modified muted" ] [ text (day model node.modifiedAt) ]
             ]
         ]
+
+
+{-| The folder a search result is in, from the top.
+-}
+whereIs : Viewer -> Node -> String
+whereIs viewer node =
+    String.join " / " (viewer.share.name :: List.map .name (Tree.ancestors node.id viewer.share.tree))
 
 
 day : Model -> Maybe String -> String
@@ -1435,7 +2434,8 @@ fileView model viewer node =
             [ text
                 (String.join " · "
                     (List.filterMap identity
-                        [ Maybe.map formatSize node.size
+                        [ Mime.describe node.name
+                        , Maybe.map formatSize node.size
                         , time "Created" node.createdAt
                         , time "Modified" node.modifiedAt
                         ]
@@ -1460,11 +2460,7 @@ fileView model viewer node =
         , case Dict.get node.id viewer.files of
             Just (Ready { url, downloadUrl }) ->
                 div []
-                    [ if isMarkdown node then
-                        markdownPreview model viewer node url
-
-                      else
-                        preview (Mime.preview mimeType) node.name url
+                    [ preview model viewer node (Mime.preview mimeType) url
                     , a [ class "button primary", href downloadUrl, Attr.download node.name ] [ text "Download" ]
                     ]
 
@@ -1632,40 +2628,81 @@ isOffline model =
     model.sync |> Maybe.andThen .unreachable |> (/=) Nothing
 
 
-{-| Markdown, rendered or as source.
+{-| A text file: Markdown rendered (or as source), code highlighted, anything else as it is.
+Only its start is fetched (`textLimit`).
 -}
-markdownPreview : Model -> Viewer -> Node -> String -> Html Msg
-markdownPreview model viewer node url =
+textPreview : Model -> Viewer -> Node -> Html Msg
+textPreview model viewer node =
     let
         toggle =
             div [ class "segmented", Attr.attribute "role" "group", Attr.attribute "aria-label" "Show" ]
                 [ button [ onClick (RenderMarkdown True), Attr.attribute "aria-pressed" (boolText model.renderMarkdown) ] [ text "Rendered" ]
                 , button [ onClick (RenderMarkdown False), Attr.attribute "aria-pressed" (boolText (not model.renderMarkdown)) ] [ text "Source" ]
                 ]
-    in
-    div []
-        [ toggle
-        , if not model.renderMarkdown then
-            preview Mime.Text node.name url
 
-          else
-            case Dict.get node.id viewer.markdown of
+        cut =
+            case node.size of
+                Just size ->
+                    if size > textLimit then
+                        p [ class "muted note" ] [ text ("Showing the first " ++ formatSize textLimit ++ " of " ++ formatSize size ++ ". Download it for the rest.") ]
+
+                    else
+                        text ""
+
                 Nothing ->
-                    div [ class "preview status" ] [ div [ class "spinner" ] [] ]
+                    text ""
+    in
+    case Dict.get node.id viewer.texts of
+        Nothing ->
+            div [ class "preview status" ] [ div [ class "spinner" ] [] ]
 
-                Just (Err why) ->
-                    p [ class "problem" ] [ text ("Can't be shown: " ++ why) ]
+        Just (Err why) ->
+            p [ class "problem" ] [ text ("Can't be shown: " ++ why) ]
 
-                Just (Ok source) ->
-                    case MarkdownView.view source of
-                        Ok rendered ->
-                            div [ class "preview tall document" ] [ rendered ]
+        Just (Ok source) ->
+            if isMarkdown node then
+                div []
+                    [ toggle
+                    , if model.renderMarkdown then
+                        Html.Lazy.lazy renderedMarkdown source
 
-                        Err why ->
-                            div []
-                                [ p [ class "problem" ] [ text ("Can't be rendered: " ++ why) ]
-                                , preview Mime.Text node.name url
-                                ]
+                      else
+                        Html.Lazy.lazy2 codeView "" source
+                    , cut
+                    ]
+
+            else
+                div [] [ Html.Lazy.lazy2 codeView (Mime.extension node.name) source, cut ]
+
+
+renderedMarkdown : String -> Html msg
+renderedMarkdown source =
+    case MarkdownView.view source of
+        Ok rendered ->
+            div [ class "preview tall document" ] [ rendered ]
+
+        Err why ->
+            div []
+                [ p [ class "problem" ] [ text ("Can't be rendered: " ++ why) ]
+                , codeView "" source
+                ]
+
+
+{-| Text, highlighted if it's code in a language `Highlight` knows (and not too long to).
+-}
+codeView : String -> String -> Html msg
+codeView ext source =
+    div [ class "preview tall document source" ]
+        [ case Highlight.language ext of
+            Just lang ->
+                if String.length source <= 200000 then
+                    Highlight.view (Highlight.tokens lang source)
+
+                else
+                    Html.pre [ class "code" ] [ Html.code [] [ text source ] ]
+
+            Nothing ->
+                Html.pre [ class "code" ] [ Html.code [] [ text source ] ]
         ]
 
 
@@ -1678,11 +2715,24 @@ boolText b =
         "false"
 
 
-preview : Mime.Preview -> String -> String -> Html msg
-preview kind name url =
+{-| A file's preview, from its `/file/…` URL (the service worker serves it, a range at a time:
+video, audio and PDFs fetch only what's shown).
+-}
+preview : Model -> Viewer -> Node -> Mime.Preview -> String -> Html Msg
+preview model viewer node kind url =
     case kind of
         Mime.Image ->
-            div [ class "preview" ] [ img [ Attr.src url, Attr.alt name ] [] ]
+            let
+                size =
+                    Maybe.withDefault 0 node.size
+            in
+            if size > imageLimit && not (Set.member node.id viewer.large) && not (Set.member node.id model.available) then
+                -- The whole image would be fetched (and cached): only if asked.
+                div [ class "preview large" ]
+                    [ button [ onClick (ShowLarge node.id) ] [ text ("Show preview (" ++ formatSize size ++ ")") ] ]
+
+            else
+                div [ class "preview" ] [ img [ Attr.src url, Attr.alt node.name ] [] ]
 
         Mime.Video ->
             div [ class "preview" ] [ Html.video [ Attr.src url, Attr.controls True, Attr.attribute "preload" "metadata" ] [] ]
@@ -1691,18 +2741,15 @@ preview kind name url =
             div [ class "preview" ] [ Html.audio [ Attr.src url, Attr.controls True, Attr.attribute "preload" "metadata" ] [] ]
 
         Mime.Pdf ->
-            -- Chrome's viewer without its toolbar (its drawing and editing tools): this is
-            -- read-only. Other browsers ignore the fragment.
-            div [ class "preview tall" ] [ iframe [ Attr.src (url ++ "#toolbar=0&navpanes=0&view=FitH"), Attr.title name ] [] ]
+            -- pdf.js, drawing the pages in view (src/ts/elements/pdfView.ts). It reads the file
+            -- a range at a time, so a page needs only its part of it.
+            div [ class "preview tall pdf" ] [ Html.node "pdf-view" [ Attr.attribute "src" url, Attr.attribute "label" node.name ] [] ]
 
         Mime.Text ->
-            -- Served as plain text with `Content-Security-Policy: sandbox` (src/ts/services/files.ts),
-            -- which sandboxes it. Not with the iframe's `sandbox` attribute: a sandboxed frame's
-            -- origin is opaque, and its request would bypass the service worker.
-            div [ class "preview tall" ] [ iframe [ Attr.src url, Attr.title name ] [] ]
+            textPreview model viewer node
 
         Mime.NoPreview ->
-            text ""
+            p [ class "muted no-preview" ] [ text "There's no preview for this kind of file." ]
 
 
 
