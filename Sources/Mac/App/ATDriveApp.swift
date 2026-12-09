@@ -23,9 +23,16 @@ struct ATDriveApp: App {
         MenuBarExtra {
             MenuContent(model: model, encryption: encryption)
         } label: {
-            // A share waiting to be accepted shows on the icon.
-            Image(systemName: model.pending.rows.isEmpty ? "externaldrive.badge.icloud" : "externaldrive.badge.plus")
+            // A device asking to join, or a share waiting to be accepted, shows on the icon.
+            if !model.devices.toReview.isEmpty {
+                Image(systemName: "externaldrive.badge.exclamationmark")
+                    .accessibilityLabel("ATDrive: a device is asking to join your drive")
+            } else {
+                Image(
+                    systemName: model.pending.rows.isEmpty ? "externaldrive.badge.icloud" : "externaldrive.badge.plus"
+                )
                 .accessibilityLabel(model.pending.rows.isEmpty ? "ATDrive" : "ATDrive: shared with you")
+            }
         }
         .menuBarExtraStyle(.window)
         Settings {
@@ -57,6 +64,12 @@ struct MenuContent: View {
                 }
             }
             .padding(12)
+
+            if case .signedIn = model.state, !model.devices.toReview.isEmpty {
+                Divider()
+                WaitingDevicesSection(model: model.devices)
+                    .padding(12)
+            }
 
             if case .signedIn = model.state, !model.pending.rows.isEmpty {
                 Divider()
@@ -95,6 +108,8 @@ struct MenuContent: View {
         }
         .frame(width: 300)
         .task { await model.pending.refresh() }
+        // While the menu is open, a device asking to join shows within seconds.
+        .task { await model.devices.watch() }
     }
 
     // MARK: Signed in
@@ -310,7 +325,7 @@ struct MenuContent: View {
                                 .keyboardShortcut(.defaultAction)
                         }
                     } else if model.waitingForApproval {
-                        Text("On a device that has the keys, run:")
+                        Text("On a device that has the keys: in ATDrive's menu on a Mac, or with:")
                             .font(.caption)
                         Text("atdrive devices approve \(model.deviceName)")
                             .font(.system(.caption, design: .monospaced))
