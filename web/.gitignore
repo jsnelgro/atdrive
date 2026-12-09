@@ -3,3 +3,5 @@ dist/
 elm-stuff/
 generated/
 e2e/out/
+.deploy/
+.wrangler/

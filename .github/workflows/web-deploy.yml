@@ -1,0 +1,45 @@
+# Deploys the web client to my.atdrive.app on Cloudflare (docs/CLOUDFLARE.md): each release's
+# (a `v<version>` tag), or any branch or tag by hand (Actions → Web deploy → Run workflow).
+#
+# Built as released (scripts/build-web-release.sh) and checked by configure.sh, so my.atdrive.app
+# serves the same files, with the same fingerprint, as the published archive. People who have the
+# page open are offered the new release, and keep the one they have until they accept it.
+#
+# Needs the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. Keep this thin: the
+# deploy is scripts/deploy-web.sh.
+name: Web deploy
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://my.atdrive.app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: scripts/deploy-web.sh build --origin https://my.atdrive.app
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: scripts/deploy-web.sh production
+      - name: Check it answers
+        run: scripts/deploy-web.sh check https://my.atdrive.app
