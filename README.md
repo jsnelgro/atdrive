@@ -541,11 +541,15 @@ The rest of this section is about encrypted drives.
   atdrive devices approve server      # on your laptop
   ```
 
+  On a Mac with the app, a device asking to join shows in the menu (and under Devices in
+  Settings): **Approve…** shows its code.
+
   The new device shows its 20-digit code, and so does the approving one: approve only if they
   match. If they don't, something between them swapped in a key of its own. The approving device
   then shows its own code, and the new device asks whether that's the code of the device that
   sent it the keys.
-- **Removing a device** (`atdrive devices rm <name>`, say for a lost laptop) replaces the drive's
+- **Removing a device** (`atdrive devices rm <name>`, or Remove… under Devices in the Mac app's
+  Settings, say for a lost laptop) replaces the drive's
   keys with a new one, which the removed device never gets, and encrypts everything stored again
   with it: every record and every file, history included. That uploads the whole drive again; it
   can be interrupted, and `atdrive encryption rotate` picks it up. `--drop-history` deletes the
@@ -876,9 +880,6 @@ See [PLAN.md](PLAN.md) for the roadmap and design notes.
 - **Emptying the trash, and `--at` reads (an old version opened without restoring it), are only
   in the command line.** The Mac app shows the trash and restores from it, and restores versions.
 - **Symlinks and aliases aren't stored.**
-- **Approving and removing devices is only in the command line.** The Mac app can create a drive
-  (encrypted or not), switch encryption, and join an encrypted drive (by approval or the recovery
-  key).
 - **A device that was offline when encryption was turned on** may write a few unencrypted
   records before it notices. Encrypted devices ignore those (the server could have written
   them) until you run `atdrive encryption on` again, which offers to encrypt and keep them.

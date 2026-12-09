@@ -34,6 +34,15 @@ final class EncryptionModel {
     private(set) var working = false
     /// A recovery key just made by turning encryption on, until the user says they've saved it.
     private(set) var recoveryKey: String?
+    /// Removing a device, waiting for the user to confirm it.
+    struct Removal: Equatable {
+        var device: DeviceInfo
+        /// File contents to upload again, in bytes.
+        var bytes: Int
+    }
+    private(set) var pendingRemoval: Removal?
+    /// What's left to do once a device is removed: signing it out of the account.
+    private(set) var notice: String?
 
     @ObservationIgnored private weak var app: AppModel?
     private let logger = Logger(subsystem: Log.subsystem, category: "encryption")
@@ -97,6 +106,49 @@ final class EncryptionModel {
     func cancel() {
         pending = nil
         pendingRotation = nil
+        pendingRemoval = nil
+    }
+
+    /// The user asked to remove a device that has the keys (as `atdrive devices rm`): work out
+    /// how much is to upload again, for them to confirm.
+    func requestRemoval(of device: DeviceInfo) {
+        guard !working, isEncrypted, device.approved, !device.isThisDevice else { return }
+        message = nil
+        notice = nil
+        Task {
+            guard let joined = await app?.joinedDrive() else { return }
+            do {
+                pendingRemoval = Removal(device: device, bytes: try await joined.home.rotationEstimate().pendingBytes)
+            } catch {
+                message = String(describing: error)
+            }
+        }
+    }
+
+    /// The user confirmed removing the device: new keys it never gets, wrapped for the other
+    /// devices and a new recovery key (shown once), then everything encrypted again with them.
+    /// Its sharing key is replaced too, since it had that.
+    func confirmRemoval() {
+        guard let removal = pendingRemoval, !working else { return }
+        pendingRemoval = nil
+        let name = removal.device.name
+        run { joined in
+            let recoveryKey = RecoveryKey()
+            if try await joined.home.remove(removal.device.id, recoveryKey: recoveryKey) {
+                self.recoveryKey = recoveryKey.formatted
+            }
+            await self.app?.devices.refresh(force: true)
+            if (try? await joined.rotateSharingKey()) == nil {
+                self.logger.error("replacing the sharing key after removing a device failed")
+            }
+            self.notice =
+                "“\(name)” is still signed in to your account. Sign it out on your account's page on your server "
+                + "(look for ATDrive among the apps or devices signed in): until then it can delete what's in the drive."
+        }
+    }
+
+    func dismissNotice() {
+        notice = nil
     }
 
     /// The user asked to replace the drive's keys (as `atdrive encryption rotate`): work out how
@@ -266,6 +318,19 @@ struct SettingsView: View {
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let notice = encryption.notice, encryption.recoveryKey == nil {
+                    HStack(alignment: .top) {
+                        Text(notice)
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("OK") { encryption.dismissNotice() }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            if app.signedInHandle != nil, encryption.isEncrypted {
+                DevicesSection(model: app.devices, encryption: encryption)
             }
         }
         .formStyle(.grouped)
@@ -303,6 +368,30 @@ struct SettingsView: View {
         } message: { bytes in
             Text(Self.rotationConsequences(bytes: bytes))
         }
+        .alert(
+            "Remove “\(encryption.pendingRemoval?.device.name ?? "")”?",
+            isPresented: Binding(
+                get: { encryption.pendingRemoval != nil }, set: { if !$0 { encryption.cancel() } }),
+            presenting: encryption.pendingRemoval
+        ) { _ in
+            Button("Remove", role: .destructive) { encryption.confirmRemoval() }
+            Button("Cancel", role: .cancel) { encryption.cancel() }
+        } message: { removal in
+            Text(Self.removalConsequences(of: removal))
+        }
+    }
+
+    static func removalConsequences(of removal: EncryptionModel.Removal) -> String {
+        let name = "“\(removal.device.name)”"
+        return [
+            "Your drive gets new keys, which \(name) never gets, and everything is encrypted again with them, history included"
+                + (removal.bytes > 0
+                    ? " (\(ByteCountFormatter.string(fromByteCount: Int64(removal.bytes), countStyle: .file)))" : "")
+                + ". If it's interrupted, it picks up where it stopped.",
+            "You get a new recovery key to keep safe. The old one stops working.",
+            "Your other devices pick up the new keys by themselves.",
+            "\(name) keeps anything it already downloaded: removing it can't take that back. It stays signed in to your account until you sign it out on your server.",
+        ].joined(separator: "\n\n")
     }
 
     @ViewBuilder private var encryptionControls: some View {
@@ -355,7 +444,7 @@ struct SettingsView: View {
                 + ". If it's interrupted, it picks up where it stopped.",
             "You get a new recovery key to keep safe. The old one stops working.",
             "Your other devices pick up the new key by themselves.",
-            "Anything a device already downloaded stays where it is. To take a device off the drive, use `atdrive devices rm`, which does this too.",
+            "Anything a device already downloaded stays where it is. To take a device off the drive, remove it under Devices, which does this too.",
         ].joined(separator: "\n\n")
     }
 

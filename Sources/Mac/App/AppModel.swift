@@ -58,6 +58,8 @@ final class AppModel {
 
     /// Shares waiting for the account to accept or decline them, for the menu.
     let pending = PendingSharesModel()
+    /// The drive's devices, and those asking to join it, for the menu and Settings.
+    let devices = DevicesModel()
 
     /// What's become of the synced folder (`sync.folder`, `~/atdrive` unless set), the drive's
     /// place in Terminal, when it isn't simply a link to the Finder folder (`keepFolderLinked`).
@@ -81,6 +83,7 @@ final class AppModel {
 
     func start() {
         pending.makeDrive = { [weak self] in await self?.joinedDrive() }
+        devices.makeDrive = { [weak self] in await self?.joinedDrive() }
         guard let store = AppGroup.sessionStore() else {
             message = "App Group container unavailable. Build the app with scripts/build-app.sh."
             return
@@ -91,6 +94,7 @@ final class AppModel {
         }
         startPolling()
         pending.start()
+        devices.start()
     }
 
     /// Checks the drive for changes made elsewhere every `sync.interval` seconds.
@@ -227,6 +231,7 @@ final class AppModel {
         state = .signedOut
         message = nil
         await pending.refresh(force: true)
+        await devices.refresh(force: true)
     }
 
     // MARK: The drive's keys
@@ -404,6 +409,7 @@ final class AppModel {
             }
         }
         await pending.refresh(force: true)
+        await devices.refresh(force: true)
     }
 
     /// The drive with what's mounted in it, opened, for sharing and settings: `nil` until signed
