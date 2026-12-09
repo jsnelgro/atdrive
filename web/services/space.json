@@ -73,6 +73,42 @@
           "type": "string"
         }
       }
+    },
+    "Op": {
+      "description": "One write in a repo's change feed (`listRepoOps`): the record's CID after it (none: deleted) and before it (none: created), and its value while that version is still the current one. Values are checked against their CIDs.",
+      "properties": {
+        "rev": {
+          "type": "string"
+        },
+        "collection": {
+          "type": "string"
+        },
+        "rkey": {
+          "type": "string"
+        }
+      },
+      "optionalProperties": {
+        "cid": {
+          "type": "string"
+        },
+        "prev": {
+          "type": "string"
+        },
+        "value": {
+          "type": "json"
+        }
+      }
+    },
+    "Commit": {
+      "description": "A repo's commit: its revision, and `data`, the SHA-256 of the set hash of its records (base64).",
+      "properties": {
+        "rev": {
+          "type": "string"
+        },
+        "data": {
+          "type": "string"
+        }
+      }
     }
   },
   "functions": {
@@ -110,7 +146,7 @@
       }
     },
     "openOwn": {
-      "description": "A session for one of the signed-in account's own spaces: read through its own PDS, with its OAuth session.",
+      "description": "A session for one of the signed-in account's own spaces: read through its own PDS, with its OAuth session. Nothing is asked of the network until it's used.",
       "args": {
         "properties": {
           "space": {
@@ -129,8 +165,47 @@
         "ref": "Error"
       }
     },
+    "prepare": {
+      "description": "A session for someone else's space, as `connect` makes, but without asking for a credential until it's used: nothing goes over the network here, so it can be made offline (for chunks that are cached).",
+      "args": {
+        "properties": {
+          "space": {
+            "type": "string"
+          },
+          "pds": {
+            "type": "string"
+          },
+          "delegated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "confirm": {
+      "description": "Asks the space's host again whether this reader may read it (a new credential), before taking in anything new: a credential isn't revoked when its holder is removed, the link turned off or the space deleted (`SpaceCredentials.confirm`). Nothing to ask for your own space.",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
     "readRepo": {
-      "description": "Every record `repo` has in the session's space, in one verified listing: every record's CID checked against the commit, and the commit against its MAC (keyed by `kemKey`, the repo owner's #atproto_kem). Your own space, read through your own PDS, has no MAC: `kemKey` is left out.",
+      "description": "Every record `repo` has in the session's space, in one verified listing: every record's CID checked against the commit, and the commit against its MAC (keyed by `kemKey`, the repo owner's #atproto_kem). Your own space, read through your own PDS, has no MAC: `kemKey` is left out. `state` is the set hash of the records (base64 LtHash state), which the change feed's writes are applied to.",
       "args": {
         "properties": {
           "session": {
@@ -155,6 +230,55 @@
             "elements": {
               "ref": "StoredRecord"
             }
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "changes": {
+      "description": "The repo's change feed after `since` (every page), its commit checked (with a credential, against the MAC keyed by `kemKey`), and every value against its CID. `state` is the set hash of the records held at `since`: the writes are applied to it, and `matches` says whether the result is what the commit hashed. No commit: the repo doesn't exist (never written to, or gone).",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "optionalProperties": {
+          "kemKey": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "ops": {
+            "elements": {
+              "ref": "Op"
+            }
+          },
+          "commit": {
+            "ref": "Commit",
+            "nullable": true
+          },
+          "state": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "boolean"
           }
         }
       },

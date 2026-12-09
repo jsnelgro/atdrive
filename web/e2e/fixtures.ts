@@ -247,6 +247,66 @@ export async function writeShare(
   return { space, ...(linkKey ? { linkKey: b64url(linkKey) } : {}), ...(key ? { key: key.raw } : {}), files }
 }
 
+/**
+ * Adds a file to a plain drive (one chunk) as the CLI's `put` does: its blob uploaded, then its
+ * node written. Returns the node's record key.
+ */
+export async function addFile(pds: Pds, account: Account, space: string, file: { name: string; contents: Uint8Array; parent?: string }) {
+  const upload = await fetch(`${pds.url}/xrpc/com.atproto.repo.uploadBlob`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${account.accessJwt}`, 'content-type': 'application/octet-stream' },
+    body: file.contents,
+  })
+  if (!upload.ok) throw new Error(`uploadBlob: ${upload.status} ${await upload.text()}`)
+  const blob = ((await upload.json()) as { blob: unknown }).blob
+  const rkey = nextTid()
+  const now = new Date().toISOString()
+  await call(
+    pds,
+    'com.atproto.space.applyWrites',
+    {
+      space: space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/'),
+      repo: account.did,
+      validate: false,
+      writes: [
+        {
+          $type: 'com.atproto.space.applyWrites#create',
+          collection: 'app.atdrive.node',
+          rkey,
+          value: {
+            $type: 'app.atdrive.node',
+            name: file.name,
+            kind: 'file',
+            size: file.contents.length,
+            sha256: sha256hex(file.contents),
+            createdAt: now,
+            modifiedAt: now,
+            ...(file.parent ? { parent: file.parent } : {}),
+            chunks: [blob],
+          },
+        },
+      ],
+    },
+    account.accessJwt,
+  )
+  return rkey
+}
+
+/** Deletes a node from a drive, as the CLI's `rm` does (no trash here). */
+export async function deleteNode(pds: Pds, account: Account, space: string, rkey: string) {
+  await call(
+    pds,
+    'com.atproto.space.applyWrites',
+    {
+      space: space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/'),
+      repo: account.did,
+      validate: false,
+      writes: [{ $type: 'com.atproto.space.applyWrites#delete', collection: 'app.atdrive.node', rkey }],
+    },
+    account.accessJwt,
+  )
+}
+
 // MARK: Devices of an encrypted drive
 
 const concat = (...parts: Uint8Array[]) => new Uint8Array(Buffer.concat(parts))

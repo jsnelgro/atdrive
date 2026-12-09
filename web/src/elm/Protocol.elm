@@ -1,12 +1,12 @@
 module Protocol exposing
-    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..)
+    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..), SyncState, OfflineState
     , encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
     )
 
 {-| What the page and the worker say to each other. Both Elm programs import this module, so the
 two sides can't disagree about it.
 
-@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking
+@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking, SyncState, OfflineState
 @docs encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
 
 -}
@@ -28,6 +28,8 @@ type ToWorker
     | SignIn { input : String, returnTo : String }
     | CompleteSignIn { params : String }
     | SignOut
+    | SyncNow { force : Bool }
+    | KeepOffline { id : String, on : Bool }
 
 
 type FromWorker
@@ -41,6 +43,37 @@ type FromWorker
     | SignInFailed { message : String }
     | PendingShares (List Pending)
     | HomeLocked { request : Int, locked : Locked }
+    | HomeChanged { share : ShareView }
+    | Syncing SyncState
+    | Offline OfflineState
+
+
+{-| How the drive's sync stands: whether one is under way, when the drive was last brought up
+to date (ms since the epoch), and why the last one couldn't reach the server, if it couldn't
+(offline, most likely: what's shown is what's kept here).
+-}
+type alias SyncState =
+    { syncing : Bool
+    , syncedAt : Maybe Int
+    , unreachable : Maybe String
+    }
+
+
+{-| What's kept offline (node IDs, as chosen), which files open offline (every chunk cached),
+what the cache holds (bytes: all of it, and what's kept offline), the browser's quota for this
+site and whether its storage is persistent, how many kept files are still being fetched, and
+why keeping them stopped, if it did.
+-}
+type alias OfflineState =
+    { pinned : List String
+    , available : List String
+    , cached : Int
+    , kept : Int
+    , quota : Maybe Int
+    , persisted : Bool
+    , fetching : Int
+    , problem : Maybe String
+    }
 
 
 {-| What the user does about their locked drive (`Drive.Home.Action`): ask to be approved,
@@ -151,6 +184,12 @@ encodeToWorker toWorker =
         SignOut ->
             Encode.object [ ( "type", Encode.string "signOut" ) ]
 
+        SyncNow { force } ->
+            Encode.object [ ( "type", Encode.string "syncNow" ), ( "force", Encode.bool force ) ]
+
+        KeepOffline { id, on } ->
+            Encode.object [ ( "type", Encode.string "keepOffline" ), ( "id", Encode.string id ), ( "on", Encode.bool on ) ]
+
 
 toWorkerDecoder : Decoder ToWorker
 toWorkerDecoder =
@@ -215,6 +254,14 @@ toWorkerDecoder =
 
                     "signOut" ->
                         Decode.succeed SignOut
+
+                    "syncNow" ->
+                        Decode.map (\f -> SyncNow { force = f }) (Decode.field "force" Decode.bool)
+
+                    "keepOffline" ->
+                        Decode.map2 (\i o -> KeepOffline { id = i, on = o })
+                            (Decode.field "id" Decode.string)
+                            (Decode.field "on" Decode.bool)
 
                     _ ->
                         Decode.fail ("unknown message " ++ t)
@@ -282,6 +329,30 @@ encodeFromWorker fromWorker =
                 [ ( "type", Encode.string "homeLocked" )
                 , ( "request", Encode.int request )
                 , ( "locked", encodeLocked locked )
+                ]
+
+        HomeChanged { share } ->
+            Encode.object [ ( "type", Encode.string "homeChanged" ), ( "share", encodeShare share ) ]
+
+        Syncing state ->
+            Encode.object
+                [ ( "type", Encode.string "syncing" )
+                , ( "syncing", Encode.bool state.syncing )
+                , ( "syncedAt", Codec.encodeNullable Encode.int state.syncedAt )
+                , ( "unreachable", Codec.encodeNullable Encode.string state.unreachable )
+                ]
+
+        Offline state ->
+            Encode.object
+                [ ( "type", Encode.string "offline" )
+                , ( "pinned", Encode.list Encode.string state.pinned )
+                , ( "available", Encode.list Encode.string state.available )
+                , ( "cached", Encode.int state.cached )
+                , ( "kept", Encode.int state.kept )
+                , ( "quota", Codec.encodeNullable Encode.int state.quota )
+                , ( "persisted", Encode.bool state.persisted )
+                , ( "fetching", Encode.int state.fetching )
+                , ( "problem", Codec.encodeNullable Encode.string state.problem )
                 ]
 
         PendingShares shares ->
@@ -356,6 +427,29 @@ fromWorkerDecoder =
                         Decode.map2 (\r l -> HomeLocked { request = r, locked = l })
                             (Decode.field "request" Decode.int)
                             (Decode.field "locked" lockedDecoder)
+
+                    "homeChanged" ->
+                        Decode.map (\sh -> HomeChanged { share = sh }) (Decode.field "share" shareDecoder)
+
+                    "syncing" ->
+                        Decode.map3 SyncState
+                            (Decode.field "syncing" Decode.bool)
+                            (Codec.optionalField "syncedAt" Decode.int)
+                            (Codec.optionalField "unreachable" Decode.string)
+                            |> Decode.map Syncing
+
+                    "offline" ->
+                        (Decode.succeed OfflineState
+                            |> Codec.andMap (Decode.field "pinned" (Decode.list Decode.string))
+                            |> Codec.andMap (Decode.field "available" (Decode.list Decode.string))
+                            |> Codec.andMap (Decode.field "cached" Decode.int)
+                            |> Codec.andMap (Decode.field "kept" Decode.int)
+                            |> Codec.andMap (Codec.optionalField "quota" Decode.int)
+                            |> Codec.andMap (Decode.field "persisted" Decode.bool)
+                            |> Codec.andMap (Decode.field "fetching" Decode.int)
+                            |> Codec.andMap (Codec.optionalField "problem" Decode.string)
+                        )
+                            |> Decode.map Offline
 
                     "pendingShares" ->
                         Decode.field "shares"

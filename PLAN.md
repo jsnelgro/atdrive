@@ -1008,21 +1008,34 @@ Checked against `bluesky-social/atproto` `main` on 2026-12-08:
 
 ### Offline
 
-- **SQLite in the worker** (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`): records as fetched (sealed
-  ones still sealed), each space's cursor, and a full-text index of names. **Names are kept in
-  plaintext for search**, as the Mac keeps files on disk; signing out deletes everything.
-- **The Elm worker syncs:** each space's change feed (`listWriters` with its cursor, then
-  `listRepoOps`), a full listing when the feed can't resume, credentials renewed before anything
-  new is taken in, and a space that can't be read held, never emptied. It polls while a tab is
-  visible: write notifications need a server (see *Sharing → Later*).
-- **Chunks are cached in OPFS by CID,** as fetched (encrypted chunks stay encrypted). "Keep
-  offline" pins files and folders; the rest is evicted least-recently-used. The app asks for
-  persistent storage.
+Built (#103). **Only records sync eagerly; file contents are fetched when they're read**, or
+kept offline, because a browser gives a site a limited, evictable share of the disk.
+
+- **SQLite in the worker** (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`; `web/src/ts/store/`):
+  records as fetched (sealed ones still sealed), each space's revision and set hash, what's kept
+  offline, and a full-text index of names. **Names are kept in plaintext for search**, as the
+  Mac keeps files on disk; signing out deletes everything, and a database that isn't the
+  signed-in account's is wiped before use.
+- **The Elm worker syncs** (`Drive/Sync.elm`): each space's change feed (`listRepoOps` from the
+  kept revision; for a credential, the commit's MAC checked), each write's value checked against
+  its CID, the writes applied only if they follow what's kept (`prev`) and hash to the new
+  commit (LtHash); otherwise a full listing. Credentials are renewed before anything new is
+  taken in; a space that can't be read is held, never emptied; a server behind what's kept is
+  refused. It polls every minute while a tab is visible, and when it comes online or is focused:
+  write notifications need a server (see *Sharing → Later*).
+- **Chunks are cached in OPFS by CID,** as fetched (encrypted chunks stay encrypted), checked
+  again when read back. "Keep offline" pins files and folders (everything in them, now and
+  later) and fetches their chunks; the rest is evicted least-recently-used. The limits come from
+  `navigator.storage.estimate()` (`Drive/Offline.elm`): 80% of what the rest of the origin
+  leaves, of which at most half, and at most 2 GiB, for what was only read. A write the browser
+  refuses for want of space makes room and tries once more; a file that still doesn't fit is
+  served from the network. "Keep offline" asks for persistent storage.
 - **One tab syncs:** a Web Lock elects the tab whose worker owns the database (OPFS's sync access
-  handles work only in a dedicated worker); others reach it over a `BroadcastChannel` and take
-  over when it closes.
+  handles work only in a dedicated worker); others reach it over a `BroadcastChannel`, hear of
+  changes on it, and take over when it closes. Without OPFS each tab syncs into memory.
 - **An outbox table exists from the start,** empty until changing files (#106), so that needs no
   migration.
+- **Reloading offline** needs the page itself kept: the release cache (#105).
 
 ### Trust and updates
 

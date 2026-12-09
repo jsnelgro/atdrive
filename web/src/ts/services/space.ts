@@ -15,19 +15,23 @@
 // credential is renewed when it's about to expire, or once when the host refuses it.
 
 import { P256Keypair } from '@atproto/crypto'
-import { lexToJson } from '@atproto/lex-json'
+import { jsonToLex, lexToJson } from '@atproto/lex-json'
 import {
   COMMIT_MAC_PROFILE,
   createSpaceSigHeaders,
   encapsulate,
   formatMacRequest,
   readRepoStar,
+  RepoCommit,
+  serializeRecord,
+  type SpaceCommit,
+  verifyCommit,
   verifyRepoStarFull,
 } from '@atproto/space'
-import type { Handlers, SpaceStoredRecord } from '../../../generated/ts/services.ts'
-import { fromBase64, randomId } from '../util/bytes.ts'
+import type { Handlers, SpaceOp, SpaceStoredRecord } from '../../../generated/ts/services.ts'
+import { fromBase64, randomId, toBase64 } from '../util/bytes.ts'
 import { signedIn } from './auth.ts'
-import { type Call, isCredentialRefused, spaceError, xrpc, XrpcError } from './xrpc.ts'
+import { type Call, isCredentialRefused, NetworkError, spaceError, xrpc, XrpcError } from './xrpc.ts'
 
 type DidString = `did:${string}:${string}`
 
@@ -78,14 +82,22 @@ function expiry(token: string): number {
 
 /** A request to the signed-in account's own PDS, authenticated with its OAuth session. */
 export async function ownCall(method: string, { params, body }: Call = {}): Promise<Response> {
-  const s = await signedIn()
   const url = new URL(`/xrpc/${method}`, 'http://pds')
   for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v)
-  const response = await s.fetchHandler(url.pathname + url.search, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
+  let response: Response
+  try {
+    const s = await signedIn()
+    response = await s.fetchHandler(url.pathname + url.search, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: body === undefined ? {} : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch (e) {
+    // Offline (or the PDS unreachable), here or refreshing the session: the network's doing,
+    // which says nothing about the space.
+    if (isNetworkFailure(e)) throw new NetworkError(`couldn't reach your PDS: ${e instanceof Error ? e.message : e}`)
+    throw e
+  }
   if (!response.ok) {
     let error: string | undefined
     let message = `${method} answered ${response.status}`
@@ -99,6 +111,12 @@ export async function ownCall(method: string, { params, body }: Call = {}): Prom
     throw new XrpcError(response.status, error, message)
   }
   return response
+}
+
+/** A request that got no answer: `fetch`'s TypeError ("Failed to fetch", "Load failed",
+ * "NetworkError when attempting to fetch resource"), in whichever browser. */
+export function isNetworkFailure(e: unknown): boolean {
+  return e instanceof NetworkError || e instanceof TypeError || (e instanceof Error && /network|failed to fetch|load failed/i.test(e.message))
 }
 
 type CredentialSession = Extract<Session, { kind: 'credential' }>
@@ -166,9 +184,100 @@ const toJson = (r: { collection: string; rkey: string; cid: { toString(): string
   value: lexToJson(r.record as Parameters<typeof lexToJson>[0]),
 })
 
+/** The set hash of a repo's records, as its commit hashes them (base64 of the LtHash state). */
+const stateOf = (records: Iterable<{ collection: string; rkey: string; cid: { toString(): string } }>) =>
+  toBase64(RepoCommit.fromRecords(records as Parameters<typeof RepoCommit.fromRecords>[0]).setHash.state())
+
+type OpsPage = {
+  ops: { rev: string; collection: string; rkey: string; cid?: string | null; prev?: string | null; value?: unknown }[]
+  commit?: unknown
+  cursor?: string
+}
+
+/**
+ * Every page of `repo`'s change feed after `since`, and the commit it's at (none: no repo). With a
+ * credential, each page asks for a MAC on its commit and is checked against it (a fresh secret
+ * for each request), as `getRepo` is.
+ */
+async function changes(s: Session, repo: string, since: string, kemKey?: string) {
+  const ops: OpsPage['ops'] = []
+  let commit: SpaceCommit | null = null
+  let cursor: string | undefined
+  for (;;) {
+    const params: Record<string, string> = { space: s.wire, repo, since, limit: '1000', ...(cursor ? { cursor } : {}) }
+    let page: OpsPage
+    if (s.kind === 'own') {
+      try {
+        page = (await (await ownCall('com.atproto.space.listRepoOps', { params })).json()) as OpsPage
+      } catch (e) {
+        if (e instanceof XrpcError && (e.error === 'RepoNotFound' || e.error === 'SpaceNotFound')) return { ops: [], commit: null }
+        throw e
+      }
+      commit = page.commit ? (jsonToLex(page.commit) as SpaceCommit) : null
+    } else {
+      if (!kemKey) throw new Error('no key to check the commit with')
+      const { keyShare, sharedSecret } = await encapsulate(kemKey as DidString)
+      let response: Response
+      try {
+        response = await signed(s, repo, 'com.atproto.space.listRepoOps', {
+          params,
+          headers: { 'accept-signature': formatMacRequest(COMMIT_MAC_PROFILE, keyShare) },
+        })
+      } catch (e) {
+        if (e instanceof XrpcError && e.error === 'RepoNotFound') return { ops: [], commit: null }
+        throw e
+      }
+      page = (await response.json()) as OpsPage
+      commit = page.commit ? (jsonToLex(page.commit) as SpaceCommit) : null
+      if (commit)
+        verifyCommit(commit, {
+          headers: response.headers,
+          keyShare,
+          sharedSecret,
+          space: s.wire as Parameters<typeof verifyCommit>[1]['space'],
+          repo: repo as DidString,
+        })
+    }
+    if (commit && (commit.repo !== repo || commit.space !== s.wire))
+      throw Object.assign(new Error('the commit is for another repo or space'), { name: 'SpaceRepoVerificationError' })
+    ops.push(...page.ops)
+    // The feed ends at the page with no cursor; a full page may not be the last.
+    if (!page.cursor || !page.ops.length) return { ops, commit }
+    cursor = page.cursor
+  }
+}
+
+/** An op from the feed, its value checked against its CID. */
+async function checkedOp(op: OpsPage['ops'][number]): Promise<SpaceOp> {
+  const out: { -readonly [K in keyof SpaceOp]: SpaceOp[K] } = { rev: op.rev, collection: op.collection, rkey: op.rkey }
+  if (op.cid) out.cid = op.cid
+  if (op.prev) out.prev = op.prev
+  if (op.cid && op.value !== undefined && op.value !== null) {
+    const { cid } = await serializeRecord(
+      op.collection as Parameters<typeof serializeRecord>[0],
+      op.rkey as Parameters<typeof serializeRecord>[1],
+      jsonToLex(op.value) as Parameters<typeof serializeRecord>[2],
+    )
+    if (cid.toString() !== op.cid)
+      throw Object.assign(new Error(`${op.collection}/${op.rkey} isn't the record its CID says`), {
+        name: 'SpaceRepoVerificationError',
+      })
+    out.value = op.value
+  }
+  return out
+}
+
 export const spaceHandlers: Pick<
   Handlers,
-  'space:connect' | 'space:openOwn' | 'space:readRepo' | 'space:listWriters' | 'space:listRecords' | 'space:disconnect'
+  | 'space:connect'
+  | 'space:openOwn'
+  | 'space:prepare'
+  | 'space:confirm'
+  | 'space:readRepo'
+  | 'space:changes'
+  | 'space:listWriters'
+  | 'space:listRecords'
+  | 'space:disconnect'
 > = {
   'space:connect': async ({ space, pds, delegated }) => {
     try {
@@ -183,13 +292,51 @@ export const spaceHandlers: Pick<
     }
   },
 
-  'space:openOwn': async ({ space }) => {
+  'space:openOwn': ({ space }) => {
     try {
+      // Signed in or not is found out when it's used: this works offline.
       const s: Session = { kind: 'own', ...common(space) }
-      await signedIn()
       const id = randomId()
       sessions.set(id, s)
       return { session: id }
+    } catch (e) {
+      return { error: spaceError(e) }
+    }
+  },
+
+  'space:prepare': ({ space, pds, delegated }) => {
+    const s: CredentialSession = { kind: 'credential', ...common(space), host: pds, delegated }
+    const id = randomId()
+    sessions.set(id, s)
+    return { session: id }
+  },
+
+  'space:confirm': async ({ session: id }) => {
+    try {
+      const s = session(id)
+      if (s.kind === 'credential') await credential(s, true)
+    } catch (e) {
+      return { error: spaceError(e) }
+    }
+  },
+
+  'space:changes': async ({ session: id, repo, since, state, kemKey }) => {
+    try {
+      const s = session(id)
+      const { ops, commit } = await changes(s, repo, since, kemKey)
+      const checked: SpaceOp[] = []
+      for (const op of ops) checked.push(await checkedOp(op))
+      const repoCommit = RepoCommit.fromState(fromBase64(state))
+      for (const op of checked) {
+        if (op.prev) repoCommit.setHash.remove(`${op.collection}/${op.rkey}/${op.prev}`)
+        if (op.cid) repoCommit.setHash.add(`${op.collection}/${op.rkey}/${op.cid}`)
+      }
+      return {
+        ops: checked,
+        commit: commit ? { rev: commit.rev, data: toBase64(commit.data) } : null,
+        state: toBase64(repoCommit.setHash.state()),
+        matches: commit ? repoCommit.matches(commit) : false,
+      }
     } catch (e) {
       return { error: spaceError(e) }
     }
@@ -206,9 +353,13 @@ export const spaceHandlers: Pick<
           return { error: { kind: 'unverified', message: 'the commit is for another repo or space' } }
         }
         const records: SpaceStoredRecord[] = []
+        const cids: { collection: string; rkey: string; cid: { toString(): string } }[] = []
         // Draining them all is what checks them against the commit.
-        for await (const r of read.records) records.push(toJson(r))
-        return { rev: read.commit.rev, records }
+        for await (const r of read.records) {
+          records.push(toJson(r))
+          cids.push(r)
+        }
+        return { rev: read.commit.rev, records, state: stateOf(cids) }
       }
       if (!kemKey) return { error: { kind: 'unverified', message: 'no key to check the commit with' } }
       const { keyShare, sharedSecret } = await encapsulate(kemKey as DidString)
@@ -224,7 +375,7 @@ export const spaceHandlers: Pick<
         space: s.wire as Parameters<typeof verifyRepoStarFull>[1]['space'],
         repo: repo as DidString,
       })
-      return { rev: commit.rev, records: records.map(toJson) }
+      return { rev: commit.rev, records: records.map(toJson), state: stateOf(records) }
     } catch (e) {
       return { error: spaceError(e) }
     }

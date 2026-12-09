@@ -3,8 +3,8 @@
 A static web app that reads ATDrive straight from the PDS: no server of its own. It opens public
 links, signed out, on plain and encrypted shares; and signed in, your drive with the shares
 mounted in it, and the shares waiting for you; an encrypted drive once this browser is one of its
-devices. Browse, preview, download. Offline comes next (PLAN.md, *Web client*; milestone *Web
-interface*).
+devices. Browse, preview, download; and offline, what this browser keeps (PLAN.md, *Web client*;
+milestone *Web interface*).
 
 ## Running it
 
@@ -44,6 +44,15 @@ person compares the approval code before it takes the keys. Or the recovery key 
 Swift client). Writing device records is the one write the app asks for in its OAuth scope.
 Signing out forgets the device: signing in again means approving the browser again.
 
+**Offline,** the drive opens from a database in this browser (SQLite in OPFS, `src/ts/store/`),
+kept up to date from each space's change feed (`Drive/Sync.elm`) every minute while the tab is
+visible. Only records are synced; a file's contents are fetched when it's opened, and cached by
+chunk (`src/ts/services/cache.ts`) until the room is needed, least recently used first. "Keep
+offline" on a file or folder fetches it now and keeps it. How much the cache may take is
+`Drive/Offline.elm`, from what the browser says it allows. One tab's worker owns the database
+and syncs (a Web Lock elects it); the others ask it over a `BroadcastChannel`
+(`src/ts/store/db.ts`). Signing out deletes it all.
+
 Build-time settings (`src/ts/config.ts`): `VITE_HANDLE_RESOLVER` (the service that resolves a
 handle at sign-in; `https://bsky.social` unless set; signing in with a DID or a PDS's URL needs
 none), `VITE_PLC_URL`, and `VITE_ALLOW_HTTP` (local tests only).
@@ -60,7 +69,8 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
     (`Drive/Home.elm`: the home space, its mounts joined in as `<mount>/<rkey>`, held when they
     can't be read; `Drive/Device.elm` and `Drive/Keys.elm` when it's encrypted), finds shares waiting for you (`Drive/Inbox.elm`), reads records
     as the format says (`Drive/Records.elm`, `Drive/Readable.elm` for FORMAT.md's table), builds
-    the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`).
+    the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`), syncs what's kept
+    here (`Drive/Sync.elm`) and decides what's kept offline (`Drive/Offline.elm`).
   - `Main.elm`, the page; `Location.elm`, where in a drive or share its address says.
   - `Protocol.elm` — what the two say to each other; both import it, so they can't disagree.
 - `src/ts/services/` — the side effects, each a narrow service that returns results and never
@@ -70,7 +80,10 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
   `@atproto/space`), `identity.ts` (DID documents), `crypto.ts` (WebCrypto: keys stay here,
   non-extractable; Elm holds handles), `device.ts` (this browser as a device: its key pair, its
   record, what it trusts), `files.ts` (streaming files, checked and decrypted, to
-  the service worker).
+  the service worker), `store.ts` (the local database), `cache.ts` (the chunk cache).
+- `src/ts/store/` — the local database: `ops.ts` (every query, plain SQL, tested on an in-memory
+  database in `tests/ts/store.test.ts`), `chunks.ts` (chunk files in OPFS), `db.ts` (which tab
+  owns it, and calls to it from the others).
 - `src/ts/worker.ts`, `main.ts`, `sw.ts` — wiring: the worker, the page, and the service worker
   that serves `/file/…` URLs from the worker (protocol in `fileProtocol.ts`), so previews and
   downloads stream and never sit in memory.
