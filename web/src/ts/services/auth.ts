@@ -26,10 +26,16 @@ const STORES = ['state', 'session', 'dpopNonce', 'account'] as const
 type StoreName = (typeof STORES)[number]
 
 let db: Promise<IDBDatabase> | undefined
-function open(): Promise<IDBDatabase> {
+/** The database; made only if `create` (signing in). An open that waited behind signing out's
+ * delete would otherwise make it anew, empty: it's refused instead (`AbortError`). */
+function open(create: boolean): Promise<IDBDatabase> {
   db ??= new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1)
     request.onupgradeneeded = () => {
+      if (!create) {
+        request.transaction?.abort()
+        return
+      }
       for (const name of STORES) request.result.createObjectStore(name)
     }
     request.onsuccess = () => {
@@ -41,7 +47,10 @@ function open(): Promise<IDBDatabase> {
       }
       resolve(request.result)
     }
-    request.onerror = () => reject(request.error)
+    request.onerror = () => {
+      db = undefined
+      reject(request.error)
+    }
   })
   return db
 }
@@ -57,10 +66,17 @@ async function exists(): Promise<boolean> {
 }
 
 async function run<T>(store: StoreName, mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-  // Reading doesn't make the database: after signing out (in any tab), nothing is there, and a
-  // read in another tab's worker mustn't bring an empty one back. Signing in makes it.
-  if (mode === 'readonly' && !(await exists())) return undefined as T
-  const database = await open()
+  // Only signing in makes the database (its first write is the sign-in's `state`): after
+  // signing out (in any tab), nothing is there, and a read, or a write that was under way (a
+  // DPoP nonce from a request still in flight), mustn't bring one back.
+  if (store !== 'state' && !(await exists())) return undefined as T
+  let database: IDBDatabase
+  try {
+    database = await open(store === 'state')
+  } catch (e) {
+    if (store !== 'state' && e instanceof DOMException && e.name === 'AbortError') return undefined as T
+    throw e
+  }
   return new Promise((resolve, reject) => {
     const request = f(database.transaction(store, mode).objectStore(store))
     request.onsuccess = () => resolve(request.result)
