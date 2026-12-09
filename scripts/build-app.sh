@@ -15,6 +15,10 @@
 #   TEAM_ID=ABCDE12345           if it can't be read from the certificate
 #   BUNDLE_ID=app.atdrive
 #   APP_PROFILE=… EXTENSION_PROFILE=…   .provisionprofile files to embed, if macOS insists
+#   LINK_DOMAIN=my.atdrive.app   open links to shares (https://<web host>/open#…) in the app, as
+#                                Universal Links: the web host, as config.toml's web.host says.
+#                                Needs APP_PROFILE, a profile whose App ID has Associated Domains,
+#                                and the web client built with ATDRIVE_APPLE_APP_ID (web/README.md)
 #   ALLOW_ADHOC=1                build without a certificate (for CI; Finder integration won't work)
 #   CONFIG=debug                 faster builds while developing
 set -euo pipefail
@@ -82,6 +86,13 @@ render Resources/FileProvider/ATDriveFileProvider.entitlements build/ATDriveFile
 render Resources/CLI/atdrive.entitlements build/atdrive.entitlements
 [[ -f Resources/AppIcon.icns ]] && cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 [[ -n "${APP_PROFILE:-}" ]] && cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile"
+if [[ -n "${LINK_DOMAIN:-}" ]]; then
+  # A restricted entitlement: macOS won't launch the app with it unless the embedded profile
+  # allows it, so it's only added when asked for.
+  [[ -n "${APP_PROFILE:-}" ]] || { echo "error: LINK_DOMAIN needs APP_PROFILE (with Associated Domains)." >&2; exit 1; }
+  /usr/libexec/PlistBuddy -c "Add :com.apple.developer.associated-domains array" \
+    -c "Add :com.apple.developer.associated-domains:0 string applinks:$LINK_DOMAIN" build/ATDrive.entitlements
+fi
 [[ -n "${EXTENSION_PROFILE:-}" ]] && cp "$EXTENSION_PROFILE" "$EXT/Contents/embedded.provisionprofile"
 
 # The extension must start in Foundation's NSExtensionMain and must not define `main` (the
@@ -107,3 +118,4 @@ codesign --verify --deep --strict "$APP"
 echo "Built $APP"
 echo "  signed with: $CODESIGN_IDENTITY"
 echo "  app group:   $APP_GROUP"
+if [[ -n "${LINK_DOMAIN:-}" ]]; then echo "  links:       https://$LINK_DOMAIN/open (app ID $TEAM_ID.$BUNDLE_ID)"; fi

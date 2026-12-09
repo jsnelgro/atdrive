@@ -1,8 +1,10 @@
 import Foundation
 
-// Links (PLAN.md, "Links"): `atdrive://open?at=<the space's at:// address>`, with `#<link key>`
-// for an encrypted share's public link. Nothing is hosted: opening one takes ATDrive. The link
-// key is in the fragment, so it never reaches a server, and the CLI never logs it.
+// Links (PLAN.md, "Links"): `https://<web host>/open#at=<the space's at:// address>`, with
+// `&key=<link key>` for an encrypted share's public link. The page is the web client's, which
+// opens the share in the browser, or ATDrive where it's installed (Universal Links on a Mac).
+// The address and key are in the fragment, so they never reach the host, and the CLI never logs
+// the key. Links from before (`atdrive://open?at=…#<key>`) and bare addresses still open.
 
 /// A link to a shared space.
 public struct ShareLinkAddress: Sendable, Equatable, CustomStringConvertible {
@@ -11,13 +13,18 @@ public struct ShareLinkAddress: Sendable, Equatable, CustomStringConvertible {
     /// An encrypted share's link key, from the fragment.
     public var key: Data?
 
+    /// The web client links go to unless `web.host` says otherwise (`LocalConfig.webHost`).
+    public static let defaultWebHost = "my.atdrive.app"
+
     public init(space: String, key: Data? = nil) {
         self.space = space
         self.key = key
     }
 
-    /// Reads `atdrive://open?at=…[#key]`, or a bare space address (with or without `#key`), in
-    /// either form (`XRPCClient.spaceParts`).
+    /// Reads a link in any of its forms: `https://<any host>/open#at=…[&key=…]` (other
+    /// parameters, such as the web client's `path`, are left out), `atdrive://open?at=…[#key]`,
+    /// or a bare space address (with or without `#key`), in either form
+    /// (`XRPCClient.spaceParts`).
     public init(parsing text: String) throws {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var fragment: String?
@@ -27,7 +34,14 @@ public struct ShareLinkAddress: Sendable, Equatable, CustomStringConvertible {
             base = String(text[..<hash])
         }
         var space: String
-        if base.hasPrefix("at://") || base.hasPrefix(XRPCClient.wirePrefix) {
+        if base.hasPrefix("https://") || base.hasPrefix("http://") {
+            guard let page = URLComponents(string: base), page.path == "/open" || page.path.hasSuffix("/open"),
+                let parameters = URLComponents(string: "?" + (fragment ?? ""))?.queryItems,
+                let at = parameters.first(where: { $0.name == "at" })?.value
+            else { throw ATDriveError.invalidLink(text) }
+            space = at
+            fragment = parameters.first(where: { $0.name == "key" })?.value
+        } else if base.hasPrefix("at://") || base.hasPrefix(XRPCClient.wirePrefix) {
             space = base
         } else if base.hasPrefix("atdrive://"), let components = URLComponents(string: base),
             components.host == "open" || components.path == "open" || components.path == "/open",
@@ -46,12 +60,36 @@ public struct ShareLinkAddress: Sendable, Equatable, CustomStringConvertible {
         }
     }
 
-    /// The `atdrive://` link.
-    public var description: String {
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: ":/?&=#+")
-        let at = space.addingPercentEncoding(withAllowedCharacters: allowed) ?? space
-        return "atdrive://open?at=\(at)" + (key.map { "#" + Base64URL.encode($0) } ?? "")
+    /// The link to pass along: the web client's page for it, on `webHost` (a host, such as
+    /// `my.atdrive.app`, or an origin, such as `http://127.0.0.1:5173`: `LocalConfig.webHost`). No
+    /// host (`""`) makes it the `atdrive://` link (`appURL`), for no web client at all.
+    public func url(webHost: String = ShareLinkAddress.defaultWebHost) -> String {
+        if webHost.isEmpty { return appURL }
+        let origin = webHost.contains("://") ? webHost : "https://" + webHost
+        return origin + "/open#at=\(encodedSpace)" + (key.map { "&key=" + Base64URL.encode($0) } ?? "")
+    }
+
+    /// The link on the default host (`url(webHost:)`).
+    public var description: String { url() }
+
+    /// The `atdrive://` link, which opens ATDrive itself where it's installed (the Mac app;
+    /// `atdrive sync --install` on a Linux desktop). Links used to be these.
+    public var appURL: String {
+        "atdrive://open?at=\(encodedSpace)" + (key.map { "#" + Base64URL.encode($0) } ?? "")
+    }
+
+    /// The address, percent-encoded as `encodeURIComponent` would (the web client's
+    /// `Link.webUrl`): all but `A-Z a-z 0-9 - _ . ! ~ * ' ( )`.
+    private var encodedSpace: String {
+        var allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        allowed.insert(charactersIn: "-_.!~*'()")
+        return space.addingPercentEncoding(withAllowedCharacters: allowed) ?? space
+    }
+
+    /// Whether `text` looks like a link (or a space's address) rather than a path or a name.
+    public static func looksLikeLink(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["https://", "http://", "atdrive://", "at://", XRPCClient.wirePrefix].contains { text.hasPrefix($0) }
     }
 
     /// Whether it's a link to an ATDrive drive (rather than to another app's space).

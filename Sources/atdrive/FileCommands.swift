@@ -272,8 +272,8 @@ struct Get: AsyncParsableCommand {
               atdrive get -r / ./backup             → everything, into ./backup
             Files that are already identical locally are skipped.
 
-            Given a link someone shared (atdrive://…), downloads what it shares into the folder:
-              atdrive get 'atdrive://open?at=…' ~/Downloads
+            Given a link someone shared (https://my.atdrive.app/open#…, or atdrive://…), downloads what it shares into the folder:
+              atdrive get 'https://my.atdrive.app/open#at=…' ~/Downloads
             That works signed out, for a link that's on.
             """
     )
@@ -292,9 +292,7 @@ struct Get: AsyncParsableCommand {
     }
 
     func run() async throws {
-        if let first = paths.first,
-            first.hasPrefix("atdrive://") || first.hasPrefix("at://") || first.hasPrefix("at:space/")
-        {
+        if let first = paths.first, ShareLinkAddress.looksLikeLink(first) {
             // A link: download what it shares, once (signed out for a public link).
             guard paths.count <= 2 else { throw ValidationError("one link at a time") }
             return try await LinkDownload.run(first, to: URL(fileURLWithPath: paths.count == 2 ? paths[1] : "."))

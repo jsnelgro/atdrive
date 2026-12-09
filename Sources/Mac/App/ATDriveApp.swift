@@ -14,6 +14,7 @@ struct ATDriveApp: App {
         let model = AppModel()
         model.start()
         SharingCoordinator.shared.makeDrive = { [weak model] in await model?.joinedDrive() }
+        SharingCoordinator.shared.webHost = { [weak model] in model?.config.webHost ?? ShareLinkAddress.defaultWebHost }
         SharingCoordinator.shared.start()
         _model = State(initialValue: model)
         _encryption = State(initialValue: EncryptionModel(app: model))

@@ -27,6 +27,13 @@ build with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build`: that writes
 `dist/client-metadata.json`, whose URL is the client ID. Serve `dist/` with every unknown path
 falling back to `index.html` (`/open`, `/oauth/callback`).
 
+**Links to shares** are this page, `/open#at=…[&key=…]`: the CLI and the Mac app make them on
+`my.atdrive.app` unless `web.host` in config.toml names another host. To have them open the Mac
+app where it's installed (Universal Links), build with `ATDRIVE_APPLE_APP_ID=<Team ID>.app.atdrive`
+too: that writes `dist/.well-known/apple-app-site-association`, which the host must serve as
+`application/json`; and build the app with `LINK_DOMAIN` (`scripts/build-app.sh`). Elsewhere
+the page has **Open in ATDrive app**, the `atdrive://` link, for a computer with ATDrive.
+
 **An encrypted drive** is read as one of its devices (docs/FORMAT.md, *Device keys and the
 keyring*). The browser makes its own X25519 key pair (the private key non-extractable, in
 IndexedDB, per account) and asks to be approved: it writes its device record, shows the request

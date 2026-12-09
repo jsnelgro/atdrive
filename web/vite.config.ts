@@ -34,8 +34,37 @@ function oauthClient(): Plugin {
   }
 }
 
+/**
+ * `.well-known/apple-app-site-association`, if the build names the Mac app
+ * (`ATDRIVE_APPLE_APP_ID`, `<Team ID>.<bundle ID>`, such as `ABCDE12345.app.atdrive`): links to
+ * shares (`/open#…`) then open the app where it's installed (Universal Links), and this page
+ * elsewhere. The host must serve it as `application/json`, without a redirect.
+ */
+function appleAppSiteAssociation(): Plugin {
+  return {
+    name: 'atdrive-apple-app-site-association',
+    generateBundle() {
+      const appID = process.env.ATDRIVE_APPLE_APP_ID
+      if (!appID) return
+      if (!/^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/.test(appID)) {
+        throw new Error(`ATDRIVE_APPLE_APP_ID must be <Team ID>.<bundle ID>, not ${appID}`)
+      }
+      const association = {
+        applinks: {
+          details: [{ appIDs: [appID], components: [{ '/': '/open', comment: 'Links to shares' }] }],
+        },
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: '.well-known/apple-app-site-association',
+        source: JSON.stringify(association, null, 2) + '\n',
+      })
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [elm(), oauthClient()],
+  plugins: [elm(), oauthClient(), appleAppSiteAssociation()],
   define: {
     __ATDRIVE_BUILT__: JSON.stringify(new Date().toISOString()),
     __ATDRIVE_COMMIT__: JSON.stringify(commit()),

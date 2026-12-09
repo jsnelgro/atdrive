@@ -6,7 +6,8 @@ import SwiftUI
 import os
 
 /// Sharing in the menu-bar app: Finder's actions (handed over by the extension as a
-/// `FinderRequest`), `atdrive://` links, and the windows for both: Share… (who has access, the
+/// `FinderRequest`), links (`https://<web host>/open#…` as Universal Links, and `atdrive://`
+/// ones), and the windows for both: Share… (who has access, the
 /// link) and Open Link (what's shared, from whom, Add to My Drive or Download…). Restore Previous
 /// Version… comes this way too, and opens its window from `History.swift`.
 @MainActor
@@ -17,6 +18,11 @@ final class SharingCoordinator {
     private let logger = Logger(subsystem: Log.subsystem, category: "sharing")
     /// Makes the joined drive (the app model's, once signed in).
     var makeDrive: (() async -> JoinedDrive?)?
+    /// Where links point (`web.host` in config.toml: the app model's).
+    var webHost: () -> String = { ShareLinkAddress.defaultWebHost }
+
+    /// A link as it's copied and shown: on the web host.
+    func text(of link: ShareLinkAddress) -> String { link.url(webHost: webHost()) }
 
     /// Listens for the extension's requests.
     func start() {
@@ -47,7 +53,7 @@ final class SharingCoordinator {
                 let link = try await drive.link(of: node) ?? node.record.mount.map { ShareLinkAddress(space: $0.space) }
                 guard let link else { return alert("“\(node.name)” isn't shared.") }
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(link.description, forType: .string)
+                NSPasteboard.general.setString(text(of: link), forType: .string)
             case .stopSharing:
                 guard
                     confirm(
@@ -75,7 +81,7 @@ final class SharingCoordinator {
         try? await manager.signalEnumerator(for: .workingSet)
     }
 
-    /// An `atdrive://` link was opened.
+    /// A link was opened: clicked (a Universal Link, or `atdrive://`) or pasted.
     func open(_ url: URL) {
         Task {
             guard let drive = await makeDrive?() else { return alert("Sign in to ATDrive first.") }
@@ -104,8 +110,9 @@ final class SharingCoordinator {
         weak var window: NSWindow?
         window = show(
             PasteLinkView { [weak self] text in
-                guard let url = URL(string: text) else {
-                    self?.alert("That isn't an ATDrive link. They start with atdrive://")
+                guard ShareLinkAddress.looksLikeLink(text), let url = URL(string: text) else {
+                    self?.alert(
+                        "That isn't an ATDrive link. They start with https://my.atdrive.app/open# or atdrive://")
                     return
                 }
                 window?.close()
@@ -146,12 +153,31 @@ final class SharingCoordinator {
     }
 }
 
-/// Opens `atdrive://` links (`CFBundleURLTypes` in the app's Info.plist).
+/// Opens links: `atdrive://` ones (`CFBundleURLTypes` in the app's Info.plist), and the web
+/// client's `https://<web host>/open#…` pages as Universal Links (the app's associated domain,
+/// `applinks:<web host>`, and the host's `apple-app-site-association`: PLAN.md, "Links in the
+/// browser"). SwiftUI's `onOpenURL` doesn't hear Universal Links on a Mac, so it's here.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where url.scheme == "atdrive" {
+        for url in urls where url.scheme == "atdrive" || Self.isLinkPage(url) {
             Task { @MainActor in SharingCoordinator.shared.open(url) }
         }
+    }
+
+    func application(
+        _ application: NSApplication, continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard userActivity.activityType == NSUserActivityTypeBrowsingWeb, let url = userActivity.webpageURL,
+            Self.isLinkPage(url)
+        else { return false }
+        Task { @MainActor in SharingCoordinator.shared.open(url) }
+        return true
+    }
+
+    /// The web client's page for a link (`/open`), on any host.
+    private static func isLinkPage(_ url: URL) -> Bool {
+        (url.scheme == "https" || url.scheme == "http") && (url.path == "/open" || url.path.hasSuffix("/open"))
     }
 }
 
@@ -283,7 +309,7 @@ final class ShareModel {
     func copyLink() {
         guard let link else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(link.description, forType: .string)
+        NSPasteboard.general.setString(SharingCoordinator.shared.text(of: link), forType: .string)
         copied = true
         Task {
             try? await Task.sleep(for: .seconds(2))
@@ -450,7 +476,7 @@ struct ShareView: View {
                 .disabled(model.busy)
                 if let link = model.link {
                     HStack {
-                        Text(link.description)
+                        Text(SharingCoordinator.shared.text(of: link))
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -604,8 +630,8 @@ struct PasteLinkView: View {
         VStack(alignment: .leading, spacing: 14) {
             StepHeader(
                 title: "Open a shared link", systemImage: "link",
-                detail: "Paste a link someone shared with you. ATDrive links start with atdrive://")
-            TextField("Link", text: $text, prompt: Text("atdrive://open?at=…"))
+                detail: "Paste a link someone shared with you. ATDrive links start with https://my.atdrive.app/open#")
+            TextField("Link", text: $text, prompt: Text("https://my.atdrive.app/open#at=…"))
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { submit() }
             HStack {
@@ -622,7 +648,7 @@ struct PasteLinkView: View {
             // A link on the clipboard is most likely the one to open.
             if let copied = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(
                 in: .whitespacesAndNewlines),
-                copied.hasPrefix("atdrive://")
+                ShareLinkAddress.looksLikeLink(copied), (try? ShareLinkAddress(parsing: copied)) != nil
             {
                 text = copied
             }

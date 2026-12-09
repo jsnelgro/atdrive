@@ -365,6 +365,9 @@ patterns = [               # ignored everywhere on this computer (this replaces 
   ".DS_Store",
   "node_modules/",
 ]
+
+[web]
+host = "drive.example.com"  # where links to your shares go: https://<host>/open#… (default my.atdrive.app; "" for atdrive:// links)
 ```
 
 - **Changes take effect without a restart:** `atdrive sync` and the Mac app read the file again
@@ -591,8 +594,9 @@ who hasn't opened ATDrive since this version won't see it waiting: send them the
 with them again once they have.
 
 In Finder, right-click: **Share…** (who has it, and the link), **Copy Link**, **Stop Sharing**.
-Shared things have a badge. Clicking an `atdrive://` link opens ATDrive, with **Add to My Drive**
-and **Download…**; so does **Add Shared Link…** in the menu bar.
+Shared things have a badge. Links are web pages (`https://my.atdrive.app/open#…`): anyone can open
+one in a browser, and with ATDrive installed the page has **Open in ATDrive app**, which opens
+ATDrive with **Add to My Drive** and **Download…**; so does **Add Shared Link…** in the menu bar.
 
 From the command line:
 
@@ -606,8 +610,8 @@ atdrive unshare /photos                      # stop sharing it: it's an ordinary
 atdrive accept                               # go through what's waiting for you: add it, or decline it
 atdrive accept 1                             # add the first one waiting for you (`--all`: all of them)
 atdrive decline 2                            # say no to the second
-atdrive accept 'atdrive://open?at=…'         # add something to your drive from its link
-atdrive get 'atdrive://open?at=…' ~/Downloads   # just download it (no sign-in needed for a link)
+atdrive accept 'https://my.atdrive.app/open#at=…'         # add something to your drive from its link
+atdrive get 'https://my.atdrive.app/open#at=…' ~/Downloads   # just download it (no sign-in needed for a link)
 atdrive rm /from-alice                       # take something shared with you out of your drive
 ```
 
@@ -626,9 +630,14 @@ atdrive rm /from-alice                       # take something shared with you ou
   owner deletes it, it's gone here too.
 - **Turning encryption on or off ends your sharing:** your shares move back into your drive, and
   you share them again afterwards.
-- **Links need ATDrive to open them.** `atdrive sync --install` makes ATDrive open `atdrive://`
-  links on a Linux desktop; the Mac app does on a Mac. Some chat apps won't make them clickable:
-  paste them into ATDrive instead.
+- **Links open in a browser,** in ATDrive on the web, signed out for a public link. The address
+  and key are after the `#`, so the web host never sees them. Links made before this version
+  (`atdrive://…`) still work: `atdrive sync --install` makes ATDrive open them on a Linux desktop,
+  and the Mac app does on a Mac. `web.host` in config.toml makes your links point at a web client
+  you host instead, or, set to `""`, makes them `atdrive://` links again, for no web page at all.
+- **ATDrive never needs the web page.** Pasting an `https://…/open#…` link into `atdrive accept`,
+  `atdrive get` or the Mac app reads the address and key from the link itself: nothing is fetched
+  from its host, so it works with the host down, or on a host that never existed.
 
 To start over while trying things out, `atdrive dev reset` deletes your whole drive (and
 everything you shared), as if ATDrive had never been used on your account. The next sign-in makes
