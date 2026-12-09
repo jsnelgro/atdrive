@@ -67,6 +67,9 @@ their links in Chrome (`CHROME=/path/to/chrome` if it isn't found). Screenshots 
 - Files are served from this origin, so nothing that could run is shown inline: HTML, SVG and
   anything not on a short list are downloads only, and every file response carries
   `Content-Security-Policy: sandbox` and `nosniff` (`src/ts/services/files.ts`).
+- Markdown is rendered in pure Elm (`src/elm/MarkdownView.elm`): raw HTML isn't rendered (such a
+  file shows as source), links go only to http(s) and mailto, and images aren't loaded (that
+  would tell their host who's reading); they're links instead.
 - Everything read is verified before it's shown: the commit's MAC, every record's CID, every
   plain chunk's CID, every encrypted chunk's tag, and a whole file's SHA-256 (a download that
   doesn't match fails).

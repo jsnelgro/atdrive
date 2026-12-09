@@ -11,8 +11,11 @@ type Ports = {
   fromWorker: { send(value: unknown): void }
 }
 
+declare const __ATDRIVE_BUILT__: string
+declare const __ATDRIVE_COMMIT__: string
+
 const worker = new Worker()
-const app = Elm.Main.init({ flags: { origin: location.origin } }) as { ports: Ports }
+const app = Elm.Main.init({ flags: { origin: location.origin, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ } }) as { ports: Ports }
 
 app.ports.toWorker.subscribe((value) => worker.postMessage({ type: 'elm', value }))
 worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {

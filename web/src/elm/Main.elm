@@ -7,14 +7,20 @@ port module Main exposing (main)
 import Browser
 import Browser.Navigation as Nav
 import Dict exposing (Dict)
+import Drive.Sort as Sort exposing (Sort)
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
-import Html exposing (Html, a, button, div, footer, form, h1, h2, header, iframe, img, input, label, li, main_, nav, ol, p, section, span, strong, text, ul)
+import Html exposing (Html, a, button, div, footer, form, h1, h2, header, iframe, img, input, label, li, main_, nav, ol, p, section, span, text, ul)
 import Html.Attributes as Attr exposing (class, href)
 import Html.Events exposing (onClick, onInput, onSubmit)
+import Http
 import Json.Decode as Decode
 import Link
+import MarkdownView
 import Mime
 import Protocol exposing (FromWorker(..), ShareView, ToWorker(..))
+import Task
+import Time
+import Timestamp
 import Url exposing (Url)
 
 
@@ -32,15 +38,26 @@ port fromWorker : (Decode.Value -> msg) -> Sub msg
 -- MODEL
 
 
+{-| When this copy of the page was built (RFC 3339), and from which commit (`+` if it had
+uncommitted changes), for the footer.
+-}
 type alias Flags =
-    { origin : String }
+    { origin : String
+    , built : String
+    , commit : String
+    }
 
 
 type alias Model =
     { key : Nav.Key
     , origin : String
+    , built : String
+    , commit : String
+    , zone : Time.Zone
     , page : Page
     , nextRequest : Int
+    , sort : Sort
+    , renderMarkdown : Bool
     }
 
 
@@ -58,6 +75,7 @@ type alias Viewer =
     , selected : Maybe String
     , files : Dict String FileState
     , requests : Dict Int String
+    , markdown : Dict String (Result String String)
     }
 
 
@@ -76,6 +94,10 @@ type Msg
     | OpenFolder (Maybe String)
     | Select Node
     | CloseFile
+    | GotZone Time.Zone
+    | SortBy Sort.Key
+    | RenderMarkdown Bool
+    | GotMarkdown String (Result Http.Error String)
 
 
 main : Program Flags Model Msg
@@ -95,9 +117,15 @@ init flags url key =
     route url
         { key = key
         , origin = flags.origin
+        , built = flags.built
+        , commit = flags.commit
+        , zone = Time.utc
         , page = Home { input = "", problem = Nothing }
         , nextRequest = 1
+        , sort = Sort.default
+        , renderMarkdown = True
         }
+        |> Tuple.mapSecond (\cmd -> Cmd.batch [ cmd, Task.perform GotZone Time.here ])
 
 
 {-| What an address shows: a link opens its share; anything else is the start page.
@@ -232,6 +260,29 @@ update msg model =
         CloseFile ->
             mapViewer (\v -> ( { v | selected = Nothing }, Cmd.none )) model
 
+        GotZone zone ->
+            ( { model | zone = zone }, Cmd.none )
+
+        SortBy key ->
+            ( { model | sort = Sort.toggle key model.sort }, Cmd.none )
+
+        RenderMarkdown render ->
+            ( { model | renderMarkdown = render }, Cmd.none )
+
+        GotMarkdown file result ->
+            mapViewer
+                (\v ->
+                    ( { v
+                        | markdown =
+                            Dict.insert file
+                                (Result.mapError (\_ -> "it couldn't be read") result)
+                                v.markdown
+                      }
+                    , Cmd.none
+                    )
+                )
+                model
+
 
 {-| Shows a file, asking the worker for it the first time.
 -}
@@ -284,6 +335,7 @@ fromTheWorker fromWorkerMessage model =
                         , selected = Nothing
                         , files = Dict.empty
                         , requests = Dict.empty
+                        , markdown = Dict.empty
                         }
                 in
                 -- A shared file is shown as the file.
@@ -302,7 +354,23 @@ fromTheWorker fromWorkerMessage model =
                 ( { model | page = Failed { title = title, detail = detail } }, Cmd.none )
 
         ( FileReady { file, url, downloadUrl }, Viewing _ ) ->
-            mapViewer (\v -> ( { v | files = Dict.insert file (Ready { url = url, downloadUrl = downloadUrl }) v.files }, Cmd.none )) model
+            mapViewer
+                (\v ->
+                    ( { v | files = Dict.insert file (Ready { url = url, downloadUrl = downloadUrl }) v.files }
+                    , -- Markdown is fetched to render (the service worker serves it, from this tab's worker).
+                      case Tree.get file v.share.tree of
+                        Just node ->
+                            if isMarkdown node then
+                                Http.get { url = url, expect = Http.expectString (GotMarkdown file) }
+
+                            else
+                                Cmd.none
+
+                        Nothing ->
+                            Cmd.none
+                    )
+                )
+                model
 
         ( FileFailed { file, message }, Viewing _ ) ->
             mapViewer (\v -> ( { v | files = Dict.insert file (Unavailable message) v.files }, Cmd.none )) model
@@ -330,7 +398,13 @@ view model =
                 [ a [ class "wordmark", href "/" ] [ text "ATDrive" ] ]
             , main_ [] [ page model ]
             , footer [ class "foot" ]
-                [ text "Read straight from its owner's server, in your browser. A link's key never leaves this page." ]
+                [ text
+                    ("Built "
+                        ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
+                        ++ " · "
+                        ++ model.commit
+                    )
+                ]
             ]
         ]
     }
@@ -342,7 +416,6 @@ page model =
         Home home ->
             section [ class "card home" ]
                 [ h1 [] [ text "Open a shared link" ]
-                , p [ class "muted" ] [ text "Paste a link someone shared with you from ATDrive." ]
                 , form [ onSubmit Submitted, class "paste" ]
                     [ label [ Attr.for "link", class "visually-hidden" ] [ text "Link" ]
                     , input
@@ -366,10 +439,8 @@ page model =
                 ]
 
         Opening _ ->
-            section [ class "card status", Attr.attribute "aria-live" "polite" ]
-                [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] []
-                , p [] [ text "Opening the share…" ]
-                ]
+            section [ class "card status", Attr.attribute "aria-live" "polite", Attr.attribute "aria-label" "Opening" ]
+                [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] [] ]
 
         Failed { title, detail } ->
             section [ class "card failed", Attr.attribute "role" "alert" ]
@@ -379,51 +450,30 @@ page model =
                 ]
 
         Viewing viewer ->
-            viewShare viewer
+            viewShare model viewer
 
 
-viewShare : Viewer -> Html Msg
-viewShare viewer =
+viewShare : Model -> Viewer -> Html Msg
+viewShare model viewer =
     let
         share =
             viewer.share
 
-        owner =
-            case share.ownerHandle of
-                Just handle ->
-                    "@" ++ handle
-
-                Nothing ->
-                    share.ownerDid
+        selected =
+            viewer.selected |> Maybe.andThen (\id -> Tree.get id share.tree)
     in
     section [ class "share" ]
         [ div [ class "share-head" ]
-            [ div []
-                [ h1 [] [ text share.name ]
-                , p [ class "muted" ]
-                    [ text ("Shared by " ++ owner ++ " · ")
-                    , if share.encrypted then
-                        span [ class "badge encrypted", Attr.title "Its owner's server can't read it" ] [ text "Encrypted" ]
+            [ if share.isFile then
+                text ""
 
-                      else
-                        span [ class "badge" ] [ text "Not encrypted" ]
-                    ]
-                ]
-            , case Link.parse viewer.link of
-                Just link ->
-                    a [ class "button", href (Link.atdriveUrl link) ] [ text "Open in ATDrive" ]
-
-                Nothing ->
-                    text ""
+              else
+                path viewer
+            , shareInfo viewer
             ]
-        , if share.isFile then
-            text ""
-
-          else
-            breadcrumbs viewer
         , div
             [ class
-                (if viewer.selected == Nothing then
+                (if selected == Nothing || share.isFile then
                     "panes"
 
                  else
@@ -434,15 +484,16 @@ viewShare viewer =
                 text ""
 
               else
-                listing viewer
-            , case viewer.selected |> Maybe.andThen (\id -> Tree.get id share.tree) of
+                listing model viewer
+            , case selected of
                 Just node ->
-                    fileView viewer node
+                    fileView model viewer node
 
                 Nothing ->
                     text ""
             ]
-        , if List.isEmpty share.tree.unreadable then
+        , -- Where an unreadable record sits is unknown: it's counted at the top of the share.
+          if List.isEmpty share.tree.unreadable || viewer.folder /= Nothing then
             text ""
 
           else
@@ -456,14 +507,40 @@ viewShare viewer =
                                 " items can't be read: "
                            )
                         ++ (share.tree.unreadable |> List.map .reason |> unique |> String.join "; ")
-                        ++ "."
                     )
                 ]
         ]
 
 
-breadcrumbs : Viewer -> Html Msg
-breadcrumbs viewer =
+{-| Who shared it, whether it's encrypted, and the link to open it in the app (`atdrive://`,
+which adds it to your drive or downloads it with the native client).
+-}
+shareInfo : Viewer -> Html Msg
+shareInfo viewer =
+    let
+        share =
+            viewer.share
+    in
+    p [ class "meta muted" ]
+        [ span [] [ text (Maybe.map ((++) "@") share.ownerHandle |> Maybe.withDefault share.ownerDid) ]
+        , if share.encrypted then
+            span [ class "badge encrypted" ] [ text "Encrypted" ]
+
+          else
+            span [ class "badge" ] [ text "Not encrypted" ]
+        , case Link.parse viewer.link of
+            Just link ->
+                a [ class "subtle", href (Link.atdriveUrl link) ] [ text "Open in ATDrive app" ]
+
+            Nothing ->
+                text ""
+        ]
+
+
+{-| The page's heading: where you are, from the share down.
+-}
+path : Viewer -> Html Msg
+path viewer =
     let
         trail =
             case viewer.folder of
@@ -472,42 +549,99 @@ breadcrumbs viewer =
 
                 Nothing ->
                     []
+
+        crumbs =
+            ( Nothing, viewer.share.name ) :: List.map (\node -> ( Just node.id, node.name )) trail
+
+        last =
+            List.length crumbs - 1
     in
-    nav [ class "crumbs", Attr.attribute "aria-label" "Folder" ]
-        [ ol []
-            (li [] [ crumb Nothing viewer.share.name (List.isEmpty trail) ]
-                :: List.indexedMap
-                    (\i node -> li [] [ crumb (Just node.id) node.name (i == List.length trail - 1) ])
-                    trail
+    nav [ class "path", Attr.attribute "aria-label" "Folder" ]
+        [ h1 []
+            (List.indexedMap
+                (\i ( folder, name ) ->
+                    if i == last then
+                        span [ class "crumb", Attr.attribute "aria-current" "page" ] [ text name ]
+
+                    else
+                        span [ class "crumb" ] [ button [ class "link", onClick (OpenFolder folder) ] [ text name ] ]
+                )
+                crumbs
             )
         ]
 
 
-crumb : Maybe String -> String -> Bool -> Html Msg
-crumb folder name current =
-    if current then
-        span [ Attr.attribute "aria-current" "page" ] [ text name ]
-
-    else
-        button [ class "link", onClick (OpenFolder folder) ] [ text name ]
-
-
-listing : Viewer -> Html Msg
-listing viewer =
+listing : Model -> Viewer -> Html Msg
+listing model viewer =
     let
         items =
-            Tree.children viewer.folder viewer.share.tree
+            Tree.children viewer.folder viewer.share.tree |> Sort.sort model.sort
     in
-    if List.isEmpty items then
-        p [ class "empty muted" ] [ text "This folder is empty." ]
+    div [ class "listing", Attr.attribute "role" "region", Attr.attribute "aria-label" "Contents" ]
+        [ div [ class "list-head" ]
+            [ span [] []
+            , column model Sort.Name "Name"
+            , column model Sort.Size "Size"
+            , column model Sort.Created "Created"
+            , column model Sort.Modified "Modified"
+            ]
+        , if List.isEmpty items then
+            p [ class "empty muted" ] [ text "Empty folder" ]
 
-    else
-        ul [ class "listing" ]
-            (List.map (row viewer) items)
+          else
+            ul [] (List.map (row model viewer) items)
+        ]
 
 
-row : Viewer -> Node -> Html Msg
-row viewer node =
+{-| A column heading, which sorts by it.
+-}
+column : Model -> Sort.Key -> String -> Html Msg
+column model key name =
+    let
+        current =
+            model.sort.key == key
+    in
+    button
+        [ class
+            ("column "
+                ++ String.toLower name
+                ++ (if current then
+                        " current"
+
+                    else
+                        ""
+                   )
+            )
+        , onClick (SortBy key)
+        , Attr.attribute "aria-sort"
+            (if not current then
+                "none"
+
+             else if model.sort.ascending then
+                "ascending"
+
+             else
+                "descending"
+            )
+        ]
+        [ text name
+        , span [ class "arrow", Attr.attribute "aria-hidden" "true" ]
+            [ text
+                (if not current then
+                    ""
+
+                 else if model.sort.ascending then
+                    "↑"
+
+                 else
+                    "↓"
+                )
+            ]
+        ]
+
+
+row : Model -> Viewer -> Node -> Html Msg
+row model viewer node =
     li
         [ class
             (if viewer.selected == Just node.id then
@@ -530,9 +664,15 @@ row viewer node =
                             ""
                     )
                 ]
-            , span [ class "date muted" ] [ text (Maybe.map formatDate node.modifiedAt |> Maybe.withDefault "") ]
+            , span [ class "created muted" ] [ text (day model node.createdAt) ]
+            , span [ class "modified muted" ] [ text (day model node.modifiedAt) ]
             ]
         ]
+
+
+day : Model -> Maybe String -> String
+day model =
+    Maybe.andThen Timestamp.parse >> Maybe.map (Timestamp.formatDay model.zone) >> Maybe.withDefault ""
 
 
 iconClass : Node -> String
@@ -559,15 +699,32 @@ iconClass node =
                     "file"
 
 
-fileView : Viewer -> Node -> Html Msg
-fileView viewer node =
+isMarkdown : Node -> Bool
+isMarkdown node =
+    Mime.fromName node.name == "text/markdown"
+
+
+fileView : Model -> Viewer -> Node -> Html Msg
+fileView model viewer node =
     let
         mimeType =
             Mime.fromName node.name
+
+        time label value =
+            value
+                |> Maybe.andThen Timestamp.parse
+                |> Maybe.map (\t -> label ++ " " ++ Timestamp.formatDateTime model.zone t)
     in
     div [ class "file card" ]
         [ div [ class "file-head" ]
-            [ h2 [] [ text node.name ]
+            [ (if viewer.share.isFile then
+                h1
+
+               else
+                h2
+              )
+                []
+                [ text node.name ]
             , if viewer.share.isFile then
                 text ""
 
@@ -579,7 +736,8 @@ fileView viewer node =
                 (String.join " · "
                     (List.filterMap identity
                         [ Maybe.map formatSize node.size
-                        , Maybe.map (\d -> "modified " ++ formatDate d) node.modifiedAt
+                        , time "Created" node.createdAt
+                        , time "Modified" node.modifiedAt
                         ]
                     )
                 )
@@ -587,16 +745,66 @@ fileView viewer node =
         , case Dict.get node.id viewer.files of
             Just (Ready { url, downloadUrl }) ->
                 div []
-                    [ preview (Mime.preview mimeType) node.name url
+                    [ if isMarkdown node then
+                        markdownPreview model viewer node url
+
+                      else
+                        preview (Mime.preview mimeType) node.name url
                     , a [ class "button primary", href downloadUrl, Attr.download node.name ] [ text "Download" ]
                     ]
 
             Just (Unavailable message) ->
-                p [ class "problem" ] [ text ("This file can't be downloaded: " ++ message) ]
+                p [ class "problem" ] [ text ("Can't be downloaded: " ++ message) ]
 
             _ ->
                 div [ class "status" ] [ div [ class "spinner" ] [] ]
         ]
+
+
+{-| Markdown, rendered or as source.
+-}
+markdownPreview : Model -> Viewer -> Node -> String -> Html Msg
+markdownPreview model viewer node url =
+    let
+        toggle =
+            div [ class "segmented", Attr.attribute "role" "group", Attr.attribute "aria-label" "Show" ]
+                [ button [ onClick (RenderMarkdown True), Attr.attribute "aria-pressed" (boolText model.renderMarkdown) ] [ text "Rendered" ]
+                , button [ onClick (RenderMarkdown False), Attr.attribute "aria-pressed" (boolText (not model.renderMarkdown)) ] [ text "Source" ]
+                ]
+    in
+    div []
+        [ toggle
+        , if not model.renderMarkdown then
+            preview Mime.Text node.name url
+
+          else
+            case Dict.get node.id viewer.markdown of
+                Nothing ->
+                    div [ class "preview status" ] [ div [ class "spinner" ] [] ]
+
+                Just (Err why) ->
+                    p [ class "problem" ] [ text ("Can't be shown: " ++ why) ]
+
+                Just (Ok source) ->
+                    case MarkdownView.view source of
+                        Ok rendered ->
+                            div [ class "preview tall document" ] [ rendered ]
+
+                        Err why ->
+                            div []
+                                [ p [ class "problem" ] [ text ("Can't be rendered: " ++ why) ]
+                                , preview Mime.Text node.name url
+                                ]
+        ]
+
+
+boolText : Bool -> String
+boolText b =
+    if b then
+        "true"
+
+    else
+        "false"
 
 
 preview : Mime.Preview -> String -> String -> Html msg
@@ -612,7 +820,9 @@ preview kind name url =
             div [ class "preview" ] [ Html.audio [ Attr.src url, Attr.controls True, Attr.attribute "preload" "metadata" ] [] ]
 
         Mime.Pdf ->
-            div [ class "preview tall" ] [ iframe [ Attr.src url, Attr.title name ] [] ]
+            -- Chrome's viewer without its toolbar (its drawing and editing tools): this is
+            -- read-only. Other browsers ignore the fragment.
+            div [ class "preview tall" ] [ iframe [ Attr.src (url ++ "#toolbar=0&navpanes=0&view=FitH"), Attr.title name ] [] ]
 
         Mime.Text ->
             -- Served as plain text with `Content-Security-Policy: sandbox` (src/ts/services/files.ts),
@@ -621,7 +831,7 @@ preview kind name url =
             div [ class "preview tall" ] [ iframe [ Attr.src url, Attr.title name ] [] ]
 
         Mime.NoPreview ->
-            p [ class "muted" ] [ strong [] [ text "No preview. " ], text "Download it to open it." ]
+            text ""
 
 
 
@@ -660,13 +870,6 @@ formatSize bytes =
 
     else
         f (toFloat bytes / 1000000000) "GB"
-
-
-{-| The day of an ISO 8601 time: `2026-12-08`.
--}
-formatDate : String -> String
-formatDate =
-    String.left 10
 
 
 unique : List String -> List String

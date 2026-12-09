@@ -17,12 +17,14 @@ const out = join(here, 'out')
 mkdirSync(out, { recursive: true })
 
 let failures = 0
+let currentPage: Page | undefined
 async function check(name: string, f: () => Promise<void>) {
   try {
     await f()
     console.log(`✔ ${name}`)
   } catch (e) {
     failures++
+    await currentPage?.screenshot({ path: join(out, `failed-${failures}.png`) }).catch(() => {})
     console.log(`✘ ${name}\n  ${e instanceof Error ? e.message : e}`)
   }
 }
@@ -43,6 +45,8 @@ try {
       { name: 'notes.txt', parent: '3mfolder22222', contents: new TextEncoder().encode('Packing list:\n- tent\n- stove\n') },
       { name: 'big.bin', contents: random(300_000), chunkSize: 100_000 },
       { name: 'empty.txt', contents: new Uint8Array(0) },
+      { name: 'readme.md', contents: new TextEncoder().encode('# Trip notes\n\n- **tent**\n- [stove](https://example.com)\n\n<script>alert(1)</script>\n') },
+      { name: 'about.md', contents: new TextEncoder().encode('# About\n\nPlain *Markdown*, no HTML.\n\n![a photo](https://tracker.example/pixel.png)\n') },
     ],
   })
   const encrypted = await writeShare(pds, alice, {
@@ -89,6 +93,7 @@ try {
     process.env.CHROME ?? ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync)
   const browser = await chromium.launch({ executablePath: chrome, headless: true })
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  currentPage = page
   page.on('pageerror', (e) => console.log('  page error:', e.message))
   const link = (space: string, key?: string) => `${origin}/open#at=${encodeURIComponent(space)}${key ? `&key=${key}` : ''}`
   /** Fetches a URL from the page (through its service worker): status and bytes. */
@@ -121,7 +126,7 @@ try {
   await check('a plain share opens from its link, with its owner and name', async () => {
     await page.goto(link(plain.space))
     await page.getByRole('heading', { name: 'Holiday photos' }).waitFor({ timeout: 20_000 })
-    expect(await page.getByText('Shared by @alice.test').isVisible(), 'the owner is shown by handle')
+    expect(await page.getByText('@alice.test').isVisible(), 'the owner is shown by handle')
     expect(await page.getByText('Not encrypted').isVisible(), 'it says it isn\'t encrypted')
     await page.screenshot({ path: join(out, 'plain-share.png') })
   })
@@ -146,6 +151,40 @@ try {
     const part = await get(page, url, 'bytes=99990-100009')
     expect(part.status === 206, `status ${part.status}`)
     expect(same(part.bytes, plain.files['big.bin']!.subarray(99990, 100010)), 'a range across two chunks matches')
+  })
+
+  await check('the listing sorts by size, largest first, then the other way', async () => {
+    // The order once Elm has drawn it (a frame after the click).
+    const order = async (want: string[]) => {
+      let names: string[] = []
+      for (let i = 0; i < 20; i++) {
+        names = await page.locator('.listing li .name').allTextContents()
+        if (names.join() === want.join()) return
+        await page.waitForTimeout(100)
+      }
+      throw new Error(names.join(', '))
+    }
+    await page.getByRole('button', { name: 'Size' }).click()
+    await order(['Trip', 'big.bin', 'about.md', 'readme.md', 'empty.txt'])
+    await page.getByRole('button', { name: 'Size' }).click()
+    await order(['Trip', 'empty.txt', 'about.md', 'readme.md', 'big.bin'])
+    await page.getByRole('button', { name: 'Name' }).click()
+    await order(['Trip', 'about.md', 'big.bin', 'empty.txt', 'readme.md'])
+  })
+
+  await check('Markdown renders, with no script, images as links, and its source a toggle away', async () => {
+    await downloadUrl(page, 'about.md')
+    const rendered = page.locator('.markdown')
+    await rendered.getByRole('heading', { name: 'About' }).waitFor({ timeout: 10_000 })
+    expect((await rendered.locator('img').count()) === 0, 'no image loaded')
+    expect(await rendered.getByRole('link', { name: 'a photo' }).isVisible(), 'the image is a link')
+    await page.getByRole('button', { name: 'Source' }).click()
+    await page.frameLocator('iframe[title="about.md"]').getByText('# About').waitFor({ timeout: 10_000 })
+    await page.getByRole('button', { name: 'Rendered' }).click()
+    // HTML in Markdown isn't rendered: the file shows as source instead.
+    await downloadUrl(page, 'readme.md')
+    await page.getByText("Can't be rendered").waitFor({ timeout: 10_000 })
+    await page.frameLocator('iframe[title="readme.md"]').getByText('<script>alert(1)</script>').waitFor({ timeout: 10_000 })
   })
 
   await check('an empty file downloads', async () => {
