@@ -168,7 +168,7 @@ update msg model =
                                         { ownerDid = home.did
                                         , ownerHandle = home.handle
                                         , name = "My drive"
-                                        , encrypted = False
+                                        , encrypted = home.encrypted
                                         , isFile = False
                                         , tree = home.tree
                                         , held = home.held
@@ -177,6 +177,9 @@ update msg model =
                                 )
                             ]
                         )
+
+                    ConcurrentTask.Error (Home.Locked locked) ->
+                        ( { model | openingHome = Nothing, home = Nothing }, reply (HomeLocked { request = request, locked = locked }) )
 
                     ConcurrentTask.Error problem ->
                         let
@@ -262,6 +265,27 @@ fromThePage toWorker model =
             case model.account of
                 Just did ->
                     attempt (HomeOpened request) (Home.open did) { model | openingHome = Just request }
+
+                Nothing ->
+                    ( model, reply (ShareFailed { request = request, title = "Not signed in", detail = "Sign in to see your drive." }) )
+
+        UnlockHome { request, how } ->
+            case model.account of
+                Just did ->
+                    attempt (HomeOpened request)
+                        (Home.act did
+                            (case how of
+                                Protocol.RequestApproval ->
+                                    Home.RequestApproval
+
+                                Protocol.ConfirmApproval sender ->
+                                    Home.ConfirmApproval sender
+
+                                Protocol.UseRecoveryKey key ->
+                                    Home.UseRecoveryKey key
+                            )
+                        )
+                        { model | openingHome = Just request }
 
                 Nothing ->
                     ( model, reply (ShareFailed { request = request, title = "Not signed in", detail = "Sign in to see your drive." }) )

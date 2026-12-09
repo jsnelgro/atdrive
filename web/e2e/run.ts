@@ -10,7 +10,18 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TestNetworkNoAppView } from '@atproto/dev-env'
 import { chromium, type Page } from 'playwright-core'
-import { createAccount, createInbox, invite, writeShare } from './fixtures.ts'
+import {
+  approve,
+  createAccount,
+  createInbox,
+  deviceRecords,
+  invite,
+  newDevice,
+  pairingCode,
+  unseal,
+  writeRecovery,
+  writeShare,
+} from './fixtures.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const web = join(here, '..')
@@ -119,6 +130,28 @@ try {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${bob.accessJwt}` },
     body: JSON.stringify({ space: gone.space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/') }),
   })
+
+  // Dave's drive is encrypted: his laptop (device A) holds the keys, and there's a recovery
+  // key. It mounts an encrypted share of his own, with its keys.
+  const dave = await createAccount(pds, 'dave.test')
+  const plans = await writeShare(pds, dave, {
+    name: 'Plans',
+    encrypted: true,
+    members: [bob.did],
+    folders: [],
+    files: [{ name: 'garden.txt', contents: new TextEncoder().encode('Beans by the fence.\n') }],
+  })
+  const daveHome = await writeShare(pds, dave, {
+    name: 'Dave',
+    encrypted: true,
+    home: true,
+    folders: [],
+    files: [{ name: 'diary.txt', contents: new TextEncoder().encode('Dear diary,\n') }],
+    mounts: [{ id: '3mmountplans2', name: 'Plans', space: plans.space, keyring: plans.key! }],
+  })
+  const laptop = newDevice('Laptop')
+  await approve(pds, dave, daveHome.space, daveHome.key!, laptop, laptop)
+  const recoveryKey = await writeRecovery(pds, dave, daveHome.space, daveHome.key!)
 
   console.log('building the web client against the local PLC directory and PDS…')
   execFileSync('npm', ['run', 'build', '--silent'], {
@@ -323,17 +356,22 @@ try {
     await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
   }
 
-  await check('signing in goes through the PDS and lands on your drive', async () => {
-    await signedIn.goto(`${origin}/`)
-    await signedIn.getByLabel('Handle').fill('alice.test')
-    await signedIn.getByRole('button', { name: 'Sign in' }).click()
-    await signedIn.locator('input[name=password]').waitFor({ timeout: 20_000 })
-    await signedIn.locator('input[name=password]').fill('password')
-    await signedIn.getByRole('button', { name: 'Sign in' }).click()
-    const trust = signedIn.getByRole('checkbox', { name: /trust this app/ })
+  /** Signs in through the PDS's own pages (its password, then authorizing this app). */
+  const signIn = async (p: Page, handle: string) => {
+    await p.goto(`${origin}/`)
+    await p.getByLabel('Handle').fill(handle)
+    await p.getByRole('button', { name: 'Sign in' }).click()
+    await p.locator('input[name=password]').waitFor({ timeout: 20_000 })
+    await p.locator('input[name=password]').fill('password')
+    await p.getByRole('button', { name: 'Sign in' }).click()
+    const trust = p.getByRole('checkbox', { name: /trust this app/ })
     await trust.waitFor({ timeout: 20_000 })
     await trust.check()
-    await signedIn.getByRole('button', { name: 'Authorize' }).click()
+    await p.getByRole('button', { name: 'Authorize' }).click()
+  }
+
+  await check('signing in goes through the PDS and lands on your drive', async () => {
+    await signIn(signedIn, 'alice.test')
     await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
     expect(await signedIn.getByText('@alice.test').isVisible(), 'the account is shown')
     expect(new URL(signedIn.url()).pathname === '/', `back at / (${signedIn.url()})`)
@@ -406,6 +444,112 @@ try {
     await signedIn.reload()
     await signedIn.getByLabel('Handle').waitFor({ timeout: 20_000 })
     expect(!(await signedIn.getByText('@alice.test').isVisible()), 'no account shown')
+  })
+
+  // MARK: An encrypted drive
+
+  const daves = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  currentPage = daves
+  daves.on('pageerror', (e) => console.log('  page error:', e.message))
+  /** The browser's own device record: the one that isn't the laptop's or the recovery record. */
+  const browserDevice = async () => {
+    for (let i = 0; i < 50; i++) {
+      const records = await deviceRecords(pds, dave, daveHome.space)
+      const found = Object.entries(records).find(([rkey]) => rkey !== laptop.id && rkey !== 'recovery')
+      if (found) return { id: found[0], record: found[1], publicKey: new Uint8Array(Buffer.from(found[1].publicKey.$bytes, 'base64')) }
+      await new Promise((r) => setTimeout(r, 200))
+    }
+    throw new Error("the browser's device record never appeared")
+  }
+  const shown = async (p: Page, label: string) => (await p.locator('.field', { hasText: label }).locator('.code').textContent())?.trim()
+
+  await check('an encrypted drive is locked on a new browser', async () => {
+    await signIn(daves, 'dave.test')
+    await daves.getByRole('heading', { name: 'Your drive is encrypted' }).waitFor({ timeout: 30_000 })
+    expect(await daves.getByLabel('Recovery key').isVisible(), 'the recovery key is offered')
+    await daves.screenshot({ path: join(out, 'locked.png') })
+  })
+
+  let device: Awaited<ReturnType<typeof browserDevice>> | undefined
+  await check('asking to be approved shows the request code for its key', async () => {
+    await daves.getByRole('button', { name: 'Ask to approve this browser' }).click()
+    await daves.getByRole('heading', { name: 'Waiting for approval' }).waitFor({ timeout: 20_000 })
+    device = await browserDevice()
+    expect(device.record.keyring === undefined, 'its record has no keyring yet')
+    const want = pairingCode('atdrive pairing request v3', daveHome.space, [device.publicKey])
+    const code = await shown(daves, 'Request code')
+    expect(code === want, `shows ${code}, the laptop computes ${want}`)
+    await daves.screenshot({ path: join(out, 'waiting.png') })
+  })
+
+  await check("a keyring from a device that isn't the drive's is refused", async () => {
+    // Its server, say: it can wrap a keyring for the browser's key, and make up a roster entry,
+    // but not seal one with the drive's key.
+    const rogue = newDevice('Not a device')
+    await approve(pds, dave, daveHome.space, daveHome.key!, rogue, { id: device!.id, name: 'Me', publicKey: device!.publicKey }, {
+      sealWith: new Uint8Array(32).fill(7),
+    })
+    await daves.getByRole('heading', { name: /weren't taken/ }).waitFor({ timeout: 20_000 })
+    await daves.screenshot({ path: join(out, 'refused.png') })
+  })
+
+  await check('approved by the laptop, it shows the approval code, then opens the drive', async () => {
+    await daves.getByRole('button', { name: 'Ask to approve this browser again' }).click()
+    await daves.getByRole('heading', { name: 'Waiting for approval' }).waitFor({ timeout: 20_000 })
+    await approve(pds, dave, daveHome.space, daveHome.key!, laptop, { id: device!.id, name: 'Chrome', publicKey: device!.publicKey })
+    await daves.getByRole('heading', { name: 'Approved by Laptop' }).waitFor({ timeout: 20_000 })
+    const want = pairingCode('atdrive pairing approval v3', daveHome.space, [laptop.publicKey, device!.publicKey])
+    const code = await shown(daves, 'Approval code')
+    expect(code === want, `shows ${code}, the laptop shows ${want}`)
+    await daves.screenshot({ path: join(out, 'approved.png') })
+    await daves.getByRole('button', { name: 'Codes match' }).click()
+    await daves.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+    const r = await get(daves, await downloadUrl(daves, 'diary.txt'))
+    expect(same(r.bytes, daveHome.files['diary.txt']!), 'diary.txt decrypts')
+    await daves.screenshot({ path: join(out, 'encrypted-drive.png') })
+  })
+
+  await check('its own encrypted share, mounted with its keys, decrypts', async () => {
+    await daves.getByRole('button', { name: /^Plans( |$)/ }).click()
+    await daves.getByRole('heading', { name: /Plans$/ }).waitFor({ timeout: 20_000 })
+    const r = await get(daves, await downloadUrl(daves, 'garden.txt'))
+    expect(same(r.bytes, plans.files['garden.txt']!), 'garden.txt decrypts')
+  })
+
+  await check('a reload stays unlocked', async () => {
+    await daves.reload()
+    await daves.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+  })
+
+  await check('the recovery key enrolls another browser, as the Mac does', async () => {
+    const other = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+    currentPage = other
+    await signIn(other, 'dave.test')
+    await other.getByRole('heading', { name: 'Your drive is encrypted' }).waitFor({ timeout: 30_000 })
+    const typo = (recoveryKey[0] === 'A' ? 'B' : 'A') + recoveryKey.slice(1)
+    await other.getByLabel('Recovery key').fill(typo)
+    await other.getByRole('button', { name: 'Unlock' }).click()
+    await other.getByRole('alert').filter({ hasText: 'typo' }).waitFor({ timeout: 20_000 })
+    await other.getByLabel('Recovery key').fill(recoveryKey.toLowerCase().replace(/-/g, ' '))
+    await other.getByRole('button', { name: 'Unlock' }).click()
+    await other.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+    const r = await get(other, await downloadUrl(other, 'diary.txt'))
+    expect(same(r.bytes, daveHome.files['diary.txt']!), 'diary.txt decrypts')
+    // Its record, as the drive's other devices read it: wrapped by itself, and in the roster.
+    const records = await deviceRecords(pds, dave, daveHome.space)
+    const [id, record] = Object.entries(records).find(([rkey, r]) => rkey !== laptop.id && rkey !== device!.id && rkey !== 'recovery')!
+    expect(record.keyring.sender.$bytes.replace(/=+$/, '') === record.publicKey.$bytes.replace(/=+$/, ''), 'wrapped by itself')
+    const member = await unseal(daveHome.key!, record.member, daveHome.space, 'app.atdrive.device', id)
+    expect(member.id === id && member.publicKey.$bytes.replace(/=+$/, '') === record.publicKey.$bytes.replace(/=+$/, ''), 'its membership names it')
+    await other.close()
+    currentPage = daves
+  })
+
+  await check('signing out forgets the device', async () => {
+    await daves.getByRole('button', { name: 'Sign out' }).click()
+    await daves.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    const databases = await daves.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))
+    expect(!databases.includes('atdrive-device'), `databases left: ${databases.join(', ')}`)
   })
 
   await browser.close()

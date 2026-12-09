@@ -1,18 +1,19 @@
 module Protocol exposing
-    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending
+    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..)
     , encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
     )
 
 {-| What the page and the worker say to each other. Both Elm programs import this module, so the
 two sides can't disagree about it.
 
-@docs ToWorker, FromWorker, ShareView, Source, Account, Pending
+@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking
 @docs encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
 
 -}
 
 import Codec
 import Dict
+import Drive.Device as Device exposing (Lock(..), Locked, Refusal(..))
 import Drive.Tree as Tree exposing (Tree)
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
@@ -21,6 +22,7 @@ import Json.Encode as Encode
 type ToWorker
     = OpenLink { request : Int, link : String }
     | OpenHome { request : Int }
+    | UnlockHome { request : Int, how : Unlocking }
     | PrepareFile { request : Int, file : String, from : Source }
     | Restore
     | SignIn { input : String }
@@ -38,6 +40,16 @@ type FromWorker
     | GoSignIn { url : String }
     | SignInFailed { message : String }
     | PendingShares (List Pending)
+    | HomeLocked { request : Int, locked : Locked }
+
+
+{-| What the user does about their locked drive (`Drive.Home.Action`): ask to be approved,
+take the keyring from the device whose approval code they compared, or use the recovery key.
+-}
+type Unlocking
+    = RequestApproval
+    | ConfirmApproval String
+    | UseRecoveryKey String
 
 
 {-| A share waiting for you (`Drive.Inbox.Pending`).
@@ -112,6 +124,21 @@ encodeToWorker toWorker =
         OpenHome { request } ->
             Encode.object [ ( "type", Encode.string "openHome" ), ( "request", Encode.int request ) ]
 
+        UnlockHome { request, how } ->
+            Encode.object
+                ([ ( "type", Encode.string "unlockHome" ), ( "request", Encode.int request ) ]
+                    ++ (case how of
+                            RequestApproval ->
+                                [ ( "how", Encode.string "request" ) ]
+
+                            ConfirmApproval sender ->
+                                [ ( "how", Encode.string "confirm" ), ( "sender", Encode.string sender ) ]
+
+                            UseRecoveryKey key ->
+                                [ ( "how", Encode.string "recovery" ), ( "key", Encode.string key ) ]
+                       )
+                )
+
         Restore ->
             Encode.object [ ( "type", Encode.string "restore" ) ]
 
@@ -153,6 +180,27 @@ toWorkerDecoder =
 
                     "openHome" ->
                         Decode.map (\r -> OpenHome { request = r }) (Decode.field "request" Decode.int)
+
+                    "unlockHome" ->
+                        Decode.map2 (\r h -> UnlockHome { request = r, how = h })
+                            (Decode.field "request" Decode.int)
+                            (Decode.field "how" Decode.string
+                                |> Decode.andThen
+                                    (\how ->
+                                        case how of
+                                            "request" ->
+                                                Decode.succeed RequestApproval
+
+                                            "confirm" ->
+                                                Decode.map ConfirmApproval (Decode.field "sender" Decode.string)
+
+                                            "recovery" ->
+                                                Decode.map UseRecoveryKey (Decode.field "key" Decode.string)
+
+                                            _ ->
+                                                Decode.fail ("unknown way to unlock " ++ how)
+                                    )
+                            )
 
                     "restore" ->
                         Decode.succeed Restore
@@ -226,6 +274,13 @@ encodeFromWorker fromWorker =
         SignInFailed { message } ->
             Encode.object [ ( "type", Encode.string "signInFailed" ), ( "message", Encode.string message ) ]
 
+        HomeLocked { request, locked } ->
+            Encode.object
+                [ ( "type", Encode.string "homeLocked" )
+                , ( "request", Encode.int request )
+                , ( "locked", encodeLocked locked )
+                ]
+
         PendingShares shares ->
             Encode.object
                 [ ( "type", Encode.string "pendingShares" )
@@ -291,6 +346,11 @@ fromWorkerDecoder =
 
                     "signInFailed" ->
                         Decode.map (\m -> SignInFailed { message = m }) (Decode.field "message" Decode.string)
+
+                    "homeLocked" ->
+                        Decode.map2 (\r l -> HomeLocked { request = r, locked = l })
+                            (Decode.field "request" Decode.int)
+                            (Decode.field "locked" lockedDecoder)
 
                     "pendingShares" ->
                         Decode.field "shares"
@@ -403,3 +463,76 @@ nodeDecoder =
         |> Codec.andMap (Codec.optionalField "size" Decode.int)
         |> Codec.andMap (Codec.optionalField "createdAt" Decode.string)
         |> Codec.andMap (Codec.optionalField "modifiedAt" Decode.string)
+
+
+encodeLocked : Locked -> Encode.Value
+encodeLocked locked =
+    Encode.object
+        [ ( "lock"
+          , case locked.lock of
+                NotADevice ->
+                    Encode.object [ ( "kind", Encode.string "notADevice" ) ]
+
+                Waiting { code } ->
+                    Encode.object [ ( "kind", Encode.string "waiting" ), ( "code", Encode.string code ) ]
+
+                Arrived { sender, senderName, code } ->
+                    Encode.object
+                        [ ( "kind", Encode.string "arrived" )
+                        , ( "sender", Encode.string sender )
+                        , ( "senderName", Encode.string senderName )
+                        , ( "code", Encode.string code )
+                        ]
+
+                Refused (UntrustedSender name) ->
+                    Encode.object [ ( "kind", Encode.string "untrusted" ), ( "name", Codec.encodeNullable Encode.string name ) ]
+
+                Refused MissingKnownKeys ->
+                    Encode.object [ ( "kind", Encode.string "missingKeys" ) ]
+
+                Refused RolledBack ->
+                    Encode.object [ ( "kind", Encode.string "rolledBack" ) ]
+          )
+        , ( "device", Encode.string locked.device )
+        , ( "recovery", Encode.bool locked.recovery )
+        , ( "problem", Codec.encodeNullable Encode.string locked.problem )
+        ]
+
+
+lockedDecoder : Decoder Locked
+lockedDecoder =
+    Decode.map4 Device.Locked
+        (Decode.field "lock"
+            (Decode.field "kind" Decode.string
+                |> Decode.andThen
+                    (\kind ->
+                        case kind of
+                            "notADevice" ->
+                                Decode.succeed NotADevice
+
+                            "waiting" ->
+                                Decode.map (\c -> Waiting { code = c }) (Decode.field "code" Decode.string)
+
+                            "arrived" ->
+                                Decode.map3 (\s n c -> Arrived { sender = s, senderName = n, code = c })
+                                    (Decode.field "sender" Decode.string)
+                                    (Decode.field "senderName" Decode.string)
+                                    (Decode.field "code" Decode.string)
+
+                            "untrusted" ->
+                                Decode.map (UntrustedSender >> Refused) (Codec.optionalField "name" Decode.string)
+
+                            "missingKeys" ->
+                                Decode.succeed (Refused MissingKnownKeys)
+
+                            "rolledBack" ->
+                                Decode.succeed (Refused RolledBack)
+
+                            _ ->
+                                Decode.fail ("unknown lock " ++ kind)
+                    )
+            )
+        )
+        (Decode.field "device" Decode.string)
+        (Decode.field "recovery" Decode.bool)
+        (Codec.optionalField "problem" Decode.string)

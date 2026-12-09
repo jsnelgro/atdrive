@@ -1,6 +1,6 @@
 module Drive.Records exposing
     ( Stored, Settings
-    , readSettings, readNodes, find
+    , readSettings, readNodes, readValue, find
     , settingsKey
     )
 
@@ -8,7 +8,7 @@ module Drive.Records exposing
 plain or sealed, read as `Drive.Readable` decides, opened by the crypto service.
 
 @docs Stored, Settings
-@docs readSettings, readNodes, find
+@docs readSettings, readNodes, readValue, find
 @docs settingsKey
 
 -}
@@ -137,6 +137,14 @@ readSettings keys space stored =
         |> ConcurrentTask.map (Result.map Tuple.first)
 
 
+{-| Any other record's value, plain or sealed as the keys say.
+-}
+readValue : Keys -> String -> Decoder a -> Stored -> ConcurrentTask x (Result Reason a)
+readValue keys space decoder stored =
+    readPayload keys space decoder stored
+        |> ConcurrentTask.map (Result.map Tuple.first)
+
+
 
 -- NODES
 
@@ -244,6 +252,7 @@ toNode id ( payload, blobs ) =
                             Maybe.map
                                 (\m ->
                                     { space = m.space
+                                    , keyring = Maybe.withDefault [] m.keyring
                                     , linkKey = m.linkKey
                                     , encrypted = m.encrypted == Just True || m.linkKey /= Nothing || m.keyring /= Nothing
                                     }

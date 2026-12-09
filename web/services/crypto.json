@@ -4,20 +4,27 @@
   "definitions": {
     "KeyringInfo": {
       "description": "A keyring the service holds: its handle, and each key's ID and fingerprint, oldest first.",
-      "properties": {
-        "keyring": { "type": "string" },
-        "keys": { "elements": { "ref": "KeyInfo" } }
-      }
+      "properties": { "keyring": { "type": "string" }, "keys": { "elements": { "ref": "KeyInfo" } } }
     },
-    "KeyInfo": {
-      "properties": { "id": { "type": "string" }, "fingerprint": { "type": "string" } }
-    },
+    "KeyInfo": { "properties": { "id": { "type": "string" }, "fingerprint": { "type": "string" } } },
     "SealedValue": {
       "description": "A record's `sealed` field: the key it names, and the base64 of nonce, ciphertext and tag.",
       "properties": { "keyID": { "type": "string" }, "sealed": { "type": "string" } }
     },
     "UnsealError": { "enum": ["unknownKey", "authenticationFailed", "malformed"] },
-    "KeyError": { "enum": ["wrongKey", "invalidKey"] }
+    "KeyError": { "enum": ["wrongKey", "invalidKey"] },
+    "Wrapped": {
+      "description": "A keyring wrapped for a device (`device.keyring`): the sender's public key, HPKE's encapsulated key and the ciphertext, each base64.",
+      "properties": {
+        "sender": { "type": "string" },
+        "encapsulatedKey": { "type": "string" },
+        "ciphertext": { "type": "string" }
+      }
+    },
+    "RecoveryError": {
+      "description": "`notARecoveryKey`: not 56 letters and digits; `typo`: its checksum doesn't match; `notThisDrive`: a recovery key, but not the one this drive's keyring is wrapped with.",
+      "enum": ["notARecoveryKey", "typo", "notThisDrive"]
+    }
   },
   "functions": {
     "openLinkKeyring": {
@@ -56,6 +63,35 @@
       "description": "Drops a keyring.",
       "args": { "properties": { "keyring": { "type": "string" } } },
       "returns": { "type": "unit" }
+    },
+    "unwrapKeyring": {
+      "description": "Unwraps a keyring wrapped for this browser (as a device of `did`'s drive at `space`), with its private key. `wrongKey` if it isn't for this device or space, was changed, or wasn't wrapped by `sender`. Whether to trust the sender is Elm's call (`Drive.Keys`).",
+      "args": {
+        "properties": {
+          "did": { "type": "string" },
+          "space": { "type": "string" },
+          "wrapped": { "ref": "Wrapped" }
+        }
+      },
+      "returns": { "ref": "KeyringInfo" },
+      "errors": { "ref": "KeyError" }
+    },
+    "openRecovery": {
+      "description": "The keyring in the drive's `recovery` record (its `recoveryKeyring.sealed`, base64), with the recovery key as typed. Kept so this browser can be enrolled with it (`device:enroll`).",
+      "args": {
+        "properties": {
+          "space": { "type": "string" },
+          "recoveryKey": { "type": "string" },
+          "wrapped": { "type": "string" }
+        }
+      },
+      "returns": { "ref": "KeyringInfo" },
+      "errors": { "ref": "RecoveryError" }
+    },
+    "fingerprints": {
+      "description": "The fingerprints of a held keyring's keys (what a device remembers of keys it accepted).",
+      "args": { "properties": { "keyring": { "type": "string" } } },
+      "returns": { "elements": { "type": "string" } }
     }
   }
 }

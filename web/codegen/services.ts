@@ -120,7 +120,7 @@ function elmRecordEncoder(fields: Field[], value: string, extra: string[] = []) 
   const opt = optional.map((f) => `Codec.optionalPair "${f.name}" ${paren(elmEncoder(f.type))} ${value}.${f.name}`)
   const list = '[ ' + req.join('\n        , ') + (req.length ? '\n        ' : '') + ']'
   if (opt.length === 0) return `Encode.object\n        ${list}`
-  return `Encode.object\n        (${list}\n            ++ List.filterMap identity\n                [ ${opt.join('\n                , ')}\n                ]\n        )`
+  return `Encode.object\n        (${list}\n            ++ List.filterMap Basics.identity\n                [ ${opt.join('\n                , ')}\n                ]\n        )`
 }
 
 const lambda = (fields: Field[]) =>
@@ -242,6 +242,21 @@ ${fname} args =
 export function elmModule(service: Service): string {
   const name = `Service.${pascal(service.service)}`
   const named = namedTypes(service)
+  // Elm constructors share one namespace per module: two types can't both have `Malformed`.
+  const constructors = new Map<string, string>()
+  for (const n of named) {
+    const ctors =
+      'enum' in n.type
+        ? n.type.enum
+        : 'discriminator' in n.type
+          ? Object.keys(n.type.mapping)
+          : []
+    for (const c of ctors.map(pascal)) {
+      const other = constructors.get(c)
+      if (other) throw new Error(`${service.service}: ${n.name} and ${other} both have the case ${c}; rename one`)
+      constructors.set(c, n.name)
+    }
+  }
   const exposing = [
     ...named.flatMap((n) => [
       'enum' in n.type || 'discriminator' in n.type ? `${n.name}(..)` : n.name,

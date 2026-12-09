@@ -42,12 +42,14 @@ type alias Node =
     }
 
 
-{-| Where a mount's contents are: another space (`MountInfo` in the Swift client). `linkKey`: an
-encrypted share opened from its link. `encrypted`: it was encrypted when mounted, so it can't
+{-| Where a mount's contents are: another space (`MountInfo` in the Swift client). `keyring`: an
+encrypted share of the drive's owner, its raw keys (only ever in an encrypted drive). `linkKey`:
+an encrypted share opened from its link. `encrypted`: it was encrypted when mounted, so it can't
 become plain.
 -}
 type alias MountInfo =
     { space : String
+    , keyring : List String
     , linkKey : Maybe String
     , encrypted : Bool
     }

@@ -131,3 +131,15 @@ a.subtle:hover { color: var(--ink); }
 .pending a.name { color: var(--ink); text-decoration: none; font-weight: 500; }
 .pending a.name:hover { text-decoration: underline; }
 .pending .date { text-align: right; font-size: 0.85rem; }
+.lock { max-width: 640px; margin: 8vh auto 0; display: flex; flex-direction: column; gap: 14px; }
+.lock h1 { margin: 0; font-size: 1.3rem; }
+.lock .field { display: flex; flex-direction: column; gap: 4px; }
+.lock .label, .lock label { color: var(--muted); font-size: 0.8rem; }
+.lock .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.5rem; letter-spacing: 0.06em; font-variant-numeric: tabular-nums; }
+.lock .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.lock .waiting { display: flex; }
+.lock > button { align-self: flex-start; }
+.lock .recovery { flex-wrap: wrap; align-items: center; border-top: 1px solid var(--line); padding-top: 14px; margin-top: 4px; }
+.lock .recovery label { flex-basis: 100%; }
+.lock .recovery input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.lock .problem { margin: 0; }

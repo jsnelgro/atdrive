@@ -1,6 +1,6 @@
 module Drive.Home exposing
-    ( Home, Source, Problem(..)
-    , open, source, describe, mountedSpaces
+    ( Home, Source, Problem(..), Action(..)
+    , open, act, source, describe, mountedSpaces
     , homeSpace
     )
 
@@ -9,22 +9,27 @@ drive (the personal space `at://<did>/space/app.atdrive.drive/default`), with th
 in it (shares yours and other people's) as folders.
 
 A mount's nodes are `<mount>/<rkey>` (`NodeID`). A mount that can't be read is held (its folder
-says why), never taken for empty. Read-only here: a plain home drive, read through the account's
-own PDS; mounts through it too when they're the account's own, or with a credential when they're
-someone else's (a member's, traded for a delegation token).
+says why), never taken for empty. Read-only here: the home drive is read through the account's
+own PDS, and if it's encrypted, with the keys wrapped for this browser as one of its devices
+(`Drive.Device`); mounts through it too when they're the account's own, or with a credential
+when they're someone else's (a member's, traded for a delegation token).
 
-@docs Home, Source, Problem
-@docs open, source, describe, mountedSpaces
+@docs Home, Source, Problem, Action
+@docs open, act, source, describe, mountedSpaces
 @docs homeSpace
 
 -}
 
 import ConcurrentTask exposing (ConcurrentTask)
 import Dict exposing (Dict)
+import Drive.Device as Device
+import Drive.Keys as Keys
+import Drive.Readable exposing (Keys)
 import Drive.Records as Records
 import Drive.Share as Share
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
 import Json.Decode as Decode
+import Service.Device
 import Service.Identity as Identity
 import Service.Space as Space
 
@@ -33,6 +38,7 @@ type alias Home =
     { did : String
     , handle : Maybe String
     , pds : String
+    , encrypted : Bool
     , declined : List String
     , tree : Tree
     , held : Dict String String
@@ -52,7 +58,7 @@ type alias Source =
 type Problem
     = OwnerUnknown Identity.Error
     | Unreadable Space.Error
-    | Encrypted
+    | Locked Device.Locked
     | Broken Share.Problem
 
 
@@ -61,28 +67,35 @@ homeSpace did =
     "at://" ++ did ++ "/space/app.atdrive.drive/default"
 
 
+{-| The account's own repo in its home drive, through its PDS; `Nothing` if it has none yet
+(it's made by the first upload).
+-}
+readHome : String -> ConcurrentTask Space.Error ( String, Maybe (List Records.Stored) )
+readHome did =
+    Space.openOwn { space = homeSpace did }
+        |> ConcurrentTask.andThen
+            (\own ->
+                Space.readRepo { session = own.session, repo = did, kemKey = Nothing }
+                    |> ConcurrentTask.map (\repo -> ( own.session, Just repo.records ))
+                    |> ConcurrentTask.onError
+                        (\error ->
+                            case error of
+                                Space.NotShared ->
+                                    ConcurrentTask.succeed ( own.session, Nothing )
+
+                                _ ->
+                                    ConcurrentTask.fail error
+                        )
+            )
+
+
 open : String -> ConcurrentTask Problem Home
 open did =
     Identity.resolveDid { did = did }
         |> ConcurrentTask.mapError OwnerUnknown
         |> ConcurrentTask.andThen
             (\me ->
-                Space.openOwn { space = homeSpace did }
-                    |> ConcurrentTask.andThen
-                        (\own ->
-                            Space.readRepo { session = own.session, repo = did, kemKey = Nothing }
-                                |> ConcurrentTask.map (\repo -> ( own.session, Just repo.records ))
-                                |> ConcurrentTask.onError
-                                    (\error ->
-                                        case error of
-                                            Space.NotShared ->
-                                                -- No home drive yet (it's made by the first upload).
-                                                ConcurrentTask.succeed ( own.session, Nothing )
-
-                                            _ ->
-                                                ConcurrentTask.fail error
-                                    )
-                        )
+                readHome did
                     |> ConcurrentTask.mapError Unreadable
                     |> ConcurrentTask.andThen
                         (\( session, records ) ->
@@ -92,6 +105,7 @@ open did =
                                         { did = did
                                         , handle = verifiedHandle me
                                         , pds = me.pds
+                                        , encrypted = False
                                         , declined = []
                                         , tree = Tree.fromNodes [] []
                                         , held = Dict.empty
@@ -100,15 +114,133 @@ open did =
                                         }
 
                                 Just stored ->
-                                    if isSealed stored then
-                                        -- Read with the drive's keys, as a device of it: #102.
-                                        ConcurrentTask.fail Encrypted
+                                    readDrive did stored
+                                        |> ConcurrentTask.andThen
+                                            (\opened ->
+                                                ConcurrentTask.map2
+                                                    (\declined home -> { home | declined = declined, encrypted = opened.keys.encrypted })
+                                                    (declinedShares opened.keys (homeSpace did) stored)
+                                                    (withMounts did me session opened.tree)
+                                            )
+                        )
+            )
 
-                                    else
-                                        Share.readSpace { space = homeSpace did, linkKey = Nothing, mustBeEncrypted = False } stored
-                                            |> ConcurrentTask.mapError Broken
-                                            |> ConcurrentTask.andThen (\opened -> withMounts did me session opened.tree)
-                                            |> ConcurrentTask.map (\home -> { home | declined = declinedShares stored })
+
+{-| The home drive's records, read: plain, or with the keys this browser holds as a device.
+-}
+readDrive : String -> List Records.Stored -> ConcurrentTask Problem Share.Opened
+readDrive did stored =
+    let
+        space =
+            homeSpace did
+    in
+    case Records.find "app.atdrive.settings" Records.settingsKey stored of
+        Nothing ->
+            ConcurrentTask.fail (Broken Share.NoSettings)
+
+        Just settingsRecord ->
+            if isSealed settingsRecord then
+                Device.unlock { did = did, space = space } settingsRecord stored
+                    |> ConcurrentTask.mapError Locked
+                    |> ConcurrentTask.andThen (\keys -> Share.withSettings keys space settingsRecord stored |> ConcurrentTask.mapError Broken)
+
+            else
+                Share.readSpace { space = space, keyring = [], linkKey = Nothing, mustBeEncrypted = False } stored
+                    |> ConcurrentTask.mapError Broken
+                    |> ConcurrentTask.andThen (\opened -> stillPlain did opened.keys |> ConcurrentTask.map (\_ -> opened))
+
+
+{-| A drive this browser held the keys of, now plain: believed only if its settings publish
+those keys (`retiredKeys`), which its devices do when they turn encryption off, and its server,
+which never had them, can't. Then what this browser trusted there is forgotten.
+-}
+stillPlain : String -> Keys -> ConcurrentTask Problem ()
+stillPlain did keys =
+    let
+        space =
+            homeSpace did
+    in
+    Service.Device.trust { did = did, space = space }
+        |> ConcurrentTask.andThen
+            (\trust ->
+                case trust of
+                    Just { knownKeys } ->
+                        if List.isEmpty knownKeys then
+                            ConcurrentTask.succeed ()
+
+                        else
+                            Device.retiredFingerprints keys
+                                |> ConcurrentTask.andThen
+                                    (\published ->
+                                        if List.all (\k -> List.member k published) knownKeys then
+                                            Service.Device.saveTrust { did = did, space = space, trust = Keys.empty }
+
+                                        else
+                                            ConcurrentTask.fail (Broken Share.Downgraded)
+                                    )
+
+                    Nothing ->
+                        ConcurrentTask.succeed ()
+            )
+
+
+{-| What the user does about a locked drive.
+-}
+type Action
+    = RequestApproval
+    | ConfirmApproval String
+    | UseRecoveryKey String
+
+
+{-| Does it, then opens the drive again. If it failed, the drive is still locked, and the lock
+says why (`problem`).
+-}
+act : String -> Action -> ConcurrentTask Problem Home
+act did action =
+    let
+        space =
+            homeSpace did
+
+        doing =
+            case action of
+                RequestApproval ->
+                    Device.request { did = did, space = space }
+
+                ConfirmApproval sender ->
+                    Device.confirm { did = did, space = space, sender = sender }
+
+                UseRecoveryKey key ->
+                    readHome did
+                        |> ConcurrentTask.mapError (\_ -> "Couldn't read your drive.")
+                        |> ConcurrentTask.andThen
+                            (\( _, records ) ->
+                                case records of
+                                    Just stored ->
+                                        case Records.find "app.atdrive.settings" Records.settingsKey stored of
+                                            Just settingsRecord ->
+                                                Device.recover { did = did, space = space, recoveryKey = key } settingsRecord stored
+
+                                            Nothing ->
+                                                ConcurrentTask.fail "Your drive has no settings."
+
+                                    Nothing ->
+                                        ConcurrentTask.fail "You have no drive yet."
+                            )
+    in
+    doing
+        |> ConcurrentTask.map (\_ -> Nothing)
+        |> ConcurrentTask.onError (Just >> ConcurrentTask.succeed)
+        |> ConcurrentTask.andThen
+            (\failed ->
+                open did
+                    |> ConcurrentTask.mapError
+                        (\problem ->
+                            case problem of
+                                Locked locked ->
+                                    Locked { locked | problem = failed }
+
+                                _ ->
+                                    problem
                         )
             )
 
@@ -124,11 +256,9 @@ verifiedHandle identity =
 
 {-| Whether the drive's settings are sealed: an encrypted drive.
 -}
-isSealed : List Records.Stored -> Bool
-isSealed records =
-    records
-        |> List.filter (\r -> r.collection == "app.atdrive.settings" && r.rkey == "self")
-        |> List.any (\r -> Decode.decodeValue (Decode.field "sealed" Decode.value) r.value |> Result.toMaybe |> (/=) Nothing)
+isSealed : Records.Stored -> Bool
+isSealed settingsRecord =
+    Decode.decodeValue (Decode.field "sealed" Decode.value) settingsRecord.value |> Result.toMaybe |> (/=) Nothing
 
 
 type alias Mounted =
@@ -175,6 +305,7 @@ withMounts did me session home =
                 { did = did
                 , handle = verifiedHandle me
                 , pds = me.pds
+                , encrypted = False
                 , declined = []
                 , tree = Tree.fromNodes (Dict.values home.nodes ++ joined) home.unreadable
                 , held =
@@ -225,7 +356,7 @@ openMount did info =
                 |> ConcurrentTask.andThen
                     (\repo ->
                         Share.readSpace
-                            { space = info.space, linkKey = info.linkKey, mustBeEncrypted = info.encrypted }
+                            { space = info.space, keyring = info.keyring, linkKey = info.linkKey, mustBeEncrypted = info.encrypted }
                             repo.records
                     )
                 |> ConcurrentTask.map (\opened -> ( { session = session, repo = owner }, Dict.values opened.tree.nodes ))
@@ -256,12 +387,14 @@ openMount did info =
         |> ConcurrentTask.onError (\problem -> ConcurrentTask.succeed (Err (Share.describe problem).detail))
 
 
-{-| The shares this account declined (`app.atdrive.declined`, plain in a plain drive).
+{-| The shares this account declined (`app.atdrive.declined`, sealed in an encrypted drive).
 -}
-declinedShares : List Records.Stored -> List String
-declinedShares =
+declinedShares : Keys -> String -> List Records.Stored -> ConcurrentTask x (List String)
+declinedShares keys space =
     List.filter (\r -> r.collection == "app.atdrive.declined")
-        >> List.filterMap (.value >> Decode.decodeValue (Decode.field "space" Decode.string) >> Result.toMaybe)
+        >> List.map (Records.readValue keys space (Decode.field "space" Decode.string))
+        >> ConcurrentTask.batch
+        >> ConcurrentTask.map (List.filterMap Result.toMaybe)
 
 
 {-| The spaces mounted anywhere in the drive.
@@ -292,9 +425,9 @@ describe problem =
         Unreadable error ->
             Share.describe (Share.SpaceProblem error)
 
-        Encrypted ->
+        Locked _ ->
             { title = "Your drive is encrypted"
-            , detail = "This browser isn't one of its devices, so it can't read it. Approving a browser as a device isn't available yet."
+            , detail = "This browser isn't one of its devices yet."
             }
 
         Broken error ->

@@ -1,0 +1,81 @@
+{
+  "service": "device",
+  "description": "This browser as a device of an encrypted drive (docs/FORMAT.md, \"Device keys and the keyring\"): its X25519 key pair (the private key non-extractable, in IndexedDB), its device record, and what it trusts. Kept per account; signing out deletes it.",
+  "definitions": {
+    "Identity": {
+      "description": "This browser's device: its ID (a TID, its record's key), public key (base64) and name.",
+      "properties": {
+        "id": { "type": "string" },
+        "publicKey": { "type": "string" },
+        "name": { "type": "string" }
+      }
+    },
+    "Trust": {
+      "description": "What this device accepted of a drive's keys (`DeviceTrust`): the device that approved it (its public key, base64), the fingerprints of every key it accepted, and the newest settings generation it read.",
+      "properties": { "knownKeys": { "elements": { "type": "string" } } },
+      "optionalProperties": {
+        "approver": { "type": "string" },
+        "settingsGeneration": { "type": "int" }
+      }
+    },
+    "Codes": {
+      "properties": { "request": { "type": "string" } },
+      "optionalProperties": { "approval": { "type": "string" } }
+    },
+    "Error": {
+      "discriminator": "kind",
+      "mapping": {
+        "notAllowed": { "properties": { "message": { "type": "string" } } },
+        "failed": { "properties": { "message": { "type": "string" } } }
+      }
+    }
+  },
+  "functions": {
+    "identity": {
+      "description": "This browser's device for `did`'s drives, made the first time.",
+      "args": { "properties": { "did": { "type": "string" } } },
+      "returns": { "ref": "Identity" }
+    },
+    "trust": {
+      "description": "What this device trusts in the drive at `space`; nothing yet if it never accepted a keyring there.",
+      "args": { "properties": { "did": { "type": "string" }, "space": { "type": "string" } } },
+      "returns": { "ref": "Trust", "nullable": true }
+    },
+    "saveTrust": {
+      "args": {
+        "properties": {
+          "did": { "type": "string" },
+          "space": { "type": "string" },
+          "trust": { "ref": "Trust" }
+        }
+      },
+      "returns": { "type": "unit" }
+    },
+    "codes": {
+      "description": "The request code for this device's key, and the approval code if `approver` (a public key, base64) is given.",
+      "args": {
+        "properties": { "space": { "type": "string" }, "device": { "type": "string" } },
+        "optionalProperties": { "approver": { "type": "string" } }
+      },
+      "returns": { "ref": "Codes" }
+    },
+    "request": {
+      "description": "Asks to be approved: writes this device's record (its name and public key, no keyring) in the drive. `notAllowed`: the session can't write device records (signed in before it asked to).",
+      "args": { "properties": { "did": { "type": "string" }, "space": { "type": "string" } } },
+      "returns": { "type": "unit" },
+      "errors": { "ref": "Error" }
+    },
+    "enroll": {
+      "description": "Makes this browser a device with a keyring opened with the recovery key (`crypto:openRecovery`): writes its record with the keyring wrapped by itself, and its membership sealed with the current key.",
+      "args": {
+        "properties": {
+          "did": { "type": "string" },
+          "space": { "type": "string" },
+          "keyring": { "type": "string" }
+        }
+      },
+      "returns": { "type": "unit" },
+      "errors": { "ref": "Error" }
+    }
+  }
+}

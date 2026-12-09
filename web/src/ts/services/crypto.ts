@@ -3,9 +3,22 @@
 
 import type { Handlers } from '../../../generated/ts/services.ts'
 import { buffer, concat, fromBase64, randomId, toHex, utf8 } from '../util/bytes.ts'
+import { parseRecoveryKey, RecoveryKeyError } from '../util/codes.ts'
+import { openAuth } from '../util/hpke.ts'
+import { deviceKey } from './device.ts'
 
 type DriveKey = { id: string; fingerprint: string; sealing: CryptoKey }
 const keyrings = new Map<string, DriveKey[]>()
+/** The raw keys of keyrings opened with the recovery key, kept only to wrap them for this
+ * browser when it enrolls (`device:enroll`), then dropped. */
+const raws = new Map<string, Uint8Array>()
+
+/** A keyring's raw keys, if it's one kept for enrolling (and forgets them). */
+export function takeRaw(handle: string): Uint8Array | undefined {
+  const raw = raws.get(handle)
+  raws.delete(handle)
+  return raw
+}
 
 const hkdfParams = (info: string): HkdfParams => ({
   name: 'HKDF',
@@ -39,14 +52,20 @@ export async function driveKey(raw: Uint8Array): Promise<DriveKey> {
   return { id: toHex(id), fingerprint: toHex(fingerprint), sealing }
 }
 
+/** A drive key's ID, from its raw bytes. */
+export async function keyIDOf(raw: Uint8Array): Promise<string> {
+  return (await driveKey(raw)).id
+}
+
 /** A keyring's raw form: its keys concatenated, oldest first. Duplicates (by ID) are dropped. */
-export async function keyring(raw: Uint8Array): Promise<DriveKey[]> {
+export async function keyring(raw: Uint8Array, keep?: (copy: Uint8Array) => void): Promise<DriveKey[]> {
   if (raw.length === 0 || raw.length % 32 !== 0) throw new Error('a keyring is a whole number of 32-byte keys')
   const keys: DriveKey[] = []
   for (let i = 0; i < raw.length; i += 32) {
     const key = await driveKey(raw.subarray(i, i + 32))
     if (!keys.some((k) => k.id === key.id)) keys.push(key)
   }
+  keep?.(raw.slice())
   raw.fill(0)
   return keys
 }
@@ -85,8 +104,59 @@ export async function decryptChunk(id: Uint8Array, ciphertext: Uint8Array): Prom
 
 export const cryptoHandlers: Pick<
   Handlers,
-  'crypto:openLinkKeyring' | 'crypto:importKeys' | 'crypto:unseal' | 'crypto:forget'
+  | 'crypto:openLinkKeyring'
+  | 'crypto:importKeys'
+  | 'crypto:unseal'
+  | 'crypto:forget'
+  | 'crypto:unwrapKeyring'
+  | 'crypto:openRecovery'
+  | 'crypto:fingerprints'
 > = {
+  'crypto:fingerprints': ({ keyring: handle }) => (keyrings.get(handle) ?? []).map((k) => k.fingerprint),
+
+  'crypto:unwrapKeyring': async ({ did, space, wrapped }) => {
+    const device = await deviceKey(did)
+    if (!device) return { error: 'wrongKey' }
+    let raw: Uint8Array
+    try {
+      raw = await openAuth(
+        device.privateKey,
+        device.publicKey,
+        {
+          sender: fromBase64(wrapped.sender),
+          encapsulatedKey: fromBase64(wrapped.encapsulatedKey),
+          ciphertext: fromBase64(wrapped.ciphertext),
+        },
+        keyringInfo(space),
+      )
+    } catch {
+      return { error: 'wrongKey' }
+    }
+    try {
+      return hold(await keyring(raw))
+    } catch {
+      return { error: 'invalidKey' }
+    }
+  },
+
+  'crypto:openRecovery': async ({ space, recoveryKey, wrapped }) => {
+    let raw: Uint8Array
+    try {
+      const key = await aesKey(await parseRecoveryKey(recoveryKey), 'atdrive recovery wrap v1')
+      raw = await open(key, fromBase64(wrapped), keyringInfo(space))
+    } catch (e) {
+      return { error: e instanceof RecoveryKeyError ? (e.kind === 'typo' ? 'typo' : 'notARecoveryKey') : 'notThisDrive' }
+    }
+    try {
+      let kept: Uint8Array | undefined
+      const held = hold(await keyring(raw, (copy) => (kept = copy)))
+      raws.set(held.keyring, kept!)
+      return held
+    } catch {
+      return { error: 'notThisDrive' }
+    }
+  },
+
   'crypto:openLinkKeyring': async ({ space, linkKey, wrapped }) => {
     let raw: Uint8Array
     try {
@@ -132,5 +202,7 @@ export const cryptoHandlers: Pick<
 
   'crypto:forget': ({ keyring: handle }) => {
     keyrings.delete(handle)
+    raws.get(handle)?.fill(0)
+    raws.delete(handle)
   },
 }

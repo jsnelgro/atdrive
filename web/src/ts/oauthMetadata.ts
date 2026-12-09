@@ -4,8 +4,10 @@
 // Shared by the build and the worker, so the two can't disagree.
 
 /** What the web client asks for: reading spaces, any type, anyone's (your drive, what's shared
- * with you, your inbox). It doesn't write yet (#106), so it asks for nothing more. */
-export const scope = 'atproto space:*?authority=*&action=read'
+ * with you, your inbox); and writing one kind of record, in your own drives only (`self`, the
+ * default authority): `app.atdrive.device`, this browser's record in an encrypted drive (asking to
+ * be approved, or enrolling with the recovery key). It writes nothing else yet (#106). */
+export const scope = 'atproto space:*?authority=*&action=read space:app.atdrive.drive?collection=app.atdrive.device&action=create&action=update'
 
 export const callbackPath = '/oauth/callback'
 

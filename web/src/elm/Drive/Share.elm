@@ -1,6 +1,6 @@
 module Drive.Share exposing
     ( Share, Owner, Problem(..), Opened
-    , open, readSpace, describe
+    , open, readSpace, withSettings, describe
     )
 
 {-| Opening a link to a share, as `JoinedDrive.open` does in the Swift client: who owns it, its
@@ -8,7 +8,7 @@ name and mode, and everything in it, read with the link's key if it's encrypted.
 public link (`publicRead`) needs no account.
 
 @docs Share, Owner, Problem, Opened
-@docs open, readSpace, describe
+@docs open, readSpace, withSettings, describe
 
 -}
 
@@ -52,6 +52,7 @@ type Problem
     | LinkKeyMissing
     | Downgraded
     | WrongLinkKey
+    | KeysInvalid
     | SettingsUnreadable Reason
 
 
@@ -84,6 +85,7 @@ open delegated link =
                                     (\( session, records ) ->
                                         readSpace
                                             { space = Link.spaceUri link.space
+                                            , keyring = []
                                             , linkKey = link.key
                                             , mustBeEncrypted = link.key /= Nothing
                                             }
@@ -122,12 +124,13 @@ type alias Opened =
 
 
 {-| Reads a space's records as a drive: the settings say its mode (sealed: encrypted), a link
-key opens an encrypted one, and the nodes are read as the settings say. `mustBeEncrypted`: it
+key or a keyring (raw keys, a mount's in an encrypted drive) opens an encrypted one, and the
+nodes are read as the settings say. `mustBeEncrypted`: it
 was encrypted when its link was made or it was mounted, so plain settings are the PDS's doing
 (`SharingError.downgraded`).
 -}
-readSpace : { space : String, linkKey : Maybe String, mustBeEncrypted : Bool } -> List Stored -> ConcurrentTask Problem Opened
-readSpace { space, linkKey, mustBeEncrypted } records =
+readSpace : { space : String, keyring : List String, linkKey : Maybe String, mustBeEncrypted : Bool } -> List Stored -> ConcurrentTask Problem Opened
+readSpace { space, keyring, linkKey, mustBeEncrypted } records =
     case Records.find "app.atdrive.settings" Records.settingsKey records of
         Nothing ->
             -- No settings: not a drive this can read (the PDS answers the same for a space that
@@ -141,40 +144,48 @@ readSpace { space, linkKey, mustBeEncrypted } records =
                         |> Result.toMaybe
                         |> (/=) Nothing
             in
-            case ( sealed, linkKey ) of
-                ( False, _ ) ->
-                    if mustBeEncrypted then
-                        ConcurrentTask.fail Downgraded
+            if sealed && not (List.isEmpty keyring) then
+                Crypto.importKeys { keys = keyring }
+                    |> ConcurrentTask.mapError (\_ -> KeysInvalid)
+                    |> ConcurrentTask.andThen (\imported -> withSettings (encryptedWith imported) space settingsRecord records)
 
-                    else
-                        withSettings Readable.plainDrive space settingsRecord records
+            else if sealed then
+                withLinkKey space linkKey settingsRecord records
 
-                ( True, Nothing ) ->
-                    ConcurrentTask.fail LinkKeyMissing
+            else if mustBeEncrypted then
+                ConcurrentTask.fail Downgraded
 
-                ( True, Just key ) ->
-                    case Records.find "app.atdrive.link" "self" records |> Maybe.map (.value >> Decode.decodeValue Lexicon.Link.linkDecoder) of
-                        Just (Ok linkRecord) ->
-                            Crypto.openLinkKeyring { space = space, linkKey = key, wrapped = linkRecord.keyring }
-                                |> ConcurrentTask.mapError (\_ -> WrongLinkKey)
-                                |> ConcurrentTask.andThen
-                                    (\keyring ->
-                                        withSettings
-                                            { encrypted = True
-                                            , keyring = Just { handle = keyring.keyring, ids = List.map .id keyring.keys }
-                                            , retired = Nothing
-                                            , former = []
-                                            , converting = False
-                                            , rotating = False
-                                            }
-                                            space
-                                            settingsRecord
-                                            records
-                                    )
+            else
+                withSettings Readable.plainDrive space settingsRecord records
 
-                        _ ->
-                            -- The link was turned off (its record deleted), or never was on.
-                            ConcurrentTask.fail WrongLinkKey
+
+withLinkKey : String -> Maybe String -> Stored -> List Stored -> ConcurrentTask Problem Opened
+withLinkKey space linkKey settingsRecord records =
+    case linkKey of
+        Nothing ->
+            ConcurrentTask.fail LinkKeyMissing
+
+        Just key ->
+            case Records.find "app.atdrive.link" "self" records |> Maybe.map (.value >> Decode.decodeValue Lexicon.Link.linkDecoder) of
+                Just (Ok linkRecord) ->
+                    Crypto.openLinkKeyring { space = space, linkKey = key, wrapped = linkRecord.keyring }
+                        |> ConcurrentTask.mapError (\_ -> WrongLinkKey)
+                        |> ConcurrentTask.andThen (\keyring -> withSettings (encryptedWith keyring) space settingsRecord records)
+
+                _ ->
+                    -- The link was turned off (its record deleted), or never was on.
+                    ConcurrentTask.fail WrongLinkKey
+
+
+encryptedWith : Crypto.KeyringInfo -> Keys
+encryptedWith keyring =
+    { encrypted = True
+    , keyring = Just { handle = keyring.keyring, ids = List.map .id keyring.keys }
+    , retired = Nothing
+    , former = []
+    , converting = False
+    , rotating = False
+    }
 
 
 {-| Reads the settings with the keys so far, completes the keys from them (retired and former
@@ -273,6 +284,11 @@ describe problem =
         WrongLinkKey ->
             { title = "This link no longer opens the share"
             , detail = "Its owner may have turned the link off, or the key in the link is wrong."
+            }
+
+        KeysInvalid ->
+            { title = "The keys kept for this share don't open it"
+            , detail = "Your drive keeps this share's keys, and they aren't keys."
             }
 
         SettingsUnreadable reason ->

@@ -101,6 +101,15 @@ pairs = sorted([("did:plc:alice", newdev), ("did:plc:bob", approver)])
 print("verification", code(b"atdrive sharing key verification v2", [d.encode() for d, _ in pairs], [k for _, k in pairs], 40))
 
 out.update(devicePrivateKey=b64(b(range(64,96))))
+
+# the recovery key as it's written: Crockford base32 of the key and a 3-byte checksum, in
+# groups of 4
+def crockford(data):
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    bits = "".join(f"{x:08b}" for x in data)
+    return "".join(alphabet[int(bits[i:i+5], 2)] for i in range(0, len(bits), 5))
+text = crockford(recovery + hashlib.sha256(b"atdrive recovery key checksum v1" + recovery).digest()[:3])
+print("recoveryKeyText", "-".join(text[i:i+4] for i in range(0, len(text), 4)))
 if "--json" in sys.argv:
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crypto_vectors.json")
     with open(path, "w") as f:

@@ -7,6 +7,7 @@ port module Main exposing (main)
 import Browser
 import Browser.Navigation as Nav
 import Dict exposing (Dict)
+import Drive.Device as Device exposing (Lock(..), Refusal(..))
 import Drive.Sort as Sort exposing (Sort)
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
 import Html exposing (Html, a, button, div, footer, form, h1, h2, header, iframe, img, input, label, li, main_, nav, ol, p, section, span, text, ul)
@@ -17,7 +18,7 @@ import Json.Decode as Decode
 import Link
 import MarkdownView
 import Mime
-import Protocol exposing (Account, FromWorker(..), Pending, ShareView, Source(..), ToWorker(..))
+import Protocol exposing (Account, FromWorker(..), Pending, ShareView, Source(..), ToWorker(..), Unlocking(..))
 import Task
 import Time
 import Timestamp
@@ -76,7 +77,20 @@ type Page
     | SigningIn
     | Opening { request : Int, link : String, source : Source }
     | Failed { title : String, detail : String }
+    | Locked LockScreen
     | Viewing Viewer
+
+
+{-| The account's drive is encrypted, and this browser can't read it yet (`Drive.Device`).
+`request`: what the worker is doing about it (unlocking, or checking for an approval), if
+anything; `busy` if the person is waiting on it.
+-}
+type alias LockScreen =
+    { request : Int
+    , busy : Bool
+    , locked : Device.Locked
+    , recoveryKey : String
+    }
 
 
 {-| The start page, signed out: signing in, or opening a link.
@@ -129,6 +143,9 @@ type Msg
     | SortBy Sort.Key
     | RenderMarkdown Bool
     | GotMarkdown String (Result Http.Error String)
+    | Unlock Unlocking
+    | TypedRecoveryKey String
+    | CheckApproval
 
 
 main : Program Flags Model Msg
@@ -137,10 +154,26 @@ main =
         { init = init
         , update = update
         , view = view
-        , subscriptions = \_ -> fromWorker FromWorker
+        , subscriptions = subscriptions
         , onUrlRequest = UrlRequested
         , onUrlChange = UrlChanged
         }
+
+
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    case model.page of
+        Locked { busy, locked } ->
+            case ( busy, locked.lock ) of
+                ( False, Waiting _ ) ->
+                    -- Until one of the drive's devices approves this browser.
+                    Sub.batch [ fromWorker FromWorker, Time.every 5000 (\_ -> CheckApproval) ]
+
+                _ ->
+                    fromWorker FromWorker
+
+        _ ->
+            fromWorker FromWorker
 
 
 init : Flags -> Url -> Nav.Key -> ( Model, Cmd Msg )
@@ -373,6 +406,34 @@ update msg model =
         RenderMarkdown render ->
             ( { model | renderMarkdown = render }, Cmd.none )
 
+        Unlock how ->
+            case model.page of
+                Locked screen ->
+                    ( { model | page = Locked { screen | request = model.nextRequest, busy = True }, nextRequest = model.nextRequest + 1 }
+                    , send (UnlockHome { request = model.nextRequest, how = how })
+                    )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        TypedRecoveryKey key ->
+            case model.page of
+                Locked screen ->
+                    ( { model | page = Locked { screen | recoveryKey = key } }, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        CheckApproval ->
+            case model.page of
+                Locked screen ->
+                    ( { model | page = Locked { screen | request = model.nextRequest }, nextRequest = model.nextRequest + 1 }
+                    , send (OpenHome { request = model.nextRequest })
+                    )
+
+                _ ->
+                    ( model, Cmd.none )
+
         GotMarkdown file result ->
             mapViewer
                 (\v ->
@@ -436,6 +497,50 @@ mapViewer f model =
 fromTheWorker : FromWorker -> Model -> ( Model, Cmd Msg )
 fromTheWorker fromWorkerMessage model =
     case ( fromWorkerMessage, model.page ) of
+        ( ShareOpened { request, share }, Locked screen ) ->
+            -- Unlocked.
+            if request /= screen.request then
+                ( model, Cmd.none )
+
+            else
+                fromTheWorker fromWorkerMessage { model | page = Opening { request = request, link = "", source = FromHome } }
+
+        ( ShareFailed { request }, Locked screen ) ->
+            if request /= screen.request then
+                ( model, Cmd.none )
+
+            else
+                fromTheWorker fromWorkerMessage { model | page = Opening { request = request, link = "", source = FromHome } }
+
+        ( HomeLocked { request, locked }, Opening opening ) ->
+            if request /= opening.request then
+                ( model, Cmd.none )
+
+            else
+                ( { model | page = Locked { request = request, busy = False, locked = locked, recoveryKey = "" } }, Cmd.none )
+
+        ( HomeLocked { request, locked }, Locked screen ) ->
+            if request /= screen.request then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | page =
+                        Locked
+                            { screen
+                                | busy = False
+                                , locked = locked
+                                , recoveryKey =
+                                    if locked.problem == Nothing then
+                                        ""
+
+                                    else
+                                        screen.recoveryKey
+                            }
+                  }
+                , Cmd.none
+                )
+
         ( ShareOpened { request, share }, Opening opening ) ->
             if request /= opening.request then
                 ( model, Cmd.none )
@@ -646,8 +751,95 @@ page model =
                 , a [ href "/", class "button" ] [ text "Back" ]
                 ]
 
+        Locked screen ->
+            lockScreen screen
+
         Viewing viewer ->
             viewShare model viewer
+
+
+{-| The account's drive, encrypted and locked on this browser: what it takes to unlock it.
+-}
+lockScreen : LockScreen -> Html Msg
+lockScreen { busy, locked, recoveryKey } =
+    let
+        requestButton label =
+            button [ class "primary", onClick (Unlock RequestApproval), Attr.disabled busy ] [ text label ]
+
+        ( title, body ) =
+            case locked.lock of
+                NotADevice ->
+                    ( "Your drive is encrypted", [ requestButton "Ask to approve this browser" ] )
+
+                Waiting { code } ->
+                    ( "Waiting for approval"
+                    , [ codeField "Request code" code
+                      , div [ class "waiting" ] [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] [] ]
+                      ]
+                    )
+
+                Arrived { sender, senderName, code } ->
+                    ( "Approved by " ++ senderName
+                    , [ codeField "Approval code" code
+                      , div [ class "actions" ]
+                            [ button [ class "primary", onClick (Unlock (ConfirmApproval sender)), Attr.disabled busy ] [ text "Codes match" ]
+                            , button [ onClick (Unlock RequestApproval), Attr.disabled busy ] [ text "Codes don't match" ]
+                            ]
+                      ]
+                    )
+
+                Refused refusal ->
+                    ( case refusal of
+                        UntrustedSender (Just name) ->
+                            "Keys from " ++ name ++ " weren't taken"
+
+                        UntrustedSender Nothing ->
+                            "Keys from an unknown device weren't taken"
+
+                        MissingKnownKeys ->
+                            "Keys missing some this browser had weren't taken"
+
+                        RolledBack ->
+                            "Your drive's settings went back to older ones"
+                    , [ requestButton "Ask to approve this browser again" ]
+                    )
+    in
+    section [ class "card lock", Attr.attribute "aria-busy" (boolText busy) ]
+        ([ h1 [] [ text title ]
+         , div [ class "field" ] [ span [ class "label" ] [ text "This browser" ], span [] [ text locked.device ] ]
+         ]
+            ++ body
+            ++ [ if locked.recovery then
+                    form [ onSubmit (Unlock (UseRecoveryKey recoveryKey)), class "paste recovery" ]
+                        [ label [ Attr.for "recovery-key" ] [ text "Recovery key" ]
+                        , input
+                            [ Attr.id "recovery-key"
+                            , Attr.value recoveryKey
+                            , onInput TypedRecoveryKey
+                            , Attr.placeholder "XXXX-XXXX-…"
+                            , Attr.attribute "autocomplete" "off"
+                            , Attr.attribute "autocapitalize" "characters"
+                            , Attr.spellcheck False
+                            ]
+                            []
+                        , button [ Attr.type_ "submit", Attr.disabled (busy || String.isEmpty (String.trim recoveryKey)) ] [ text "Unlock" ]
+                        ]
+
+                 else
+                    text ""
+               , case locked.problem of
+                    Just problem ->
+                        p [ class "problem", Attr.attribute "role" "alert" ] [ text problem ]
+
+                    Nothing ->
+                        text ""
+               ]
+        )
+
+
+codeField : String -> String -> Html msg
+codeField name code =
+    div [ class "field" ] [ span [ class "label" ] [ text name ], span [ class "code" ] [ text code ] ]
 
 
 linkForm : HomeForm -> Html Msg

@@ -2,7 +2,16 @@
 // a plain one and an encrypted one, each with its public link on. Written here, independently of
 // the web client's code, so the test checks the client against the format rather than itself.
 
-import { createHash, createHmac, randomBytes, webcrypto } from 'node:crypto'
+import {
+  createHash,
+  createHmac,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  type KeyObject,
+  randomBytes,
+  webcrypto,
+} from 'node:crypto'
 
 const subtle = webcrypto.subtle
 
@@ -74,12 +83,23 @@ async function encryptChunk(key: DriveKey, plaintext: Uint8Array) {
 
 export type FileSpec = { name: string; parent?: string; contents: Uint8Array; chunkSize?: number; continued?: boolean }
 /** A mount: a node that puts another space in the drive, as a folder. */
-export type MountSpec = { id: string; name: string; space: string; parent?: string; linkKey?: string; encrypted?: boolean }
+export type MountSpec = {
+  id: string
+  name: string
+  space: string
+  parent?: string
+  linkKey?: string
+  /** Raw keys, oldest first: one of the owner's own encrypted shares, in an encrypted drive. */
+  keyring?: Uint8Array
+  encrypted?: boolean
+}
 export type FolderSpec = { name: string; parent?: string; id: string }
 
 export type WrittenShare = {
   space: string
   linkKey?: string
+  /** An encrypted drive's key (raw). */
+  key?: Uint8Array
   files: Record<string, Uint8Array>
 }
 
@@ -148,6 +168,7 @@ export async function writeShare(
       mount: {
         space: mount.space,
         ...(mount.linkKey ? { linkKey: { $bytes: mount.linkKey.replace(/-/g, '+').replace(/_/g, '/') } } : {}),
+        ...(mount.keyring ? { keyring: [bytes$(mount.keyring)] } : {}),
         ...(mount.encrypted ? { encrypted: true } : {}),
       },
     })
@@ -203,7 +224,7 @@ export async function writeShare(
     })
   }
   let linkKey: Uint8Array | undefined
-  if (key) {
+  if (key && !opts.home) {
     linkKey = randomBytes(32)
     const info = Buffer.concat([Buffer.from('atdrive keyring v2\0'), Buffer.from(space), Buffer.from([0])])
     const nonce = randomBytes(12)
@@ -223,7 +244,152 @@ export async function writeShare(
       account.accessJwt,
     )
   }
-  return { space, ...(linkKey ? { linkKey: b64url(linkKey) } : {}), files }
+  return { space, ...(linkKey ? { linkKey: b64url(linkKey) } : {}), ...(key ? { key: key.raw } : {}), files }
+}
+
+// MARK: Devices of an encrypted drive
+
+const concat = (...parts: Uint8Array[]) => new Uint8Array(Buffer.concat(parts))
+const keyringInfo = (space: string) => Buffer.concat([Buffer.from('atdrive keyring v2\0'), Buffer.from(space), Buffer.from([0])])
+
+/** HPKE (RFC 9180) in auth mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, written
+ * here with node:crypto: what a device wraps the drive's keyring for another with. */
+async function hpkeSealAuth(sender: Device, recipient: Uint8Array, plaintext: Uint8Array, info: Uint8Array) {
+  const u16 = (n: number) => Buffer.from([n >> 8, n & 0xff])
+  const kem = Buffer.concat([Buffer.from('KEM'), u16(0x20)])
+  const hpke = Buffer.concat([Buffer.from('HPKE'), u16(0x20), u16(1), u16(2)])
+  const hmac = (key: Uint8Array, data: Uint8Array) => new Uint8Array(createHmac('sha256', key).update(data).digest())
+  const extract = (suite: Buffer, salt: Uint8Array, label: string, ikm: Uint8Array) =>
+    hmac(salt, concat(Buffer.from('HPKE-v1'), suite, Buffer.from(label), ikm))
+  const expand = (suite: Buffer, prk: Uint8Array, label: string, info: Uint8Array, length: number) => {
+    const labeled = concat(u16(length), Buffer.from('HPKE-v1'), suite, Buffer.from(label), info)
+    let out = new Uint8Array(0)
+    let t = new Uint8Array(0)
+    for (let i = 1; out.length < length; i++) out = concat(out, (t = hmac(prk, concat(t, labeled, Buffer.from([i])))))
+    return out.subarray(0, length)
+  }
+  const ephemeral = generateKeyPairSync('x25519')
+  const enc = rawPublic(ephemeral.publicKey)
+  const dh = concat(
+    diffieHellman({ privateKey: ephemeral.privateKey, publicKey: x25519Public(recipient) }),
+    diffieHellman({ privateKey: sender.privateKey, publicKey: x25519Public(recipient) }),
+  )
+  const empty = new Uint8Array(0)
+  const shared = expand(kem, extract(kem, empty, 'eae_prk', dh), 'shared_secret', concat(enc, recipient, sender.publicKey), 32)
+  const context = concat(Buffer.from([2]), extract(hpke, empty, 'psk_id_hash', empty), extract(hpke, empty, 'info_hash', info))
+  const secret = extract(hpke, shared, 'secret', empty)
+  const ciphertext = await aesGcm(expand(hpke, secret, 'key', context, 32), plaintext, expand(hpke, secret, 'base_nonce', context, 12))
+  return { sender: bytes$(sender.publicKey), encapsulatedKey: bytes$(enc), ciphertext: bytes$(ciphertext) }
+}
+
+const rawPublic = (key: KeyObject) => new Uint8Array(key.export({ format: 'der', type: 'spki' }).subarray(-32))
+const x25519Public = (raw: Uint8Array) =>
+  createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), raw]), format: 'der', type: 'spki' })
+
+/** A device: its ID (its record's key), name and X25519 key pair. */
+export type Device = { id: string; name: string; privateKey: KeyObject; publicKey: Uint8Array }
+
+export function newDevice(name: string): Device {
+  const pair = generateKeyPairSync('x25519')
+  return { id: nextTid(), name, privateKey: pair.privateKey, publicKey: rawPublic(pair.publicKey) }
+}
+
+async function get(pds: Pds, method: string, params: Record<string, string>, jwt: string): Promise<any> {
+  const response = await fetch(`${pds.url}/xrpc/${method}?${new URLSearchParams(params)}`, { headers: { authorization: `Bearer ${jwt}` } })
+  if (!response.ok) throw new Error(`${method}: ${response.status} ${await response.text()}`)
+  return response.json()
+}
+
+const wireOf = (space: string) => space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/')
+
+/** The device records in `account`'s drive at `space`, by record key. */
+export async function deviceRecords(pds: Pds, account: Account, space: string): Promise<Record<string, any>> {
+  const out: Record<string, any> = {}
+  const listed = await get(
+    pds,
+    'com.atproto.space.listRecords',
+    { space: wireOf(space), repo: account.did, collection: 'app.atdrive.device', limit: '100' },
+    account.accessJwt,
+  )
+  for (const r of listed.records) out[r.rkey] = r.value
+  return out
+}
+
+/**
+ * Approves `member` (a device's ID, name and public key) as `sender` does (`Drive.approve`):
+ * its record with the drive's keyring wrapped for it, and its membership sealed with the current
+ * key. `sender` the member itself: a device that created the drive, or enrolled.
+ */
+export async function approve(
+  pds: Pds,
+  account: Account,
+  space: string,
+  keyring: Uint8Array,
+  sender: Device,
+  member: { id: string; name: string; publicKey: Uint8Array },
+  opts: { sealWith?: Uint8Array } = {},
+) {
+  const current = driveKey(opts.sealWith ?? keyring.subarray(keyring.length - 32))
+  const record = {
+    $type: 'app.atdrive.device',
+    publicKey: bytes$(member.publicKey),
+    keyring: await hpkeSealAuth(sender, member.publicKey, keyring, keyringInfo(space)),
+    member: await seal(current, { id: member.id, name: member.name, publicKey: bytes$(member.publicKey) }, space, 'app.atdrive.device', member.id),
+    ...(member.id !== sender.id ? { approvedBy: sender.id } : {}),
+    createdAt: new Date().toISOString(),
+  }
+  await call(
+    pds,
+    'com.atproto.space.putRecord',
+    { space: wireOf(space), repo: account.did, collection: 'app.atdrive.device', rkey: member.id, record, validate: false },
+    account.accessJwt,
+  )
+}
+
+/** The drive's recovery record (the keyring under the recovery key); the key as it's shown. */
+export async function writeRecovery(pds: Pds, account: Account, space: string, keyring: Uint8Array): Promise<string> {
+  const recoveryKey = randomBytes(32)
+  const nonce = randomBytes(12)
+  const ct = await aesGcm(hkdf(recoveryKey, 'atdrive recovery wrap v1'), keyring, nonce, keyringInfo(space))
+  await call(
+    pds,
+    'com.atproto.space.putRecord',
+    {
+      space: wireOf(space),
+      repo: account.did,
+      collection: 'app.atdrive.device',
+      rkey: 'recovery',
+      record: { $type: 'app.atdrive.device', recoveryKeyring: { sealed: bytes$(Buffer.concat([nonce, ct])) } },
+      validate: false,
+    },
+    account.accessJwt,
+  )
+  // 32 bytes and a 3-byte checksum, in Crockford base32, in groups of 4.
+  const checksum = createHash('sha256').update('atdrive recovery key checksum v1').update(recoveryKey).digest().subarray(0, 3)
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+  let bits = ''
+  for (const b of Buffer.concat([recoveryKey, checksum])) bits += b.toString(2).padStart(8, '0')
+  const text = bits.match(/.{5}/g)!.map((five) => alphabet[parseInt(five, 2)]).join('')
+  return text.match(/.{4}/g)!.join('-')
+}
+
+/** A pairing code (docs/FORMAT.md): 20 digits from SHA-256 of the label, strings and keys. */
+export function pairingCode(label: string, space: string, keys: Uint8Array[]): string {
+  const digest = createHash('sha256').update(`${label}\0${space}\0`).update(Buffer.concat(keys)).digest()
+  let text = ''
+  for (let i = 0; i < 2; i++) text += (digest.readBigUInt64BE(i * 8) % 10_000_000_000n).toString().padStart(10, '0')
+  return text.match(/.{5}/g)!.join(' ')
+}
+
+/** Opens a value sealed with `key` (raw) for a record: what another device reads. */
+export async function unseal(key: Uint8Array, sealed: { keyID: string; sealed: { $bytes: string } }, space: string, collection: string, rkey: string) {
+  const k = driveKey(key)
+  if (sealed.keyID !== k.id) throw new Error('sealed with another key')
+  const box = Buffer.from(sealed.sealed.$bytes, 'base64')
+  const aes = await subtle.importKey('raw', k.sealing, 'AES-GCM', false, ['decrypt'])
+  const aad = Buffer.from(['atdrive record v2', space, collection, rkey].map((p) => p + '\0').join(''))
+  const plain = await subtle.decrypt({ name: 'AES-GCM', iv: box.subarray(0, 12), additionalData: aad }, aes, box.subarray(12))
+  return JSON.parse(Buffer.from(plain).toString('utf8'))
 }
 
 /** The account's inbox: a memberspace nobody is a member of, which anyone may write to. */

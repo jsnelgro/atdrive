@@ -7,6 +7,7 @@ import { OAuthClient, type OAuthSession, WebcryptoKey } from '@atproto/oauth-cli
 import type { Handlers } from '../../../generated/ts/services.ts'
 import { config } from '../config.ts'
 import { clientMetadata } from '../oauthMetadata.ts'
+import { forgetDevices, rememberDevices } from './device.ts'
 
 // MARK: Storage
 
@@ -108,7 +109,12 @@ let current: OAuthSession | undefined
 
 /** The signed-in session, for the other services: requests to the account's PDS through it are
  * authenticated (DPoP-bound access token, refreshed as needed). */
+/** Signed out in this worker: what's still running fails, rather than opening the account
+ * database again (which would make it anew, empty, after signing out deleted it). */
+let signedOut = false
+
 export async function signedIn(): Promise<OAuthSession> {
+  if (signedOut) throw new Error('not signed in')
   if (current) return current
   const did = await accounts.get('current')
   if (!did) throw new Error('not signed in')
@@ -140,6 +146,8 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
 
   'auth:callback': async ({ params }) => {
     try {
+      signedOut = false
+      rememberDevices()
       const { session } = await oauth().callback(new URLSearchParams(params))
       await accounts.set('current', session.did)
       current = session
@@ -171,6 +179,7 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     } catch {
       // Revoking is a courtesy: what matters is that nothing stays here.
     }
+    signedOut = true
     current = undefined
     client = undefined
     const closing = db
@@ -182,6 +191,9 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
       const request = indexedDB.deleteDatabase(DB_NAME)
       request.onsuccess = request.onerror = () => resolve()
     })
+    // This browser's devices (and what they trusted): signing out forgets them, so signing in
+    // again means approving this browser again.
+    await forgetDevices()
     // Everything else this origin keeps (OPFS, caches), as signing out promises.
     try {
       const root = await navigator.storage.getDirectory()

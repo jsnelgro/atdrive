@@ -2,8 +2,9 @@
 
 A static web app that reads ATDrive straight from the PDS: no server of its own. It opens public
 links, signed out, on plain and encrypted shares; and signed in, your drive with the shares
-mounted in it, and the shares waiting for you. Browse, preview, download. Encrypted drives and
-offline come next (PLAN.md, *Web client*; milestone *Web interface*).
+mounted in it, and the shares waiting for you; an encrypted drive once this browser is one of its
+devices. Browse, preview, download. Offline comes next (PLAN.md, *Web client*; milestone *Web
+interface*).
 
 ## Running it
 
@@ -26,6 +27,15 @@ build with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build`: that writes
 `dist/client-metadata.json`, whose URL is the client ID. Serve `dist/` with every unknown path
 falling back to `index.html` (`/open`, `/oauth/callback`).
 
+**An encrypted drive** is read as one of its devices (docs/FORMAT.md, *Device keys and the
+keyring*). The browser makes its own X25519 key pair (the private key non-extractable, in
+IndexedDB, per account) and asks to be approved: it writes its device record, shows the request
+code, and checks every 5 seconds until a device of the drive wraps the keyring for it; then the
+person compares the approval code before it takes the keys. Or the recovery key enrolls it, as
+`atdrive encryption unlock` does. Which keyrings it takes is `Drive/Keys.elm` (`KeyTrust` in the
+Swift client). Writing device records is the one write the app asks for in its OAuth scope.
+Signing out forgets the device: signing in again means approving the browser again.
+
 Build-time settings (`src/ts/config.ts`): `VITE_HANDLE_RESOLVER` (the service that resolves a
 handle at sign-in; `https://bsky.social` unless set; signing in with a DID or a PDS's URL needs
 none), `VITE_PLC_URL`, and `VITE_ALLOW_HTTP` (local tests only).
@@ -40,7 +50,7 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
 - `src/elm/` — the logic and the UI, as two programs from one codebase:
   - `Worker.elm`, headless, in a Web Worker: opens a share (`Drive/Share.elm`) or your drive
     (`Drive/Home.elm`: the home space, its mounts joined in as `<mount>/<rkey>`, held when they
-    can't be read), finds shares waiting for you (`Drive/Inbox.elm`), reads records
+    can't be read; `Drive/Device.elm` and `Drive/Keys.elm` when it's encrypted), finds shares waiting for you (`Drive/Inbox.elm`), reads records
     as the format says (`Drive/Records.elm`, `Drive/Readable.elm` for FORMAT.md's table), builds
     the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`).
   - `Main.elm`, the page.
@@ -50,7 +60,8 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
   non-extractable), `space.ts` (your own spaces through your PDS; anyone's with a credential,
   traded for a delegation token when signed in; signed requests, verified repos, with the reference
   `@atproto/space`), `identity.ts` (DID documents), `crypto.ts` (WebCrypto: keys stay here,
-  non-extractable; Elm holds handles), `files.ts` (streaming files, checked and decrypted, to
+  non-extractable; Elm holds handles), `device.ts` (this browser as a device: its key pair, its
+  record, what it trusts), `files.ts` (streaming files, checked and decrypted, to
   the service worker).
 - `src/ts/worker.ts`, `main.ts`, `sw.ts` — wiring: the worker, the page, and the service worker
   that serves `/file/…` URLs from the worker (protocol in `fileProtocol.ts`), so previews and
