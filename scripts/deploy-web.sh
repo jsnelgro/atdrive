@@ -88,7 +88,11 @@ case "${1:-}" in
     check_name "${2:-}"
     need_site
     out=$(mktemp)
-    wrangler preview --name "$2" --json > "$out"
+    # With --json, wrangler writes its errors to stdout too: show them if it fails.
+    if ! wrangler preview --name "$2" --json > "$out"; then
+      cat "$out" >&2
+      fail "wrangler preview failed"
+    fi
     # `--json` prints {"preview": {..., "urls": [...]}, "deployment": {...}}.
     url=$(node -e '
       const text = require("fs").readFileSync(process.argv[1], "utf8")
