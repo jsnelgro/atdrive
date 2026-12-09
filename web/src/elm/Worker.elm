@@ -6,13 +6,18 @@ beside it (src/ts/worker.ts) do the network, crypto and storage. The page talks 
 -}
 
 import ConcurrentTask exposing (ConcurrentTask)
+import Dict
 import Drive.Download as Download
+import Drive.Home as Home exposing (Home)
+import Drive.Inbox as Inbox
 import Drive.Share as Share exposing (Share)
 import Drive.Tree as Tree
 import Json.Decode as Decode
 import Link
 import Protocol exposing (FromWorker(..), ToWorker(..))
+import Service.Auth as Auth
 import Service.Files as Files
+import Service.Identity as Identity
 
 
 
@@ -41,20 +46,38 @@ type alias Model =
     { tasks : ConcurrentTask.Pool Msg
     , opening : Maybe Int
     , share : Maybe Share
+    , account : Maybe String
+    , openingHome : Maybe Int
+    , home : Maybe Home
     }
 
 
 type Msg
     = FromPage Decode.Value
     | Opened Int (ConcurrentTask.Response Share.Problem Share)
+    | HomeOpened Int (ConcurrentTask.Response Home.Problem Home)
     | Prepared { request : Int, file : String } (ConcurrentTask.Response Never Files.RegisterResult)
+    | Account (ConcurrentTask.Response Auth.Error (Maybe Protocol.Account))
+    | SignInStarted (ConcurrentTask.Response Auth.Error String)
+    | SignOutDone (ConcurrentTask.Response Never ())
+    | PendingFound (ConcurrentTask.Response Never (List Inbox.Pending))
     | OnProgress ( ConcurrentTask.Pool Msg, Cmd Msg )
 
 
 main : Program () Model Msg
 main =
     Platform.worker
-        { init = \_ -> ( { tasks = ConcurrentTask.pool, opening = Nothing, share = Nothing }, Cmd.none )
+        { init =
+            \_ ->
+                ( { tasks = ConcurrentTask.pool
+                  , opening = Nothing
+                  , share = Nothing
+                  , account = Nothing
+                  , openingHome = Nothing
+                  , home = Nothing
+                  }
+                , Cmd.none
+                )
         , update = update
         , subscriptions = subscriptions
         }
@@ -98,6 +121,7 @@ update msg model =
                                     , encrypted = share.encrypted
                                     , isFile = share.isFile
                                     , tree = share.tree
+                                    , held = Dict.empty
                                     }
                                 }
                             )
@@ -120,6 +144,85 @@ update msg model =
                                 }
                             )
                         )
+
+        HomeOpened request response ->
+            if model.openingHome /= Just request then
+                ( model, Cmd.none )
+
+            else
+                case response of
+                    ConcurrentTask.Success home ->
+                        let
+                            ( afterPending, findPending ) =
+                                attempt PendingFound
+                                    (Inbox.pending { did = home.did, pds = home.pds, skip = Home.mountedSpaces home ++ home.declined })
+                                    { model | openingHome = Nothing, home = Just home }
+                        in
+                        ( afterPending
+                        , Cmd.batch
+                            [ findPending
+                            , reply
+                                (ShareOpened
+                                    { request = request
+                                    , share =
+                                        { ownerDid = home.did
+                                        , ownerHandle = home.handle
+                                        , name = "My drive"
+                                        , encrypted = False
+                                        , isFile = False
+                                        , tree = home.tree
+                                        , held = home.held
+                                        }
+                                    }
+                                )
+                            ]
+                        )
+
+                    ConcurrentTask.Error problem ->
+                        let
+                            { title, detail } =
+                                Home.describe problem
+                        in
+                        ( { model | openingHome = Nothing }, reply (ShareFailed { request = request, title = title, detail = detail }) )
+
+                    ConcurrentTask.UnexpectedError error ->
+                        ( { model | openingHome = Nothing }
+                        , reply (ShareFailed { request = request, title = "Something went wrong opening your drive", detail = unexpected error })
+                        )
+
+        Account response ->
+            case response of
+                ConcurrentTask.Success (Just account) ->
+                    ( { model | account = Just account.did }, reply (SignedIn account) )
+
+                ConcurrentTask.Success Nothing ->
+                    ( { model | account = Nothing, home = Nothing }, reply SignedOut )
+
+                ConcurrentTask.Error error ->
+                    ( model, reply (SignInFailed { message = authMessage error }) )
+
+                ConcurrentTask.UnexpectedError error ->
+                    ( model, reply (SignInFailed { message = unexpected error }) )
+
+        SignInStarted response ->
+            case response of
+                ConcurrentTask.Success url ->
+                    ( model, reply (GoSignIn { url = url }) )
+
+                ConcurrentTask.Error error ->
+                    ( model, reply (SignInFailed { message = authMessage error }) )
+
+                ConcurrentTask.UnexpectedError error ->
+                    ( model, reply (SignInFailed { message = unexpected error }) )
+
+        PendingFound (ConcurrentTask.Success shares) ->
+            ( model, reply (PendingShares shares) )
+
+        PendingFound _ ->
+            ( model, Cmd.none )
+
+        SignOutDone _ ->
+            ( { model | account = Nothing, home = Nothing, openingHome = Nothing }, reply SignedOut )
 
         Prepared { request, file } response ->
             case response of
@@ -153,20 +256,97 @@ fromThePage toWorker model =
                     )
 
                 Just parsed ->
-                    attempt (Opened request) (Share.open parsed) { model | opening = Just request }
+                    attempt (Opened request) (Share.open (model.account /= Nothing) parsed) { model | opening = Just request }
 
-        PrepareFile { request, file } ->
-            case model.share |> Maybe.andThen (\share -> Tree.get file share.tree |> Maybe.map (Tuple.pair share)) of
+        OpenHome { request } ->
+            case model.account of
+                Just did ->
+                    attempt (HomeOpened request) (Home.open did) { model | openingHome = Just request }
+
                 Nothing ->
-                    ( model, reply (FileFailed { request = request, file = file, message = "That file isn't in this share." }) )
+                    ( model, reply (ShareFailed { request = request, title = "Not signed in", detail = "Sign in to see your drive." }) )
 
-                Just ( share, node ) ->
-                    case Download.plan { session = share.session, repo = share.owner.did } node of
+        Restore ->
+            attempt Account (Auth.restore {} |> withHandle) model
+
+        SignIn { input } ->
+            attempt SignInStarted (Auth.signIn { input = input } |> ConcurrentTask.map .url) model
+
+        CompleteSignIn { params } ->
+            attempt Account (Auth.callback { params = params } |> ConcurrentTask.map Just |> withHandle) model
+
+        SignOut ->
+            attempt SignOutDone (Auth.signOut {}) model
+
+        PrepareFile { request, file, from } ->
+            let
+                found =
+                    case from of
+                        Protocol.FromLink ->
+                            model.share
+                                |> Maybe.andThen
+                                    (\share ->
+                                        Tree.get file share.tree
+                                            |> Maybe.map (Tuple.pair { session = share.session, repo = share.owner.did })
+                                    )
+
+                        Protocol.FromHome ->
+                            model.home
+                                |> Maybe.andThen
+                                    (\home -> Tree.get file home.tree |> Maybe.map (Tuple.pair (Home.source home file)))
+            in
+            case found of
+                Nothing ->
+                    ( model, reply (FileFailed { request = request, file = file, message = "That file isn't here." }) )
+
+                Just ( source, node ) ->
+                    case Download.plan source node of
                         Err why ->
                             ( model, reply (FileFailed { request = request, file = file, message = why }) )
 
                         Ok plan ->
                             attempt (Prepared { request = request, file = file }) (Files.register plan) model
+
+
+{-| The account, with its handle if that resolves back to it.
+-}
+withHandle : ConcurrentTask x (Maybe Auth.Account) -> ConcurrentTask x (Maybe Protocol.Account)
+withHandle =
+    ConcurrentTask.andThen
+        (\account ->
+            case account of
+                Nothing ->
+                    ConcurrentTask.succeed Nothing
+
+                Just { did } ->
+                    Identity.resolveDid { did = did }
+                        |> ConcurrentTask.map
+                            (\identity ->
+                                if identity.handleVerified then
+                                    identity.handle
+
+                                else
+                                    Nothing
+                            )
+                        |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing)
+                        |> ConcurrentTask.map (\handle -> Just { did = did, handle = handle })
+        )
+
+
+authMessage : Auth.Error -> String
+authMessage error =
+    case error of
+        Auth.NotFound { message } ->
+            "That account wasn't found (" ++ message ++ ")."
+
+        Auth.Refused _ ->
+            "Signing in was cancelled."
+
+        Auth.Unavailable { message } ->
+            "Couldn't reach the account's server (" ++ message ++ ")."
+
+        Auth.Failed { message } ->
+            message
 
 
 attempt : (ConcurrentTask.Response x a -> Msg) -> ConcurrentTask x a -> Model -> ( Model, Cmd Msg )

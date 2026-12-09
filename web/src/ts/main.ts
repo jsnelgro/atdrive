@@ -14,6 +14,12 @@ type Ports = {
 declare const __ATDRIVE_BUILT__: string
 declare const __ATDRIVE_COMMIT__: string
 
+// Signing in on localhost uses a loopback client, whose sign-in page sends you back to
+// 127.0.0.1 (atproto OAuth). Storage is per origin, so start there too.
+if (location.hostname === 'localhost') {
+  location.replace(`${location.protocol}//127.0.0.1${location.port ? `:${location.port}` : ''}${location.pathname}${location.search}${location.hash}`)
+}
+
 const worker = new Worker()
 const app = Elm.Main.init({ flags: { origin: location.origin, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ } }) as { ports: Ports }
 

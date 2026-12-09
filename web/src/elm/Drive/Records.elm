@@ -240,6 +240,15 @@ toNode id ( payload, blobs ) =
                         , createdAt = payload.createdAt
                         , modifiedAt = payload.modifiedAt
                         , chunks = chunks
+                        , mount =
+                            Maybe.map
+                                (\m ->
+                                    { space = m.space
+                                    , linkKey = m.linkKey
+                                    , encrypted = m.encrypted == Just True || m.linkKey /= Nothing || m.keyring /= Nothing
+                                    }
+                                )
+                                payload.mount
                         }
                 in
                 case continued of

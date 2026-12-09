@@ -1,8 +1,9 @@
 # ATDrive on the web
 
-A static web app that reads ATDrive straight from the PDS: no server of its own. For now it opens
-public links, signed out, on plain and encrypted shares: browse, preview, download. Signing in,
-encrypted drives and offline come next (PLAN.md, *Web client*; milestone *Web interface*).
+A static web app that reads ATDrive straight from the PDS: no server of its own. It opens public
+links, signed out, on plain and encrypted shares; and signed in, your drive with the shares
+mounted in it, and the shares waiting for you. Browse, preview, download. Encrypted drives and
+offline come next (PLAN.md, *Web client*; milestone *Web interface*).
 
 ## Running it
 
@@ -18,6 +19,17 @@ npm run format     # elm-format
 `../scripts/test-web.sh` runs what CI runs (`--e2e` adds the end-to-end run). Open a link with
 `/open#at=<share address, percent-encoded>[&key=<link key>]`, or paste one on the start page.
 
+**Signing in** uses atproto OAuth, from the worker (`src/ts/services/auth.ts`; the client's
+metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, which needs nothing
+published (and the page moves itself to 127.0.0.1, where sign-in sends you back). On a real host,
+build with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build`: that writes
+`dist/client-metadata.json`, whose URL is the client ID. Serve `dist/` with every unknown path
+falling back to `index.html` (`/open`, `/oauth/callback`).
+
+Build-time settings (`src/ts/config.ts`): `VITE_HANDLE_RESOLVER` (the service that resolves a
+handle at sign-in; `https://bsky.social` unless set; signing in with a DID or a PDS's URL needs
+none), `VITE_PLC_URL`, and `VITE_ALLOW_HTTP` (local tests only).
+
 No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
 `python3 scripts/elm-offline.py` puts elm.json's packages in Elm's cache from GitHub.
 
@@ -26,13 +38,17 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
 **Elm decides; TypeScript does what only the browser's APIs can.**
 
 - `src/elm/` — the logic and the UI, as two programs from one codebase:
-  - `Worker.elm`, headless, in a Web Worker: opens a share (`Drive/Share.elm`), reads its records
+  - `Worker.elm`, headless, in a Web Worker: opens a share (`Drive/Share.elm`) or your drive
+    (`Drive/Home.elm`: the home space, its mounts joined in as `<mount>/<rkey>`, held when they
+    can't be read), finds shares waiting for you (`Drive/Inbox.elm`), reads records
     as the format says (`Drive/Records.elm`, `Drive/Readable.elm` for FORMAT.md's table), builds
     the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`).
   - `Main.elm`, the page.
   - `Protocol.elm` — what the two say to each other; both import it, so they can't disagree.
 - `src/ts/services/` — the side effects, each a narrow service that returns results and never
-  decides: `space.ts` (credentials, signed requests, verified repos, with the reference
+  decides: `auth.ts` (OAuth sign-in and out: the session and its DPoP key in IndexedDB, the key
+  non-extractable), `space.ts` (your own spaces through your PDS; anyone's with a credential,
+  traded for a delegation token when signed in; signed requests, verified repos, with the reference
   `@atproto/space`), `identity.ts` (DID documents), `crypto.ts` (WebCrypto: keys stay here,
   non-extractable; Elm holds handles), `files.ts` (streaming files, checked and decrypted, to
   the service worker).
@@ -56,10 +72,10 @@ the vectors: `tests/ts/vectors.test.ts` checks the crypto against
 
 ## End to end
 
-`e2e/run.ts` runs the reference PDS and a PLC directory in-process (`@atproto/dev-env`), writes a
-plain and an encrypted share on it the way the Swift client does (`e2e/fixtures.ts`, written
-independently of the client's code), builds the client against that PLC directory, and opens
-their links in Chrome (`CHROME=/path/to/chrome` if it isn't found). Screenshots go to `e2e/out/`.
+`e2e/run.ts` runs the reference PDS and a PLC directory in-process (`@atproto/dev-env`), writes
+shares, home drives with mounts, and invites on it the way the Swift client does
+(`e2e/fixtures.ts`, written independently of the client's code), builds the client against them,
+opens links in Chrome, and signs in through the PDS's own sign-in and consent pages (`CHROME=/path/to/chrome` if it isn't found). Screenshots go to `e2e/out/`.
 
 ## Safety
 

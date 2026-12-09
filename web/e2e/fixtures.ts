@@ -73,6 +73,8 @@ async function encryptChunk(key: DriveKey, plaintext: Uint8Array) {
 }
 
 export type FileSpec = { name: string; parent?: string; contents: Uint8Array; chunkSize?: number; continued?: boolean }
+/** A mount: a node that puts another space in the drive, as a folder. */
+export type MountSpec = { id: string; name: string; space: string; parent?: string; linkKey?: string; encrypted?: boolean }
 export type FolderSpec = { name: string; parent?: string; id: string }
 
 export type WrittenShare = {
@@ -85,21 +87,42 @@ let tid = 0
 const nextTid = () => `3m${(1000000000000 + tid++).toString(32).padStart(11, '2')}`.slice(0, 13)
 
 /**
- * A share: a space of type app.atdrive.drive under memberspace with `publicRead`, its settings,
- * folders and files (chunked, and encrypted if `encrypted`), and its link record if encrypted.
+ * A drive in a space of type app.atdrive.drive: its settings, folders, files (chunked, and
+ * encrypted if `encrypted`), mounts, and its link record if encrypted. By default a share with
+ * its link on (a memberspace with `publicRead`); `home` makes it the account's home drive (the
+ * personal space `default`); `members` lists who may read a share that isn't public.
  */
 export async function writeShare(
   pds: Pds,
   account: Account,
-  opts: { name: string; encrypted: boolean; folders: FolderSpec[]; files: FileSpec[]; strayRecord?: boolean },
+  opts: {
+    name: string
+    encrypted: boolean
+    folders: FolderSpec[]
+    files: FileSpec[]
+    mounts?: MountSpec[]
+    strayRecord?: boolean
+    file?: boolean
+    home?: boolean
+    members?: string[]
+  },
 ): Promise<WrittenShare> {
-  const skey = b64url(randomBytes(16)).toLowerCase().replace(/[^a-z0-9]/g, 'x').slice(0, 26)
-  await call(
-    pds,
-    'com.atproto.space.createSpace',
-    { spaceType: 'app.atdrive.drive', skey, policy: { $type: 'com.atproto.memberspace.policy', publicRead: true } },
-    account.accessJwt,
-  )
+  const skey = opts.home ? 'default' : b64url(randomBytes(16)).toLowerCase().replace(/[^a-z0-9]/g, 'x').slice(0, 26)
+  const policy = opts.home
+    ? { $type: 'com.atproto.personalspace.policy' }
+    : { $type: 'com.atproto.memberspace.policy', publicRead: !opts.members }
+  await call(pds, 'com.atproto.space.createSpace', { spaceType: 'app.atdrive.drive', skey, policy }, account.accessJwt)
+  if (opts.members) {
+    await call(
+      pds,
+      'com.atproto.memberspace.putMembers',
+      {
+        space: `at:space/${account.did}/app.atdrive.drive/${skey}`,
+        members: opts.members.map((did) => ({ did, read: true, write: false })),
+      },
+      account.accessJwt,
+    )
+  }
   const space = `at://${account.did}/space/app.atdrive.drive/${skey}`
   const wire = `at:space/${account.did}/app.atdrive.drive/${skey}`
   const key = opts.encrypted ? driveKey(randomBytes(32)) : undefined
@@ -112,9 +135,22 @@ export async function writeShare(
   }
   const now = new Date().toISOString()
 
-  await store('app.atdrive.settings', 'self', { generation: 1, retentionDays: 30, driveID: b64url(randomBytes(16)), name: opts.name })
+  await store('app.atdrive.settings', 'self', { generation: 1, retentionDays: 30, driveID: b64url(randomBytes(16)), name: opts.name, ...(opts.file ? { file: true } : {}) })
   for (const folder of opts.folders) {
     await store('app.atdrive.node', folder.id, { name: folder.name, kind: 'folder', createdAt: now, ...(folder.parent ? { parent: folder.parent } : {}) })
+  }
+  for (const mount of opts.mounts ?? []) {
+    await store('app.atdrive.node', mount.id, {
+      name: mount.name,
+      kind: 'mount',
+      createdAt: now,
+      ...(mount.parent ? { parent: mount.parent } : {}),
+      mount: {
+        space: mount.space,
+        ...(mount.linkKey ? { linkKey: { $bytes: mount.linkKey.replace(/-/g, '+').replace(/_/g, '/') } } : {}),
+        ...(mount.encrypted ? { encrypted: true } : {}),
+      },
+    })
   }
   const files: Record<string, Uint8Array> = {}
   for (const file of opts.files) {
@@ -188,4 +224,36 @@ export async function writeShare(
     )
   }
   return { space, ...(linkKey ? { linkKey: b64url(linkKey) } : {}), files }
+}
+
+/** The account's inbox: a memberspace nobody is a member of, which anyone may write to. */
+export async function createInbox(pds: Pds, account: Account) {
+  await call(
+    pds,
+    'com.atproto.space.createSpace',
+    {
+      spaceType: 'app.atdrive.inbox',
+      skey: 'self',
+      policy: { $type: 'com.atproto.memberspace.policy', publicRead: false, publicWrite: true },
+    },
+    account.accessJwt,
+  )
+}
+
+/** An invite from `from` to `to`, naming `space`, in `from`'s repo in `to`'s inbox. */
+export async function invite(pds: Pds, from: Account, to: string, space: string) {
+  const skey = space.split('/').pop()!
+  await call(
+    pds,
+    'com.atproto.space.createRecord',
+    {
+      space: `at:space/${to}/app.atdrive.inbox/self`,
+      repo: from.did,
+      collection: 'app.atdrive.invite',
+      rkey: skey,
+      record: { $type: 'app.atdrive.invite', space, createdAt: new Date().toISOString() },
+      validate: false,
+    },
+    from.accessJwt,
+  )
 }

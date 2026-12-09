@@ -8,6 +8,7 @@
   --accent-ink: #ffffff;
   --hover: #f0f2f8;
   --danger: #b42318;
+  --shared: #0e8f72;
   --radius: 10px;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   color: var(--ink);
@@ -25,12 +26,15 @@
     --accent-ink: #0b1020;
     --hover: #23262c;
     --danger: #ff8a80;
+    --shared: #4fd1ae;
   }
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
 .app { min-height: 100vh; display: flex; flex-direction: column; max-width: 1100px; margin: 0 auto; padding: 0 20px; }
-.top { padding: 18px 0; }
+.top { padding: 18px 0; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.account { display: flex; align-items: center; gap: 14px; font-size: 0.9rem; }
+.account .who { color: var(--muted); max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wordmark { font-weight: 700; letter-spacing: -0.02em; color: var(--ink); text-decoration: none; font-size: 1.15rem; }
 main { flex: 1; }
 .foot { color: var(--muted); font-size: 0.75rem; padding: 24px 0; font-variant-numeric: tabular-nums; opacity: 0.8; }
@@ -38,7 +42,8 @@ h1 { font-size: 1.5rem; margin: 0 0 4px; letter-spacing: -0.01em; }
 h2 { font-size: 1.1rem; margin: 0; word-break: break-word; }
 .muted { color: var(--muted); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
-.home { max-width: 640px; margin: 8vh auto 0; }
+.home { max-width: 640px; margin: 8vh auto 0; display: flex; flex-direction: column; gap: 16px; }
+.home h2 { font-size: 1.1rem; }
 .paste { display: flex; gap: 8px; margin-top: 16px; }
 .paste input { flex: 1; font: inherit; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); min-width: 0; }
 button, .button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 9px 14px; text-decoration: none; display: inline-block; }
@@ -85,6 +90,9 @@ a.subtle:hover { color: var(--ink); }
 .created, .modified { white-space: nowrap; }
 .icon { width: 18px; height: 18px; border-radius: 4px; background: var(--muted); opacity: 0.55; mask: var(--glyph) center / contain no-repeat; -webkit-mask: var(--glyph) center / contain no-repeat; }
 .icon.folder { background: var(--accent); opacity: 0.9; --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z'/%3E%3C/svg%3E"); }
+.icon.shared { background: var(--shared); opacity: 0.95; --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill-rule='evenodd' d='M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zm10 4.5a2 2 0 1 0 0 .01zM8.5 17c0-2 1.6-3.2 3.5-3.2s3.5 1.2 3.5 3.2z'/%3E%3C/svg%3E"); }
+.listing li.held .name { color: var(--muted); }
+.listing li.held .icon { background: var(--muted); }
 .icon.file, .icon.image, .icon.video, .icon.audio { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z'/%3E%3C/svg%3E"); }
 .empty { padding: 16px; }
 .file { display: flex; flex-direction: column; gap: 10px; align-self: start; }
@@ -116,3 +124,10 @@ a.subtle:hover { color: var(--ink); }
 .markdown input[type='checkbox'] { margin-right: 6px; }
 .md-image::before { content: '🖼 '; }
 .markdown li:has(> input[type='checkbox']) { list-style: none; margin-left: -1.2em; }
+.pending { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; }
+.pending h2 { font-size: 0.9rem; margin: 2px 0 8px; color: var(--muted); font-weight: 600; }
+.pending ul { list-style: none; margin: 0; padding: 0; }
+.pending li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto 7.5em; gap: 12px; align-items: center; padding: 6px 0; }
+.pending a.name { color: var(--ink); text-decoration: none; font-weight: 500; }
+.pending a.name:hover { text-decoration: underline; }
+.pending .date { text-align: right; font-size: 0.85rem; }

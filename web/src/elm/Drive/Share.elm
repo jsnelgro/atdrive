@@ -1,14 +1,14 @@
 module Drive.Share exposing
-    ( Share, Owner, Problem(..)
-    , open, describe
+    ( Share, Owner, Problem(..), Opened
+    , open, readSpace, describe
     )
 
 {-| Opening a link to a share, as `JoinedDrive.open` does in the Swift client: who owns it, its
 name and mode, and everything in it, read with the link's key if it's encrypted. Signed out: a
 public link (`publicRead`) needs no account.
 
-@docs Share, Owner, Problem
-@docs open, describe
+@docs Share, Owner, Problem, Opened
+@docs open, readSpace, describe
 
 -}
 
@@ -55,8 +55,11 @@ type Problem
     | SettingsUnreadable Reason
 
 
-open : Link -> ConcurrentTask Problem Share
-open link =
+{-| Opens a link. `delegated`: signed in, so the share is read as its members read it (a
+credential traded for a delegation token from your PDS); signed out, only a public share opens.
+-}
+open : Bool -> Link -> ConcurrentTask Problem Share
+open delegated link =
     if not (Link.isDrive link) then
         ConcurrentTask.fail NotADrive
 
@@ -70,16 +73,21 @@ open link =
                             ConcurrentTask.fail NoKemKey
 
                         Just kemKey ->
-                            Space.connect { space = Link.spaceUri link.space, pds = owner.pds }
+                            Space.connect { space = Link.spaceUri link.space, pds = owner.pds, delegated = Just delegated }
                                 |> ConcurrentTask.andThen
                                     (\connected ->
-                                        Space.readRepo { session = connected.session, repo = owner.did, kemKey = kemKey }
+                                        Space.readRepo { session = connected.session, repo = owner.did, kemKey = Just kemKey }
                                             |> ConcurrentTask.map (\repo -> ( connected.session, repo.records ))
                                     )
                                 |> ConcurrentTask.mapError SpaceProblem
                                 |> ConcurrentTask.andThen
                                     (\( session, records ) ->
-                                        openDrive link records
+                                        readSpace
+                                            { space = Link.spaceUri link.space
+                                            , linkKey = link.key
+                                            , mustBeEncrypted = link.key /= Nothing
+                                            }
+                                            records
                                             |> ConcurrentTask.map
                                                 (\opened ->
                                                     { link = link
@@ -103,6 +111,8 @@ open link =
                 )
 
 
+{-| A space's drive, read.
+-}
 type alias Opened =
     { keys : Keys
     , name : String
@@ -111,15 +121,13 @@ type alias Opened =
     }
 
 
-{-| Reads a share's records: the settings say its mode (sealed: encrypted), the link's key opens
-an encrypted one, and the nodes are read as the settings say.
+{-| Reads a space's records as a drive: the settings say its mode (sealed: encrypted), a link
+key opens an encrypted one, and the nodes are read as the settings say. `mustBeEncrypted`: it
+was encrypted when its link was made or it was mounted, so plain settings are the PDS's doing
+(`SharingError.downgraded`).
 -}
-openDrive : Link -> List Stored -> ConcurrentTask Problem Opened
-openDrive link records =
-    let
-        space =
-            Link.spaceUri link.space
-    in
+readSpace : { space : String, linkKey : Maybe String, mustBeEncrypted : Bool } -> List Stored -> ConcurrentTask Problem Opened
+readSpace { space, linkKey, mustBeEncrypted } records =
     case Records.find "app.atdrive.settings" Records.settingsKey records of
         Nothing ->
             -- No settings: not a drive this can read (the PDS answers the same for a space that
@@ -133,22 +141,21 @@ openDrive link records =
                         |> Result.toMaybe
                         |> (/=) Nothing
             in
-            case ( sealed, link.key ) of
-                ( False, Just _ ) ->
-                    -- The link says it's encrypted, the share says it isn't: refuse rather than
-                    -- show what the PDS could have written.
-                    ConcurrentTask.fail Downgraded
+            case ( sealed, linkKey ) of
+                ( False, _ ) ->
+                    if mustBeEncrypted then
+                        ConcurrentTask.fail Downgraded
+
+                    else
+                        withSettings Readable.plainDrive space settingsRecord records
 
                 ( True, Nothing ) ->
                     ConcurrentTask.fail LinkKeyMissing
 
-                ( False, Nothing ) ->
-                    withSettings Readable.plainDrive space settingsRecord records
-
-                ( True, Just linkKey ) ->
+                ( True, Just key ) ->
                     case Records.find "app.atdrive.link" "self" records |> Maybe.map (.value >> Decode.decodeValue Lexicon.Link.linkDecoder) of
                         Just (Ok linkRecord) ->
-                            Crypto.openLinkKeyring { space = space, linkKey = linkKey, wrapped = linkRecord.keyring }
+                            Crypto.openLinkKeyring { space = space, linkKey = key, wrapped = linkRecord.keyring }
                                 |> ConcurrentTask.mapError (\_ -> WrongLinkKey)
                                 |> ConcurrentTask.andThen
                                     (\keyring ->

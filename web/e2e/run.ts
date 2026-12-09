@@ -1,6 +1,7 @@
 // End to end: the reference PDS and PLC directory, run here (`@atproto/dev-env`), a plain and
 // an encrypted share written on it, and the built web client opening their public links in
-// Chrome. `npm run e2e` from web/ (needs `npm install` in web/e2e, and Chrome or Chromium:
+// Chrome; then signing in (through the PDS's own pages) to a drive with mounts and invites.
+// `npm run e2e` from web/ (needs `npm install` in web/e2e, and Chrome or Chromium:
 // `CHROME=/path/to/chrome` if it isn't found).
 
 import { execFileSync, spawn } from 'node:child_process'
@@ -9,7 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TestNetworkNoAppView } from '@atproto/dev-env'
 import { chromium, type Page } from 'playwright-core'
-import { createAccount, writeShare } from './fixtures.ts'
+import { createAccount, createInbox, invite, writeShare } from './fixtures.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const web = join(here, '..')
@@ -60,10 +61,69 @@ try {
     strayRecord: true,
   })
 
-  console.log('building the web client against the local PLC directory…')
+  // Signed in: bob shares a folder with alice (a member), carol has an encrypted share with its
+  // link on, and alice's own drive mounts those, a share of her own, and one bob deletes.
+  const bob = await createAccount(pds, 'bob.test')
+  const carol = await createAccount(pds, 'carol.test')
+  const recipes = await writeShare(pds, bob, {
+    name: 'Recipes',
+    encrypted: false,
+    members: [alice.did],
+    folders: [],
+    files: [{ name: 'soup.txt', contents: new TextEncoder().encode('Leek and potato.\n') }],
+  })
+  const gone = await writeShare(pds, bob, { name: 'Old stuff', encrypted: false, members: [alice.did], folders: [], files: [] })
+  const carols = await writeShare(pds, carol, {
+    name: 'Carol',
+    encrypted: true,
+    folders: [],
+    files: [{ name: 'secret.txt', contents: new TextEncoder().encode('Under the mat.\n') }],
+  })
+  const trip = await writeShare(pds, alice, {
+    name: 'Trip',
+    encrypted: false,
+    members: [bob.did],
+    folders: [],
+    files: [{ name: 'map.bin', contents: random(150_000), chunkSize: 100_000 }],
+  })
+  const home = await writeShare(pds, alice, {
+    name: 'Alice',
+    encrypted: false,
+    home: true,
+    folders: [{ id: '3mdocs2222222', name: 'Docs' }],
+    files: [
+      { name: 'notes.txt', contents: new TextEncoder().encode('Call the plumber.\n') },
+      { name: 'todo.md', parent: '3mdocs2222222', contents: new TextEncoder().encode('# Todo\n\n- taxes\n') },
+    ],
+    mounts: [
+      { id: '3mmountbob222', name: 'From Bob', space: recipes.space },
+      { id: '3mmountgone22', name: 'Old stuff', space: gone.space },
+      { id: '3mmountcarol2', name: 'From Carol', space: carols.space, linkKey: carols.linkKey!, encrypted: true },
+      { id: '3mmounttrip22', name: 'Trip', space: trip.space },
+    ],
+  })
+  // Invites in alice's inbox: one share that's waiting; one she already has; one she isn't a
+  // member of; one naming someone else's share. Only the first is pending.
+  const garden = await writeShare(pds, bob, {
+    name: 'Garden',
+    encrypted: false,
+    members: [alice.did],
+    folders: [],
+    files: [{ name: 'tomatoes.txt', contents: new TextEncoder().encode('Water daily.\n') }],
+  })
+  const notMine = await writeShare(pds, bob, { name: 'Private', encrypted: false, members: [carol.did], folders: [], files: [] })
+  await createInbox(pds, alice)
+  for (const space of [garden.space, recipes.space, notMine.space, carols.space]) await invite(pds, bob, alice.did, space)
+  await fetch(`${pds.url}/xrpc/com.atproto.space.deleteSpace`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${bob.accessJwt}` },
+    body: JSON.stringify({ space: gone.space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/') }),
+  })
+
+  console.log('building the web client against the local PLC directory and PDS…')
   execFileSync('npm', ['run', 'build', '--silent'], {
     cwd: web,
-    env: { ...process.env, VITE_PLC_URL: net.plc.url },
+    env: { ...process.env, VITE_PLC_URL: net.plc.url, VITE_HANDLE_RESOLVER: net.pds.url, VITE_ALLOW_HTTP: 'true' },
     stdio: 'inherit',
   })
   const port = 4300 + Math.floor(Math.random() * 500)
@@ -80,7 +140,8 @@ try {
     }
   }
   process.on('exit', stopPreview)
-  const origin = `http://localhost:${port}`
+  // 127.0.0.1: where a loopback OAuth client is sent back to (main.ts moves localhost there).
+  const origin = `http://127.0.0.1:${port}`
   for (let i = 0; i < 50; i++) {
     try {
       if ((await fetch(origin)).ok) break
@@ -246,6 +307,105 @@ try {
     await page.getByRole('button', { name: 'Open' }).click()
     await page.getByRole('heading', { name: 'Tax papers' }).waitFor({ timeout: 20_000 })
     expect(page.url().includes('/open#at='), 'the address is the share\'s page')
+  })
+
+  // MARK: Signed in
+
+  const signedIn = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  currentPage = signedIn
+  signedIn.on('pageerror', (e) => console.log('  page error:', e.message))
+  const openFolder = async (name: string) => {
+    await signedIn.getByRole('button', { name: new RegExp(`^${name}( |$)`) }).click()
+    await signedIn.getByRole('heading', { name: new RegExp(`${name}$`) }).waitFor({ timeout: 20_000 })
+  }
+  const home$ = async () => {
+    await signedIn.getByRole('button', { name: 'My drive' }).click()
+    await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
+  }
+
+  await check('signing in goes through the PDS and lands on your drive', async () => {
+    await signedIn.goto(`${origin}/`)
+    await signedIn.getByLabel('Handle').fill('alice.test')
+    await signedIn.getByRole('button', { name: 'Sign in' }).click()
+    await signedIn.locator('input[name=password]').waitFor({ timeout: 20_000 })
+    await signedIn.locator('input[name=password]').fill('password')
+    await signedIn.getByRole('button', { name: 'Sign in' }).click()
+    const trust = signedIn.getByRole('checkbox', { name: /trust this app/ })
+    await trust.waitFor({ timeout: 20_000 })
+    await trust.check()
+    await signedIn.getByRole('button', { name: 'Authorize' }).click()
+    await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+    expect(await signedIn.getByText('@alice.test').isVisible(), 'the account is shown')
+    expect(new URL(signedIn.url()).pathname === '/', `back at / (${signedIn.url()})`)
+    await signedIn.screenshot({ path: join(out, 'my-drive.png') })
+  })
+
+  await check('shares waiting for you are listed, and open as a member', async () => {
+    const pending = signedIn.getByRole('region', { name: 'Shared with you' })
+    await pending.getByRole('link', { name: 'Garden' }).waitFor({ timeout: 30_000 })
+    const items = await pending.locator('li').count()
+    expect(items === 1, `${items} pending (only Garden should be)`)
+    expect(await pending.getByText('@bob.test').isVisible(), 'from bob')
+    await signedIn.screenshot({ path: join(out, 'pending.png') })
+    await pending.getByRole('link', { name: 'Garden' }).click()
+    await signedIn.getByRole('heading', { name: 'Garden' }).waitFor({ timeout: 20_000 })
+    const r = await get(signedIn, await downloadUrl(signedIn, 'tomatoes.txt'))
+    expect(same(r.bytes, garden.files['tomatoes.txt']!), 'tomatoes.txt matches')
+    await signedIn.goto(`${origin}/`)
+    await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+  })
+
+  await check('your own files download, through your PDS', async () => {
+    const r = await get(signedIn, await downloadUrl(signedIn, 'notes.txt'))
+    expect(same(r.bytes, home.files['notes.txt']!), 'notes.txt matches')
+    await openFolder('Docs')
+    const md = await get(signedIn, await downloadUrl(signedIn, 'todo.md'))
+    expect(same(md.bytes, home.files['todo.md']!), 'todo.md matches')
+    await home$()
+  })
+
+  await check("a share you're a member of opens in its folder, with a member's credential", async () => {
+    await openFolder('From Bob')
+    const r = await get(signedIn, await downloadUrl(signedIn, 'soup.txt'))
+    expect(same(r.bytes, recipes.files['soup.txt']!), 'soup.txt matches')
+    await signedIn.screenshot({ path: join(out, 'mounted-share.png') })
+    await home$()
+  })
+
+  await check('an encrypted share mounted from its link decrypts', async () => {
+    await openFolder('From Carol')
+    const r = await get(signedIn, await downloadUrl(signedIn, 'secret.txt'))
+    expect(same(r.bytes, carols.files['secret.txt']!), 'secret.txt matches')
+    await home$()
+  })
+
+  await check('your own share opens through your PDS', async () => {
+    await openFolder('Trip')
+    const r = await get(signedIn, await downloadUrl(signedIn, 'map.bin'))
+    expect(same(r.bytes, trip.files['map.bin']!), 'map.bin matches')
+    await home$()
+  })
+
+  await check("a mount that can't be read is held, with why, not shown empty", async () => {
+    await openFolder('Old stuff')
+    await signedIn.getByRole('alert').filter({ hasText: 'Deleted' }).waitFor({ timeout: 10_000 })
+    await signedIn.screenshot({ path: join(out, 'held-mount.png') })
+    await home$()
+  })
+
+  await check('a reload stays signed in', async () => {
+    await signedIn.reload()
+    await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+  })
+
+  await check('signing out forgets the session and everything with it', async () => {
+    await signedIn.getByRole('button', { name: 'Sign out' }).click()
+    await signedIn.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    const databases = await signedIn.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))
+    expect(!databases.includes('atdrive-auth'), `databases left: ${databases.join(', ')}`)
+    await signedIn.reload()
+    await signedIn.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    expect(!(await signedIn.getByText('@alice.test').isVisible()), 'no account shown')
   })
 
   await browser.close()

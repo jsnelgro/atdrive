@@ -7,7 +7,7 @@ import Test exposing (Test, describe, test)
 
 node : String -> String -> Maybe String -> Kind -> Node
 node id name parent kind =
-    { id = id, name = name, parent = parent, kind = kind, size = Nothing, sha256 = Nothing, createdAt = Nothing, modifiedAt = Nothing, chunks = [] }
+    { id = id, name = name, parent = parent, kind = kind, size = Nothing, sha256 = Nothing, createdAt = Nothing, modifiedAt = Nothing, chunks = [], mount = Nothing }
 
 
 names : List Node -> List String

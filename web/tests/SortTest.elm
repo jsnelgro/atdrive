@@ -8,7 +8,7 @@ import Test exposing (Test, describe, test)
 
 node : String -> Kind -> Maybe Int -> Maybe String -> Node
 node name kind size modified =
-    { id = name, name = name, parent = Nothing, kind = kind, size = size, sha256 = Nothing, createdAt = Nothing, modifiedAt = modified, chunks = [] }
+    { id = name, name = name, parent = Nothing, kind = kind, size = size, sha256 = Nothing, createdAt = Nothing, modifiedAt = modified, chunks = [], mount = Nothing }
 
 
 nodes : List Node

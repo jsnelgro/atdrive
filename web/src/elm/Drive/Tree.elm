@@ -1,5 +1,5 @@
 module Drive.Tree exposing
-    ( Tree, Node, Kind(..), Chunk, Unreadable
+    ( Tree, Node, Kind(..), Chunk, Unreadable, MountInfo
     , fromNodes, children, get, ancestors, files, isEmpty
     , kindToString, kindFromString
     )
@@ -11,7 +11,7 @@ moved into each other: rather than hide those, they're shown at the top. Records
 read are kept apart (`unreadable`): they exist, so they're never treated as deleted. Whatever is
 inside one stays there, unreachable, since its name and place are unknown.
 
-@docs Tree, Node, Kind, Chunk, Unreadable
+@docs Tree, Node, Kind, Chunk, Unreadable, MountInfo
 @docs fromNodes, children, get, ancestors, files, isEmpty
 @docs kindToString, kindFromString
 
@@ -38,6 +38,18 @@ type alias Node =
     , createdAt : Maybe String
     , modifiedAt : Maybe String
     , chunks : List Chunk
+    , mount : Maybe MountInfo
+    }
+
+
+{-| Where a mount's contents are: another space (`MountInfo` in the Swift client). `linkKey`: an
+encrypted share opened from its link. `encrypted`: it was encrypted when mounted, so it can't
+become plain.
+-}
+type alias MountInfo =
+    { space : String
+    , linkKey : Maybe String
+    , encrypted : Bool
     }
 
 

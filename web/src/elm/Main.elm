@@ -17,7 +17,7 @@ import Json.Decode as Decode
 import Link
 import MarkdownView
 import Mime
-import Protocol exposing (FromWorker(..), ShareView, ToWorker(..))
+import Protocol exposing (Account, FromWorker(..), Pending, ShareView, Source(..), ToWorker(..))
 import Task
 import Time
 import Timestamp
@@ -58,18 +58,46 @@ type alias Model =
     , nextRequest : Int
     , sort : Sort
     , renderMarkdown : Bool
+    , account : AccountState
+    , url : Url
+    , pending : List Pending
     }
 
 
+type AccountState
+    = Checking
+    | Out
+    | In Account
+
+
 type Page
-    = Home { input : String, problem : Maybe String }
-    | Opening { request : Int, link : String }
+    = Home HomeForm
+    | Starting
+    | SigningIn
+    | Opening { request : Int, link : String, source : Source }
     | Failed { title : String, detail : String }
     | Viewing Viewer
 
 
+{-| The start page, signed out: signing in, or opening a link.
+-}
+type alias HomeForm =
+    { input : String
+    , problem : Maybe String
+    , handle : String
+    , signInProblem : Maybe String
+    , signingIn : Bool
+    }
+
+
+emptyForm : HomeForm
+emptyForm =
+    { input = "", problem = Nothing, handle = "", signInProblem = Nothing, signingIn = False }
+
+
 type alias Viewer =
-    { link : String
+    { source : Source
+    , link : String
     , share : ShareView
     , folder : Maybe String
     , selected : Maybe String
@@ -90,6 +118,9 @@ type Msg
     | UrlChanged Url
     | Typed String
     | Submitted
+    | TypedHandle String
+    | SubmittedSignIn
+    | SignOutClicked
     | FromWorker Decode.Value
     | OpenFolder (Maybe String)
     | Select Node
@@ -120,18 +151,26 @@ init flags url key =
         , built = flags.built
         , commit = flags.commit
         , zone = Time.utc
-        , page = Home { input = "", problem = Nothing }
+        , page = Starting
         , nextRequest = 1
         , sort = Sort.default
         , renderMarkdown = True
+        , account = Checking
+        , url = url
+        , pending = []
         }
-        |> Tuple.mapSecond (\cmd -> Cmd.batch [ cmd, Task.perform GotZone Time.here ])
+        |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here ])
 
 
-{-| What an address shows: a link opens its share; anything else is the start page.
+{-| What an address shows: a link opens its share; the start page is your drive, or signing in;
+`/oauth/callback` finishes signing in.
 -}
 route : Url -> Model -> ( Model, Cmd Msg )
-route url model =
+route url modelBefore =
+    let
+        model =
+            { modelBefore | url = url }
+    in
     case Link.fromUrl url of
         Just _ ->
             let
@@ -180,14 +219,68 @@ route url model =
                 , Cmd.none
                 )
 
+            else if url.path == "/oauth/callback" then
+                case model.page of
+                    SigningIn ->
+                        ( model, Cmd.none )
+
+                    _ ->
+                        -- What the sign-in page sent back: in the fragment (or the query, for
+                        -- an error some servers report there).
+                        ( { model | page = SigningIn }
+                        , send (CompleteSignIn { params = Maybe.withDefault "" (orElse url.fragment url.query) })
+                        )
+
             else
-                ( { model | page = Home { input = "", problem = Nothing } }, Cmd.none )
+                case ( model.account, model.page ) of
+                    ( Checking, _ ) ->
+                        ( { model | page = Starting }, Cmd.none )
+
+                    ( Out, Home _ ) ->
+                        ( model, Cmd.none )
+
+                    ( Out, _ ) ->
+                        ( { model | page = Home emptyForm }, Cmd.none )
+
+                    ( In _, Viewing viewer ) ->
+                        if viewer.source == FromHome then
+                            ( model, Cmd.none )
+
+                        else
+                            openHome model
+
+                    ( In _, Opening { source } ) ->
+                        if source == FromHome then
+                            ( model, Cmd.none )
+
+                        else
+                            openHome model
+
+                    ( In _, _ ) ->
+                        openHome model
+
+
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse second first =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            second
 
 
 open : String -> Model -> ( Model, Cmd Msg )
 open link model =
-    ( { model | page = Opening { request = model.nextRequest, link = link }, nextRequest = model.nextRequest + 1 }
+    ( { model | page = Opening { request = model.nextRequest, link = link, source = FromLink }, nextRequest = model.nextRequest + 1 }
     , send (OpenLink { request = model.nextRequest, link = link })
+    )
+
+
+openHome : Model -> ( Model, Cmd Msg )
+openHome model =
+    ( { model | page = Opening { request = model.nextRequest, link = "", source = FromHome }, nextRequest = model.nextRequest + 1 }
+    , send (OpenHome { request = model.nextRequest })
     )
 
 
@@ -217,26 +310,37 @@ update msg model =
             route url model
 
         Typed input ->
-            case model.page of
-                Home _ ->
-                    ( { model | page = Home { input = input, problem = Nothing } }, Cmd.none )
-
-                _ ->
-                    ( model, Cmd.none )
+            mapForm (\form -> ( { form | input = input, problem = Nothing }, Cmd.none )) model
 
         Submitted ->
-            case model.page of
-                Home { input } ->
-                    case Link.parse input of
+            mapForm
+                (\form ->
+                    case Link.parse form.input of
                         Just link ->
                             -- Through the address bar, so the page's address is the share's.
-                            ( model, Nav.pushUrl model.key (Link.webUrl model.origin link) )
+                            ( form, Nav.pushUrl model.key (Link.webUrl model.origin link) )
 
                         Nothing ->
-                            ( { model | page = Home { input = input, problem = Just "That isn't a link to a share." } }, Cmd.none )
+                            ( { form | problem = Just "That isn't a link to a share." }, Cmd.none )
+                )
+                model
 
-                _ ->
-                    ( model, Cmd.none )
+        TypedHandle handle ->
+            mapForm (\form -> ( { form | handle = handle, signInProblem = Nothing }, Cmd.none )) model
+
+        SubmittedSignIn ->
+            mapForm
+                (\form ->
+                    if String.isEmpty (String.trim form.handle) then
+                        ( form, Cmd.none )
+
+                    else
+                        ( { form | signingIn = True, signInProblem = Nothing }, send (SignIn { input = form.handle }) )
+                )
+                model
+
+        SignOutClicked ->
+            ( model, send SignOut )
 
         FromWorker value ->
             case Decode.decodeValue Protocol.fromWorkerDecoder value of
@@ -305,8 +409,18 @@ select id viewer =
                 , files = Dict.insert id Preparing viewer.files
                 , requests = Dict.insert request id viewer.requests
               }
-            , send (PrepareFile { request = request, file = id })
+            , send (PrepareFile { request = request, file = id, from = viewer.source })
             )
+
+
+mapForm : (HomeForm -> ( HomeForm, Cmd Msg )) -> Model -> ( Model, Cmd Msg )
+mapForm f model =
+    case model.page of
+        Home form ->
+            Tuple.mapFirst (\v -> { model | page = Home v }) (f form)
+
+        _ ->
+            ( model, Cmd.none )
 
 
 mapViewer : (Viewer -> ( Viewer, Cmd Msg )) -> Model -> ( Model, Cmd Msg )
@@ -329,7 +443,8 @@ fromTheWorker fromWorkerMessage model =
             else
                 let
                     viewer =
-                        { link = opening.link
+                        { source = opening.source
+                        , link = opening.link
                         , share = share
                         , folder = Nothing
                         , selected = Nothing
@@ -352,6 +467,48 @@ fromTheWorker fromWorkerMessage model =
 
             else
                 ( { model | page = Failed { title = title, detail = detail } }, Cmd.none )
+
+        ( SignedIn account, _ ) ->
+            let
+                signedIn =
+                    { model | account = In account }
+            in
+            if model.url.path == "/oauth/callback" then
+                ( signedIn, Nav.replaceUrl model.key "/" )
+
+            else
+                route model.url signedIn
+
+        ( SignedOut, _ ) ->
+            let
+                signedOut =
+                    { model | account = Out, pending = [] }
+            in
+            case model.page of
+                Viewing viewer ->
+                    if viewer.source == FromHome then
+                        ( { signedOut | page = Home emptyForm }, Nav.pushUrl model.key "/" )
+
+                    else
+                        ( signedOut, Cmd.none )
+
+                _ ->
+                    route model.url signedOut
+
+        ( PendingShares shares, _ ) ->
+            ( { model | pending = shares }, Cmd.none )
+
+        ( GoSignIn { url }, _ ) ->
+            ( model, Nav.load url )
+
+        ( SignInFailed { message }, SigningIn ) ->
+            ( { model | page = Failed { title = "Couldn't sign in", detail = message } }, Cmd.none )
+
+        ( SignInFailed { message }, Home form ) ->
+            ( { model | page = Home { form | signInProblem = Just message, signingIn = False } }, Cmd.none )
+
+        ( SignInFailed _, Starting ) ->
+            route model.url { model | account = Out }
 
         ( FileReady { file, url, downloadUrl }, Viewing _ ) ->
             mapViewer
@@ -395,7 +552,9 @@ view model =
     , body =
         [ div [ class "app" ]
             [ header [ class "top" ]
-                [ a [ class "wordmark", href "/" ] [ text "ATDrive" ] ]
+                [ a [ class "wordmark", href "/" ] [ text "ATDrive" ]
+                , accountArea model
+                ]
             , main_ [] [ page model ]
             , footer [ class "foot" ]
                 [ text
@@ -410,47 +569,112 @@ view model =
     }
 
 
+{-| Who's signed in, and signing out; or a way to sign in.
+-}
+accountArea : Model -> Html Msg
+accountArea model =
+    case model.account of
+        In account ->
+            div [ class "account" ]
+                [ span [ class "who", Attr.title account.did ] [ text (Maybe.map ((++) "@") account.handle |> Maybe.withDefault account.did) ]
+                , button [ class "link", onClick SignOutClicked ] [ text "Sign out" ]
+                ]
+
+        Out ->
+            case model.page of
+                Home _ ->
+                    text ""
+
+                _ ->
+                    a [ class "account subtle", href "/" ] [ text "Sign in" ]
+
+        Checking ->
+            text ""
+
+
+spinner : Html msg
+spinner =
+    section [ class "card status", Attr.attribute "aria-live" "polite", Attr.attribute "aria-label" "Loading" ]
+        [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] [] ]
+
+
 page : Model -> Html Msg
 page model =
     case model.page of
-        Home home ->
-            section [ class "card home" ]
-                [ h1 [] [ text "Open a shared link" ]
-                , form [ onSubmit Submitted, class "paste" ]
-                    [ label [ Attr.for "link", class "visually-hidden" ] [ text "Link" ]
-                    , input
-                        [ Attr.id "link"
-                        , Attr.value home.input
-                        , onInput Typed
-                        , Attr.placeholder "https://atdrive.app/open#at=…"
-                        , Attr.autofocus True
-                        , Attr.attribute "autocomplete" "off"
-                        , Attr.spellcheck False
-                        ]
-                        []
-                    , button [ Attr.type_ "submit", class "primary" ] [ text "Open" ]
-                    ]
-                , case home.problem of
-                    Just problem ->
-                        p [ class "problem", Attr.attribute "role" "alert" ] [ text problem ]
+        Starting ->
+            spinner
 
-                    Nothing ->
-                        text ""
+        SigningIn ->
+            spinner
+
+        Home home ->
+            div [ class "home" ]
+                [ section [ class "card" ]
+                    [ h1 [] [ text "Sign in" ]
+                    , form [ onSubmit SubmittedSignIn, class "paste" ]
+                        [ label [ Attr.for "handle", class "visually-hidden" ] [ text "Handle" ]
+                        , input
+                            [ Attr.id "handle"
+                            , Attr.value home.handle
+                            , onInput TypedHandle
+                            , Attr.placeholder "you.bsky.social"
+                            , Attr.autofocus True
+                            , Attr.attribute "autocomplete" "username"
+                            , Attr.attribute "autocapitalize" "none"
+                            , Attr.spellcheck False
+                            ]
+                            []
+                        , button [ Attr.type_ "submit", class "primary", Attr.disabled home.signingIn ] [ text "Sign in" ]
+                        ]
+                    , case home.signInProblem of
+                        Just problem ->
+                            p [ class "problem", Attr.attribute "role" "alert" ] [ text problem ]
+
+                        Nothing ->
+                            text ""
+                    ]
+                , linkForm home
                 ]
 
         Opening _ ->
-            section [ class "card status", Attr.attribute "aria-live" "polite", Attr.attribute "aria-label" "Opening" ]
-                [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] [] ]
+            spinner
 
         Failed { title, detail } ->
             section [ class "card failed", Attr.attribute "role" "alert" ]
                 [ h1 [] [ text title ]
                 , p [] [ text detail ]
-                , a [ href "/", class "button" ] [ text "Open another link" ]
+                , a [ href "/", class "button" ] [ text "Back" ]
                 ]
 
         Viewing viewer ->
             viewShare model viewer
+
+
+linkForm : HomeForm -> Html Msg
+linkForm home =
+    section [ class "card" ]
+        [ h2 [] [ text "Open a shared link" ]
+        , form [ onSubmit Submitted, class "paste" ]
+            [ label [ Attr.for "link", class "visually-hidden" ] [ text "Link" ]
+            , input
+                [ Attr.id "link"
+                , Attr.value home.input
+                , onInput Typed
+                , Attr.placeholder "https://atdrive.app/open#at=…"
+                , Attr.autofocus True
+                , Attr.attribute "autocomplete" "off"
+                , Attr.spellcheck False
+                ]
+                []
+            , button [ Attr.type_ "submit", class "primary" ] [ text "Open" ]
+            ]
+        , case home.problem of
+            Just problem ->
+                p [ class "problem", Attr.attribute "role" "alert" ] [ text problem ]
+
+            Nothing ->
+                text ""
+        ]
 
 
 viewShare : Model -> Viewer -> Html Msg
@@ -469,8 +693,17 @@ viewShare model viewer =
 
               else
                 path viewer
-            , shareInfo viewer
+            , if viewer.source == FromLink then
+                shareInfo viewer
+
+              else
+                text ""
             ]
+        , if viewer.source == FromHome && viewer.folder == Nothing && not (List.isEmpty model.pending) then
+            pendingShares model
+
+          else
+            text ""
         , div
             [ class
                 (if selected == Nothing || share.isFile then
@@ -509,6 +742,43 @@ viewShare model viewer =
                         ++ (share.tree.unreadable |> List.map .reason |> unique |> String.join "; ")
                     )
                 ]
+        ]
+
+
+{-| Shares waiting for you: each opens like a link (as its members read it).
+-}
+pendingShares : Model -> Html Msg
+pendingShares model =
+    section [ class "pending", Attr.attribute "aria-label" "Shared with you" ]
+        [ h2 [] [ text "Shared with you" ]
+        , ul []
+            (List.map
+                (\p ->
+                    li []
+                        [ span
+                            [ class
+                                ("icon "
+                                    ++ (if p.isFile then
+                                            "file"
+
+                                        else
+                                            "shared"
+                                       )
+                                )
+                            ]
+                            []
+                        , case ( p.name, Link.parse p.space ) of
+                            ( Just name, Just link ) ->
+                                a [ class "name", href (Link.webUrl model.origin link) ] [ text name ]
+
+                            _ ->
+                                span [ class "name muted" ] [ text (Maybe.withDefault "A share" p.problem) ]
+                        , span [ class "muted" ] [ text (Maybe.map ((++) "@") p.ownerHandle |> Maybe.withDefault p.owner) ]
+                        , span [ class "muted date" ] [ text (day model p.sentAt) ]
+                        ]
+                )
+                model.pending
+            )
         ]
 
 
@@ -576,6 +846,9 @@ listing model viewer =
     let
         items =
             Tree.children viewer.folder viewer.share.tree |> Sort.sort model.sort
+
+        held =
+            viewer.folder |> Maybe.andThen (\folder -> Dict.get folder viewer.share.held)
     in
     div [ class "listing", Attr.attribute "role" "region", Attr.attribute "aria-label" "Contents" ]
         [ div [ class "list-head" ]
@@ -585,11 +858,17 @@ listing model viewer =
             , column model Sort.Created "Created"
             , column model Sort.Modified "Modified"
             ]
-        , if List.isEmpty items then
-            p [ class "empty muted" ] [ text "Empty folder" ]
+        , case held of
+            Just why ->
+                -- A mount that can't be read: held, never shown as empty.
+                p [ class "empty problem", Attr.attribute "role" "alert" ] [ text why ]
 
-          else
-            ul [] (List.map (row model viewer) items)
+            Nothing ->
+                if List.isEmpty items then
+                    p [ class "empty muted" ] [ text "Empty folder" ]
+
+                else
+                    ul [] (List.map (row model viewer) items)
         ]
 
 
@@ -644,11 +923,18 @@ row : Model -> Viewer -> Node -> Html Msg
 row model viewer node =
     li
         [ class
-            (if viewer.selected == Just node.id then
-                "selected"
+            (String.join " "
+                [ if viewer.selected == Just node.id then
+                    "selected"
 
-             else
-                ""
+                  else
+                    ""
+                , if Dict.member node.id viewer.share.held then
+                    "held"
+
+                  else
+                    ""
+                ]
             )
         ]
         [ button [ class "row", onClick (Select node) ]
@@ -682,7 +968,7 @@ iconClass node =
             "folder"
 
         Mount ->
-            "folder shared"
+            "shared"
 
         File ->
             case Mime.preview (Mime.fromName node.name) of

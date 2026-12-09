@@ -4,13 +4,14 @@ import * as ConcurrentTask from '@andrewmacmurray/elm-concurrent-task'
 import type { Handlers } from '../../generated/ts/services.ts'
 // @ts-expect-error: compiled by vite-plugin-elm
 import { Elm } from '../elm/Worker.elm'
+import { authHandlers } from './services/auth.ts'
 import { cryptoHandlers } from './services/crypto.ts'
 import { filesHandlers, servePort } from './services/files.ts'
 import { identityHandlers } from './services/identity.ts'
 import { spaceHandlers } from './services/space.ts'
 
 /** Every service: `tsc` fails here if one is missing or doesn't match its schema. */
-const handlers: Handlers = { ...cryptoHandlers, ...filesHandlers, ...identityHandlers, ...spaceHandlers }
+const handlers: Handlers = { ...authHandlers, ...cryptoHandlers, ...filesHandlers, ...identityHandlers, ...spaceHandlers }
 
 type Ports = {
   fromPage: { send(value: unknown): void }

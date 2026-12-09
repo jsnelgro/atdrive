@@ -8,57 +8,227 @@
       "mapping": {
         "notShared": {},
         "deleted": {},
-        "suspended": { "properties": { "reason": { "type": "string" } } },
+        "suspended": {
+          "properties": {
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
         "appNotAllowed": {},
-        "unverified": { "properties": { "message": { "type": "string" } } },
-        "network": { "properties": { "message": { "type": "string" } } },
+        "unverified": {
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "network": {
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          }
+        },
         "failed": {
-          "properties": { "message": { "type": "string" } },
-          "optionalProperties": { "error": { "type": "string" }, "status": { "type": "int" } }
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          },
+          "optionalProperties": {
+            "error": {
+              "type": "string"
+            },
+            "status": {
+              "type": "int"
+            }
+          }
         }
       }
     },
     "StoredRecord": {
       "description": "A record as the repo holds it, in atproto JSON (bytes as {\"$bytes\"}, blobs as blob refs), its CID checked against the verified commit.",
       "properties": {
-        "collection": { "type": "string" },
-        "rkey": { "type": "string" },
-        "cid": { "type": "string" },
-        "value": { "type": "json" }
+        "collection": {
+          "type": "string"
+        },
+        "rkey": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "value": {
+          "type": "json"
+        }
+      }
+    },
+    "Writer": {
+      "properties": {
+        "did": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "string"
+        }
       }
     }
   },
   "functions": {
     "connect": {
-      "description": "Gets a credential for `space` (its at:// address) from `pds`, its authority's PDS. The session renews it as needed.",
-      "args": { "properties": { "space": { "type": "string" }, "pds": { "type": "string" } } },
-      "returns": {
-        "properties": { "session": { "type": "string" } },
-        "optionalProperties": { "spaceRev": { "type": "string" } }
-      },
-      "errors": { "ref": "Error" }
-    },
-    "readRepo": {
-      "description": "Every record `repo` has in the session's space, in one verified listing: the commit checked with its MAC (keyed by `kemKey`, the repo owner's #atproto_kem), and every record's CID against it.",
+      "description": "Gets a credential for `space` (its at:// address) from `pds`, its authority's PDS. Signed in, it's traded for a delegation token from the account's own PDS (a member's access); signed out, there's none (only a public space lets that through). The session renews it as needed.",
       "args": {
         "properties": {
-          "session": { "type": "string" },
-          "repo": { "type": "string" },
-          "kemKey": { "type": "string" }
+          "space": {
+            "type": "string"
+          },
+          "pds": {
+            "type": "string"
+          }
+        },
+        "optionalProperties": {
+          "delegated": {
+            "type": "boolean"
+          }
         }
       },
       "returns": {
         "properties": {
-          "rev": { "type": "string" },
-          "records": { "elements": { "ref": "StoredRecord" } }
+          "session": {
+            "type": "string"
+          }
+        },
+        "optionalProperties": {
+          "spaceRev": {
+            "type": "string"
+          }
         }
       },
-      "errors": { "ref": "Error" }
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "openOwn": {
+      "description": "A session for one of the signed-in account's own spaces: read through its own PDS, with its OAuth session.",
+      "args": {
+        "properties": {
+          "space": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "readRepo": {
+      "description": "Every record `repo` has in the session's space, in one verified listing: every record's CID checked against the commit, and the commit against its MAC (keyed by `kemKey`, the repo owner's #atproto_kem). Your own space, read through your own PDS, has no MAC: `kemKey` is left out.",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          }
+        },
+        "optionalProperties": {
+          "kemKey": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "rev": {
+            "type": "string"
+          },
+          "records": {
+            "elements": {
+              "ref": "StoredRecord"
+            }
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "listWriters": {
+      "description": "Who has written in the session's space, each with their repo's revision (`listWriters`): how an inbox finds its senders.",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "writers": {
+            "elements": {
+              "ref": "Writer"
+            }
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "listRecords": {
+      "description": "`repo`'s records of one collection in the session's space, every page, from `pds` (the repo owner's PDS, where a writer's records are; the space's host if left out). Not verified against a commit: for records that grant nothing (invites).",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          }
+        },
+        "optionalProperties": {
+          "pds": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "records": {
+            "elements": {
+              "ref": "StoredRecord"
+            }
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
     },
     "disconnect": {
       "description": "Forgets a session and its credential.",
-      "args": { "properties": { "session": { "type": "string" } } },
-      "returns": { "type": "unit" }
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      }
     }
   }
 }
