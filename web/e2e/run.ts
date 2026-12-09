@@ -237,6 +237,39 @@ try {
     await page.screenshot({ path: join(out, 'plain-file.png') })
   })
 
+  await check('a text preview is legible in dark mode and in light', async () => {
+    // What's painted, not what's styled: the plain-text page follows the browser's color scheme,
+    // and the frame showed Chrome's light text on a white background once.
+    const preview = page.locator('iframe[title="notes.txt"]')
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      await page.frameLocator('iframe[title="notes.txt"]').getByText('Packing list').waitFor({ timeout: 10_000 })
+      await page.waitForTimeout(200)
+      const png = (await preview.screenshot()).toString('base64')
+      if (scheme === 'dark') await page.screenshot({ path: join(out, 'dark-text.png') })
+      const spread = await page.evaluate(async (data) => {
+        const image = new Image()
+        image.src = `data:image/png;base64,${data}`
+        await image.decode()
+        const canvas = new OffscreenCanvas(image.width, image.height)
+        const context = canvas.getContext('2d')!
+        context.drawImage(image, 0, 0)
+        // Where the text is (its first lines, top left), clear of the frame's edges.
+        const pixels = context.getImageData(4, 4, Math.min(300, image.width - 8), 60).data
+        let min = 1
+        let max = 0
+        for (let i = 0; i < pixels.length; i += 4) {
+          const l = (0.2126 * pixels[i]! + 0.7152 * pixels[i + 1]! + 0.0722 * pixels[i + 2]!) / 255
+          min = Math.min(min, l)
+          max = Math.max(max, l)
+        }
+        return max - min
+      }, png)
+      expect(spread > 0.5, `in ${scheme} mode the text barely stands out (luminance spread ${spread.toFixed(2)})`)
+    }
+    await page.emulateMedia({ colorScheme: null })
+  })
+
   await check('a file of several chunks downloads whole, and in ranges', async () => {
     await page.getByRole('button', { name: 'Holiday photos' }).click()
     const url = await downloadUrl(page, 'big.bin')
