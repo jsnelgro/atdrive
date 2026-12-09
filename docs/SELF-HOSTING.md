@@ -57,6 +57,12 @@ the published fingerprint, so people couldn't tell it from a tampered one.
   - `Cache-Control: public, max-age=31536000, immutable` on `/assets/*`. Their names carry their
     hash, so they never change.
 
+### Cloudflare Workers
+
+my.atdrive.app runs this way: Workers static assets serving the release's files with its
+`_headers`. [CLOUDFLARE.md](CLOUDFLARE.md) has the setup (`web/wrangler.toml`), including a
+small Worker that writes `client-metadata.json` for whichever host it's asked on.
+
 ### Netlify and Cloudflare Pages
 
 Both read `_headers`, so the headers are done. Cloudflare Pages serves `index.html` for unknown

@@ -27,7 +27,8 @@ published (and the page moves itself to 127.0.0.1, where sign-in sends you back)
 with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build` to write it, or fill in
 `dist/client-metadata.template.json` with `hosting/configure.sh` as a release does.
 
-**Hosting** it, yours or `my.atdrive.app`: [docs/SELF-HOSTING.md](../docs/SELF-HOSTING.md). `npm
+**Hosting** it: [docs/SELF-HOSTING.md](../docs/SELF-HOSTING.md); my.atdrive.app, and a Preview
+of each pull request, are on Cloudflare: [docs/CLOUDFLARE.md](../docs/CLOUDFLARE.md). `npm
 run build` makes a release: `dist/release.json` lists every file's SHA-256, and its own SHA-256
 is the release's fingerprint (`vite/hosting.ts`). The build is reproducible, puts the CSP
 (`src/ts/csp.ts`) in `index.html`, and writes `_headers`. The service worker installs a release
