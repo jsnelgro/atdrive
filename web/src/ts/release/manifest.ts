@@ -61,6 +61,9 @@ export const shortFingerprint = (fingerprint: string) => fingerprint.slice(0, 32
 const types: Record<string, string> = {
   html: 'text/html; charset=utf-8',
   js: 'text/javascript; charset=utf-8',
+  // pdf.js's worker is a module (`pdf.worker.min-….mjs`): a module script served as anything
+  // but JavaScript is refused.
+  mjs: 'text/javascript; charset=utf-8',
   css: 'text/css; charset=utf-8',
   json: 'application/json',
   webmanifest: 'application/manifest+json',

@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { contentSecurityPolicy } from '../../src/ts/csp.ts'
-import { decodeRelease, encodeRelease, isPerHost, type Release, sha256Hex } from '../../src/ts/release/manifest.ts'
+import { contentType, decodeRelease, encodeRelease, isPerHost, type Release, sha256Hex } from '../../src/ts/release/manifest.ts'
 
 const hash = 'a'.repeat(64)
 const release: Release = { app: 'atdrive-web', version: '0.7.0', commit: 'abc', files: { '/sw.js': hash, '/index.html': hash } }
@@ -39,6 +39,12 @@ describe('release.json', () => {
   it('leaves out what every host serves its own way', () => {
     for (const path of ['/client-metadata.json', '/client-metadata.template.json', '/_headers', '/.well-known/x']) expect(isPerHost(path)).toBe(true)
     for (const path of ['/index.html', '/sw.js', '/assets/main-abc.js']) expect(isPerHost(path)).toBe(false)
+  })
+
+  it('serves every script as JavaScript, pdf.js\'s module worker (.mjs) too, and wasm as wasm', () => {
+    expect(contentType('/assets/main-abc.js')).toMatch(/^text\/javascript/)
+    expect(contentType('/assets/pdf.worker.min-abc.mjs')).toMatch(/^text\/javascript/)
+    expect(contentType('/pdfjs/openjpeg.wasm')).toBe('application/wasm')
   })
 })
 

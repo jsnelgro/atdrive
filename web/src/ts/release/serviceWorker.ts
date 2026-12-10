@@ -170,7 +170,7 @@ async function accept(fingerprint: string): Promise<void> {
 
 const pageHeaders = (path: string) => {
   const headers = new Headers({ 'content-type': contentType(path), 'x-content-type-options': 'nosniff' })
-  if (path.endsWith('.html') || path.endsWith('.js')) {
+  if (path.endsWith('.html') || path.endsWith('.js') || path.endsWith('.mjs')) {
     // The page's policy, with what only a header can say (`frame-ancestors`); the workers' too.
     headers.set('content-security-policy', contentSecurityPolicy({ allowHttp: import.meta.env.VITE_ALLOW_HTTP === 'true', header: true }))
     headers.set('referrer-policy', 'no-referrer')
