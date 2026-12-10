@@ -5,9 +5,11 @@ port module Main exposing (main)
 -}
 
 import Browser
+import Browser.Events
 import Browser.Navigation as Nav
 import Dict exposing (Dict)
 import Drive.Device as Device exposing (Lock(..), Refusal(..))
+import Drive.Offline as Offline
 import Drive.Sort as Sort exposing (Sort)
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
 import Html exposing (Html, a, button, div, footer, form, h1, h2, header, iframe, img, input, label, li, main_, nav, ol, p, section, span, text, ul)
@@ -19,7 +21,8 @@ import Link
 import Location
 import MarkdownView
 import Mime
-import Protocol exposing (Account, FromWorker(..), Pending, ShareView, Source(..), ToWorker(..), Unlocking(..))
+import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
+import Set exposing (Set)
 import Task
 import Time
 import Timestamp
@@ -34,6 +37,11 @@ port toWorker : Decode.Value -> Cmd msg
 
 
 port fromWorker : (Decode.Value -> msg) -> Sub msg
+
+
+{-| The window got focus (src/ts/main.ts): a moment to sync.
+-}
+port windowFocused : (Decode.Value -> msg) -> Sub msg
 
 
 
@@ -63,6 +71,11 @@ type alias Model =
     , account : AccountState
     , url : Url
     , pending : List Pending
+    , sync : Maybe SyncState
+    , offline : Maybe OfflineState
+    , pins : Set String
+    , available : Set String
+    , visible : Bool
     }
 
 
@@ -149,6 +162,9 @@ type Msg
     | Unlock Unlocking
     | TypedRecoveryKey String
     | CheckApproval
+    | VisibilityChanged Browser.Events.Visibility
+    | Poll
+    | KeepOffline String Bool
 
 
 main : Program Flags Model Msg
@@ -165,6 +181,26 @@ main =
 
 subscriptions : Model -> Sub Msg
 subscriptions model =
+    Sub.batch
+        [ pageSubscriptions model
+        , Browser.Events.onVisibilityChange VisibilityChanged
+        , windowFocused (\_ -> Poll)
+        , case model.account of
+            In _ ->
+                -- The drive is synced while it's in view (write notifications need a server).
+                if model.visible then
+                    Time.every 60000 (\_ -> Poll)
+
+                else
+                    Sub.none
+
+            _ ->
+                Sub.none
+        ]
+
+
+pageSubscriptions : Model -> Sub Msg
+pageSubscriptions model =
     case model.page of
         Locked { busy, locked } ->
             case ( busy, locked.lock ) of
@@ -194,6 +230,11 @@ init flags url key =
         , account = Checking
         , url = url
         , pending = []
+        , sync = Nothing
+        , offline = Nothing
+        , pins = Set.empty
+        , available = Set.empty
+        , visible = True
         }
         |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here ])
 
@@ -411,6 +452,18 @@ send =
     Protocol.encodeToWorker >> toWorker
 
 
+{-| Asks for the drive to be brought up to date (the worker skips it if it just was).
+-}
+syncNow : Model -> Cmd msg
+syncNow model =
+    case model.account of
+        In _ ->
+            send (SyncNow { force = False })
+
+        _ ->
+            Cmd.none
+
+
 
 -- UPDATE
 
@@ -521,6 +574,18 @@ update msg model =
 
                 _ ->
                     ( model, Cmd.none )
+
+        VisibilityChanged Browser.Events.Visible ->
+            ( { model | visible = True }, syncNow model )
+
+        VisibilityChanged Browser.Events.Hidden ->
+            ( { model | visible = False }, Cmd.none )
+
+        Poll ->
+            ( model, syncNow model )
+
+        KeepOffline id on ->
+            ( model, send (Protocol.KeepOffline { id = id, on = on }) )
 
         GotMarkdown file result ->
             mapViewer
@@ -670,7 +735,7 @@ fromTheWorker fromWorkerMessage model =
         ( SignedOut, _ ) ->
             let
                 signedOut =
-                    { model | account = Out, pending = [] }
+                    { model | account = Out, pending = [], sync = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty }
             in
             case model.page of
                 Viewing viewer ->
@@ -685,6 +750,47 @@ fromTheWorker fromWorkerMessage model =
 
         ( PendingShares shares, _ ) ->
             ( { model | pending = shares }, Cmd.none )
+
+        ( HomeChanged { share }, Viewing viewer ) ->
+            if viewer.source == FromHome then
+                let
+                    -- A file that changed is asked for again (its chunks are new).
+                    version tree id =
+                        Tree.get id tree |> Maybe.map (\n -> ( n.size, n.modifiedAt, n.sha256 ))
+
+                    same id _ =
+                        version viewer.share.tree id == version share.tree id
+                in
+                goTo { viewer | share = share, files = Dict.filter same viewer.files, markdown = Dict.filter same viewer.markdown } model
+
+            else
+                ( model, Cmd.none )
+
+        ( HomeChanged { share }, Failed _ ) ->
+            -- Your drive couldn't be reached, and now it could.
+            case ( model.account, Link.fromUrl model.url ) of
+                ( In _, Nothing ) ->
+                    goTo
+                        { source = FromHome
+                        , link = ""
+                        , share = share
+                        , folder = Nothing
+                        , selected = Nothing
+                        , notFound = Nothing
+                        , files = Dict.empty
+                        , requests = Dict.empty
+                        , markdown = Dict.empty
+                        }
+                        model
+
+                _ ->
+                    ( model, Cmd.none )
+
+        ( Syncing state, _ ) ->
+            ( { model | sync = Just state }, Cmd.none )
+
+        ( Offline state, _ ) ->
+            ( { model | offline = Just state, pins = Set.fromList state.pinned, available = Set.fromList state.available }, Cmd.none )
 
         ( GoSignIn { url }, _ ) ->
             ( model, Nav.load url )
@@ -987,7 +1093,7 @@ viewShare model viewer =
                 shareInfo viewer
 
               else
-                text ""
+                driveInfo model viewer
             ]
         , case viewer.notFound of
             Just missing ->
@@ -1039,6 +1145,11 @@ viewShare model viewer =
                         ++ (share.tree.unreadable |> List.map .reason |> unique |> String.join "; ")
                     )
                 ]
+        , if viewer.source == FromHome then
+            storage model
+
+          else
+            text ""
         ]
 
 
@@ -1231,12 +1342,18 @@ row model viewer node =
 
                   else
                     ""
+                , if viewer.source == FromHome && isOffline model && node.kind == File && not (Set.member node.id (availableOf model)) then
+                    -- Offline, and not here: it won't open.
+                    "unavailable"
+
+                  else
+                    ""
                 ]
             )
         ]
         [ a [ class "row", href (addressOf viewer (Just node.id)) ]
             [ span [ class ("icon " ++ iconClass node) ] []
-            , span [ class "name" ] [ text node.name ]
+            , span [ class "name" ] (text node.name :: offlineMarks model viewer node)
             , span [ class "size muted" ]
                 [ text
                     (case node.kind of
@@ -1325,6 +1442,21 @@ fileView model viewer node =
                     )
                 )
             ]
+        , if viewer.source == FromHome then
+            div [ class "offline-file" ]
+                [ keepControl model viewer node.id
+                , if Set.member node.id (availableOf model) then
+                    span [ class "muted" ] [ text "Available offline" ]
+
+                  else if isOffline model then
+                    span [ class "problem" ] [ text "Not available offline: it opens once you're online." ]
+
+                  else
+                    text ""
+                ]
+
+          else
+            text ""
         , case Dict.get node.id viewer.files of
             Just (Ready { url, downloadUrl }) ->
                 div []
@@ -1342,6 +1474,162 @@ fileView model viewer node =
             _ ->
                 div [ class "status" ] [ div [ class "spinner" ] [] ]
         ]
+
+
+{-| How your drive stands: synced when, or offline (showing what was synced), and keeping the
+folder you're in offline.
+-}
+driveInfo : Model -> Viewer -> Html Msg
+driveInfo model viewer =
+    p [ class "meta muted" ]
+        [ case model.sync of
+            Just state ->
+                let
+                    at =
+                        state.syncedAt |> Maybe.map (Time.millisToPosix >> Timestamp.formatDateTime model.zone)
+                in
+                case ( state.unreachable, at ) of
+                    ( Just why, Just when ) ->
+                        span [ class "sync offline", Attr.title why ] [ text ("Offline · as of " ++ when) ]
+
+                    ( Just why, Nothing ) ->
+                        span [ class "sync offline", Attr.title why ] [ text "Offline" ]
+
+                    ( Nothing, _ ) ->
+                        if state.syncing then
+                            span [ class "sync" ] [ text "Syncing…" ]
+
+                        else
+                            case at of
+                                Just when ->
+                                    span [ class "sync" ] [ text ("Synced " ++ when) ]
+
+                                Nothing ->
+                                    text ""
+
+            Nothing ->
+                text ""
+        , case viewer.folder of
+            Just id ->
+                if Dict.member id viewer.share.held then
+                    text ""
+
+                else
+                    keepControl model viewer id
+
+            Nothing ->
+                text ""
+        ]
+
+
+{-| Keeping a file or folder offline: a toggle, or what keeps it already.
+-}
+keepControl : Model -> Viewer -> String -> Html Msg
+keepControl model viewer id =
+    case Offline.keptBy (pinsOf model) viewer.share.tree id of
+        Just by ->
+            if by == id then
+                button [ class "keep on", onClick (KeepOffline id False), Attr.attribute "aria-pressed" "true", Attr.title "Stop keeping it offline" ]
+                    [ text "Kept offline" ]
+
+            else
+                span [ class "keep-note" ]
+                    [ text
+                        ("Kept offline with "
+                            ++ (Tree.get by viewer.share.tree |> Maybe.map .name |> Maybe.withDefault "a folder above")
+                        )
+                    ]
+
+        Nothing ->
+            button [ class "keep", onClick (KeepOffline id True), Attr.attribute "aria-pressed" "false" ] [ text "Keep offline" ]
+
+
+{-| Marks on a row: kept offline, or available offline (every chunk here).
+-}
+offlineMarks : Model -> Viewer -> Node -> List (Html msg)
+offlineMarks model viewer node =
+    if viewer.source /= FromHome then
+        []
+
+    else if Set.member node.id (pinsOf model) then
+        [ span [ class "mark kept", Attr.title "Kept offline", Attr.attribute "aria-label" "Kept offline" ] [] ]
+
+    else if node.kind == File && Set.member node.id (availableOf model) then
+        [ span [ class "mark available", Attr.title "Available offline", Attr.attribute "aria-label" "Available offline" ] [] ]
+
+    else
+        []
+
+
+{-| What this browser keeps of the drive.
+-}
+storage : Model -> Html msg
+storage model =
+    case model.offline of
+        Just state ->
+            p [ class "muted note storage" ]
+                (List.filterMap identity
+                    [ Just
+                        (text
+                            ("This browser keeps "
+                                ++ formatSize state.kept
+                                ++ " offline and "
+                                ++ formatSize (max 0 (state.cached - state.kept))
+                                ++ " of recently opened files"
+                                ++ (case state.quota of
+                                        Just quota ->
+                                            ", of the " ++ formatSize quota ++ " it may use."
+
+                                        Nothing ->
+                                            "."
+                                   )
+                            )
+                        )
+                    , if state.fetching > 0 then
+                        Just
+                            (text
+                                (" Fetching "
+                                    ++ String.fromInt state.fetching
+                                    ++ (if state.fetching == 1 then
+                                            " file"
+
+                                        else
+                                            " files"
+                                       )
+                                    ++ " to keep offline…"
+                                )
+                            )
+
+                      else
+                        Nothing
+                    , if not state.persisted && not (List.isEmpty state.pinned) then
+                        Just (text " The browser may clear it if it runs short of space.")
+
+                      else
+                        Nothing
+                    , state.problem |> Maybe.map (\problem -> span [ class "problem" ] [ text (" " ++ problem) ])
+                    ]
+                )
+
+        Nothing ->
+            text ""
+
+
+pinsOf : Model -> Set String
+pinsOf =
+    .pins
+
+
+availableOf : Model -> Set String
+availableOf =
+    .available
+
+
+{-| The last sync couldn't reach the server: what's shown is what's kept here.
+-}
+isOffline : Model -> Bool
+isOffline model =
+    model.sync |> Maybe.andThen .unreachable |> (/=) Nothing
 
 
 {-| Markdown, rendered or as source.

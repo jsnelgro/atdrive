@@ -149,3 +149,16 @@ a.subtle:hover { color: var(--ink); }
 .lock .recovery label { flex-basis: 100%; }
 .lock .recovery input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .lock .problem { margin: 0; }
+
+/* Offline: how the drive stands, what's kept offline, what's here. */
+.sync.offline { color: var(--accent); }
+.keep { font: inherit; font-size: 0.85rem; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line); background: none; color: inherit; cursor: pointer; }
+.keep:hover { background: var(--hover); }
+.keep.on { border-color: var(--accent); color: var(--accent); }
+.keep-note { font-size: 0.85rem; color: var(--muted); }
+.offline-file { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 0.9rem; }
+.mark { display: inline-block; width: 7px; height: 7px; margin-left: 8px; border-radius: 50%; vertical-align: middle; }
+.mark.kept { background: var(--accent); }
+.mark.available { border: 1.5px solid var(--accent); width: 4px; height: 4px; }
+.listing li.unavailable .name, .listing li.unavailable .icon { opacity: 0.45; }
+.storage { font-size: 0.85rem; }

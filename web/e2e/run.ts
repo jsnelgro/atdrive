@@ -11,8 +11,10 @@ import { fileURLToPath } from 'node:url'
 import { TestNetworkNoAppView } from '@atproto/dev-env'
 import { chromium, type Page } from 'playwright-core'
 import {
+  addFile,
   approve,
   createAccount,
+  deleteNode,
   createInbox,
   deviceRecords,
   invite,
@@ -31,6 +33,7 @@ mkdirSync(out, { recursive: true })
 let failures = 0
 let currentPage: Page | undefined
 async function check(name: string, f: () => Promise<void>) {
+  if (process.env.E2E_ONLY && !new RegExp(process.env.E2E_ONLY).test(name)) return
   try {
     await f()
     console.log(`✔ ${name}`)
@@ -516,6 +519,163 @@ try {
     await signedIn.getByLabel('Handle').waitFor({ timeout: 20_000 })
     expect(!(await signedIn.getByText('@alice.test').isVisible()), 'no account shown')
   })
+
+  // MARK: Offline
+
+  // A browser of its own (its own storage): alice signs in again, and the drive is kept here.
+  const offline = await browser.newContext({ viewport: { width: 1200, height: 800 } })
+  const off = await offline.newPage()
+  currentPage = off
+  off.on('pageerror', (e) => console.log('  page error:', e.message))
+  if (process.env.E2E_DEBUG) {
+    off.on('console', (m) => console.log('  console:', m.text()))
+    off.on('worker', (w) => w.on('console', (m) => console.log('  worker:', m.text())))
+  }
+  /** How many chunks this browser has cached (OPFS `chunks/`). */
+  const cachedChunks = (p: Page) =>
+    p.evaluate(async () => {
+      try {
+        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('chunks')
+        let n = 0
+        for await (const _ of (dir as unknown as { keys(): AsyncIterable<string> }).keys()) n++
+        return n
+      } catch {
+        return 0
+      }
+    })
+  const until = async (what: string, f: () => Promise<boolean>, timeout = 20_000) => {
+    for (const start = Date.now(); Date.now() - start < timeout; await new Promise((r) => setTimeout(r, 250))) if (await f()) return
+    throw new Error(`never: ${what}`)
+  }
+  /** The window gets focus: the page asks for a sync (which the worker skips if it synced in
+   * the last 15 seconds). */
+  const poke = (p: Page) => p.evaluate(() => window.dispatchEvent(new Event('focus')))
+  /** Pokes until `locator` is in the state wanted: the next sync that runs brings it. */
+  const syncUntil = async (p: Page, locator: ReturnType<Page['locator']>, state: 'visible' | 'detached' = 'visible') => {
+    for (const start = Date.now(); Date.now() - start < 40_000; ) {
+      await poke(p)
+      try {
+        await locator.waitFor({ state, timeout: 2_000 })
+        return
+      } catch {
+        // Not yet.
+      }
+    }
+    throw new Error(`never ${state}: ${locator}`)
+  }
+  const openIn = async (p: Page, name: string) => {
+    await p.getByRole('link', { name: new RegExp(`^${name}( |$)`) }).click()
+    await p.getByRole('heading', { name: new RegExp(`${name}$`) }).waitFor({ timeout: 20_000 })
+  }
+  const homeIn = async (p: Page) => {
+    await p.getByRole('link', { name: 'My drive' }).click()
+    await p.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
+  }
+
+  await check('signed in, the drive is synced, its records only: no file is fetched', async () => {
+    await off.goto(origin)
+    await off.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
+    await signIn(off, 'alice.test')
+    await off.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+    await off.getByText(/^Synced /).waitFor({ timeout: 30_000 })
+    await openIn(off, 'From Bob')
+    await off.getByRole('link', { name: 'soup.txt' }).waitFor({ timeout: 20_000 })
+    await homeIn(off)
+    expect((await cachedChunks(off)) === 0, `${await cachedChunks(off)} chunks cached before any file was opened`)
+    await off.screenshot({ path: join(out, 'synced.png') })
+  })
+
+  await check('a file opened is cached, chunk by chunk, and nothing else', async () => {
+    const r = await get(off, await downloadUrl(off, 'notes.txt'))
+    expect(same(r.bytes, home.files['notes.txt']!), 'notes.txt matches')
+    await until('its chunk is cached', async () => (await cachedChunks(off)) === 1)
+  })
+
+  await check('Keep offline on a folder fetches its files, and marks them', async () => {
+    await openIn(off, 'Trip')
+    await off.getByRole('button', { name: 'Keep offline' }).click()
+    await off.getByRole('button', { name: 'Kept offline' }).waitFor({ timeout: 10_000 })
+    // map.bin is two chunks.
+    await until('map.bin is cached', async () => (await cachedChunks(off)) === 3, 30_000)
+    await off.locator('li', { hasText: 'map.bin' }).getByLabel('Available offline').waitFor({ timeout: 20_000 })
+    await off.screenshot({ path: join(out, 'kept-offline.png') })
+    await homeIn(off)
+    await off.locator('li', { hasText: 'Trip' }).getByLabel('Kept offline').waitFor({ timeout: 10_000 })
+  })
+
+  await check('offline, the drive is still there, and what was kept opens', async () => {
+    await offline.setOffline(true)
+    await syncUntil(off, off.getByText(/^Offline/))
+    await openIn(off, 'Trip')
+    const r = await get(off, await downloadUrl(off, 'map.bin'))
+    expect(r.status === 200 && same(r.bytes, trip.files['map.bin']!), `map.bin from the cache (status ${r.status})`)
+    await homeIn(off)
+    await openIn(off, 'Docs')
+    expect(await off.locator('li.unavailable', { hasText: 'todo.md' }).isVisible(), 'a file never opened is marked unavailable')
+    await off.getByRole('link', { name: 'todo.md' }).click()
+    await off.getByText('Not available offline').waitFor({ timeout: 10_000 })
+    await off.screenshot({ path: join(out, 'offline.png') })
+    await homeIn(off)
+  })
+
+  await check('back online, changes made elsewhere come in with the next sync', async () => {
+    await offline.setOffline(false)
+    const added = await addFile(pds, alice, home.space, { name: 'from-cli.txt', contents: new TextEncoder().encode('Hi.\n') })
+    await syncUntil(off, off.getByRole('link', { name: 'from-cli.txt' }))
+    await off.getByText(/^Synced /).waitFor({ timeout: 30_000 })
+    await deleteNode(pds, alice, home.space, added)
+    await syncUntil(off, off.getByRole('link', { name: 'from-cli.txt' }), 'detached')
+  })
+
+  await check('with its servers out of reach, a new tab opens the drive from what this browser keeps', async () => {
+    // Its PDS and the PLC directory refuse everything; the page itself still loads (offline,
+    // the release cache serves it: #105).
+    const block = (route: { abort(): Promise<void> }) => route.abort()
+    await offline.route(`${pds.url}/**`, block)
+    await offline.route(`${net.plc.url}/**`, block)
+    const cut = await offline.newPage({ viewport: { width: 1200, height: 800 } })
+    currentPage = cut
+    try {
+      await cut.goto(origin)
+      await cut.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+      await cut.getByText(/^Offline/).waitFor({ timeout: 30_000 })
+      await openIn(cut, 'Trip')
+      const r = await get(cut, await downloadUrl(cut, 'map.bin'))
+      expect(r.status === 200 && same(r.bytes, trip.files['map.bin']!), `map.bin from the cache (status ${r.status})`)
+      await cut.screenshot({ path: join(out, 'unreachable.png') })
+    } finally {
+      await cut.close()
+      await offline.unroute(`${pds.url}/**`, block)
+      await offline.unroute(`${net.plc.url}/**`, block)
+      currentPage = off
+    }
+  })
+
+  await check('a second tab opens the drive from what the first keeps, and hears of changes', async () => {
+    const second = await offline.newPage({ viewport: { width: 1200, height: 800 } })
+    currentPage = second
+    if (process.env.E2E_DEBUG) second.on('worker', (w) => w.on('console', (m) => console.log('  worker 2:', m.text())))
+    await second.goto(origin)
+    await second.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+    await second.locator('li', { hasText: 'Trip' }).getByLabel('Kept offline').waitFor({ timeout: 20_000 })
+    // The first tab syncs; this one asks it to, and hears what changed.
+    const added = await addFile(pds, alice, home.space, { name: 'second.txt', contents: new TextEncoder().encode('Two.\n') })
+    await syncUntil(second, second.getByRole('link', { name: 'second.txt' }))
+    await off.getByRole('link', { name: 'second.txt' }).waitFor({ timeout: 30_000 })
+    await deleteNode(pds, alice, home.space, added)
+    // When the first tab closes, this one takes over syncing.
+    await off.close()
+    await syncUntil(second, second.getByRole('link', { name: 'second.txt' }), 'detached')
+    await second.screenshot({ path: join(out, 'second-tab.png') })
+  })
+
+  await check('signing out empties the cache', async () => {
+    const second = offline.pages()[0]!
+    await second.getByRole('button', { name: 'Sign out' }).click()
+    await second.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    await until('the cache is emptied', async () => (await cachedChunks(second)) === 0)
+  })
+  await offline.close()
 
   // MARK: An encrypted drive
 

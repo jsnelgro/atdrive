@@ -41,6 +41,8 @@ export default defineConfig({
     __ATDRIVE_COMMIT__: JSON.stringify(commit()),
   },
   worker: { format: 'es', plugins: () => [elm()] },
+  // SQLite's wasm build finds its .wasm next to itself, which pre-bundling would break.
+  optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },
   // 127.0.0.1, where a loopback OAuth client is sent back to.
   server: { host: '127.0.0.1', headers: { 'Service-Worker-Allowed': '/' } },
   preview: { host: '127.0.0.1' },

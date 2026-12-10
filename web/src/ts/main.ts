@@ -9,6 +9,7 @@ import Worker from './worker.ts?worker'
 type Ports = {
   toWorker: { subscribe(f: (value: unknown) => void): void }
   fromWorker: { send(value: unknown): void }
+  windowFocused?: { send(value: unknown): void }
 }
 
 declare const __ATDRIVE_BUILT__: string
@@ -23,7 +24,14 @@ if (location.hostname === 'localhost') {
 const worker = new Worker()
 const app = Elm.Main.init({ flags: { origin: location.origin, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ } }) as { ports: Ports }
 
-app.ports.toWorker.subscribe((value) => worker.postMessage({ type: 'elm', value }))
+app.ports.toWorker.subscribe((value) => {
+  // Keeping something offline asks for persistent storage, so the browser doesn't clear it under
+  // pressure. Asked here, when it's chosen: only a page can ask, and some browsers ask the person.
+  const message = value as { type?: string; on?: boolean }
+  if (message.type === 'keepOffline' && message.on) void navigator.storage?.persist?.().catch(() => {})
+  worker.postMessage({ type: 'elm', value })
+})
+window.addEventListener('focus', () => app.ports.windowFocused?.send(null))
 worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {
   if (event.data.type === 'elm') app.ports.fromWorker.send(event.data.value)
 }

@@ -1,0 +1,246 @@
+// Who owns the database, and how the others reach it.
+//
+// SQLite's `opfs-sahpool` VFS holds its files with OPFS sync access handles, which one worker at
+// a time can have, and only a dedicated worker. So a Web Lock elects one tab's worker: it opens
+// the database and serves the others' calls over a BroadcastChannel. When it closes (its tab
+// does), the lock goes to another tab's worker, which opens it and says so; calls still waiting
+// are sent again. Every tab calls `call(op, args)` the same way, and doesn't need to know which
+// it is. The elected worker also syncs (Worker.elm hears `leader`).
+
+import type { StoreName } from '../../../generated/ts/services.ts'
+import { randomId } from '../util/bytes.ts'
+import * as chunks from './chunks.ts'
+import * as ops from './ops.ts'
+import type { Limits, Sql } from './ops.ts'
+
+const LOCK = 'atdrive-database'
+const CHANNEL = 'atdrive-database'
+/** Where the VFS keeps its files in OPFS (signing out leaves them to `wipe`). */
+export const DB_DIRECTORY = '.atdrive-db'
+/** How long a call waits for a tab to own the database. */
+const TIMEOUT = 20_000
+
+/** Events for this tab's Elm worker (its `fromServices` port). */
+export type StoreEvent =
+  | { type: 'leader' }
+  | { type: 'event'; event: unknown }
+  | { type: 'syncWanted'; account: string }
+  | { type: 'cacheChanged' }
+
+type Message =
+  | { kind: 'call'; id: number; from: string; op: Op; args: unknown }
+  | { kind: 'reply'; id: number; to: string; ok: true; result: unknown }
+  | { kind: 'reply'; id: number; to: string; ok: false; message: string }
+  | { kind: 'leader' }
+  | { kind: 'event'; event: unknown }
+  | { kind: 'wantSync'; account: string }
+  | { kind: 'cacheChanged' }
+
+/** The limits the cache keeps to until Elm sets them (`cache:configure`). */
+let limits: Limits = { total: 512 * 1024 * 1024, recent: 256 * 1024 * 1024 }
+
+/** What the owner does, by name: each runs on its database. */
+const handlers = {
+  open: (sql: Sql, a: { account: string }) => {
+    const { wiped } = ops.open(sql, a.account)
+    if (wiped) void chunks.removeAll()
+  },
+  spaces: (sql: Sql) => ops.spaces(sql),
+  saveSpace: (sql: Sql, a: Parameters<typeof ops.saveSpace>[1]) => ops.saveSpace(sql, a),
+  forgetSpace: (sql: Sql, a: { space: string }) => ops.forgetSpace(sql, a.space),
+  get: (sql: Sql, a: { key: string }) => ops.get(sql, a.key),
+  put: (sql: Sql, a: { key: string; value: unknown }) => ops.put(sql, a.key, a.value),
+  pins: (sql: Sql) => ops.pins(sql),
+  setPin: (sql: Sql, a: { id: string; on: boolean }) => ops.setPin(sql, a.id, a.on),
+  indexNames: (sql: Sql, a: { space: string; names: readonly StoreName[] }) => ops.indexNames(sql, a.space, a.names),
+  search: (sql: Sql, a: { query: string; limit: number }) => ops.search(sql, a.query, a.limit),
+  cachedAmong: (sql: Sql, a: { cids: readonly string[] }) => ops.cachedAmong(sql, a.cids),
+  totals: (sql: Sql) => ops.totals(sql),
+  chunksUsed: (sql: Sql, a: { used: { cid: string; size: number }[] }) => ops.chunksUsed(sql, a.used),
+  chunkAdded: async (sql: Sql, a: { cid: string; size: number }) => {
+    ops.chunkAdded(sql, a.cid, a.size)
+    await evict(sql, 0)
+  },
+  makeRoom: async (sql: Sql, a: { bytes: number }) => evict(sql, a.bytes),
+  configure: async (sql: Sql, a: { keep: readonly string[]; total: number; recent: number }) => {
+    limits = { total: a.total, recent: a.recent }
+    ops.keep(sql, a.keep)
+    return { evicted: await evict(sql, 0) }
+  },
+  wipe: async (sql: Sql) => {
+    ops.wipe(sql)
+    await chunks.removeAll()
+  },
+}
+
+export type Op = keyof typeof handlers
+type Args<O extends Op> = Parameters<(typeof handlers)[O]>[1]
+type Result<O extends Op> = Awaited<ReturnType<(typeof handlers)[O]>>
+
+/** Evicts what's over the limits (and `room` bytes more): out of the index, then the files. */
+async function evict(sql: Sql, room: number): Promise<number> {
+  const gone = ops.evict(sql, limits, room)
+  for (const cid of gone) await chunks.remove(cid)
+  return gone.length
+}
+
+// MARK: Owning it
+
+const tab = randomId()
+let channel: BroadcastChannel | undefined
+let emit: (event: StoreEvent) => void = () => {}
+let database: Sql | undefined
+let failure: Error | undefined
+let leader = false
+
+/** Opens the database in OPFS. */
+async function openDatabase(): Promise<Sql> {
+  const { default: init } = await import('@sqlite.org/sqlite-wasm')
+  const sqlite3 = await init()
+  const pool = await sqlite3.installOpfsSAHPoolVfs({ name: 'atdrive-sahpool', directory: DB_DIRECTORY })
+  const db = new pool.OpfsSAHPoolDb('/atdrive.sqlite3')
+  const sql: Sql = {
+    run: (s, bind) => void db.exec({ sql: s, bind: bind as never }),
+    all: <T>(s: string, bind?: unknown[]) => db.selectObjects(s, bind as never) as T[],
+    transaction: <T>(f: () => T) => db.transaction(() => f()) as T,
+  }
+  ops.migrate(sql)
+  return sql
+}
+
+/** Index and files agree: a file the index lost goes, and so does an entry for a missing file. */
+async function reconcile(sql: Sql) {
+  const files = new Set(await chunks.list())
+  const indexed = new Set(ops.allChunks(sql))
+  for (const cid of files) if (!indexed.has(cid)) await chunks.remove(cid)
+  for (const cid of indexed) if (!files.has(cid)) ops.chunkRemoved(sql, cid)
+}
+
+async function becomeLeader() {
+  try {
+    database = await openDatabase()
+    await reconcile(database).catch(() => {})
+  } catch (e) {
+    // No OPFS (a private window in some browsers): nothing works offline; the rest does.
+    failure = e instanceof Error ? e : new Error(String(e))
+    console.warn('no local database:', failure.message)
+  }
+  leader = true
+  channel?.postMessage({ kind: 'leader' } satisfies Message)
+  // Calls this tab was waiting on go to itself now.
+  for (const [id, p] of pending) {
+    pending.delete(id)
+    clearTimeout(p.timer)
+    run(p.op, p.args as never).then(p.resolve as (v: unknown) => void, p.reject)
+  }
+  emit({ type: 'leader' })
+}
+
+async function run<O extends Op>(op: O, args: Args<O>): Promise<Result<O>> {
+  if (failure) throw failure
+  if (!database) throw new Error('the database isn\'t open')
+  return (await (handlers[op] as (sql: Sql, a: Args<O>) => unknown)(database, args)) as Result<O>
+}
+
+// MARK: Reaching it
+
+type Pending = { op: Op; args: unknown; resolve: (v: never) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+const pending = new Map<number, Pending>()
+let nextId = 1
+
+function send(id: number, p: Pending) {
+  channel?.postMessage({ kind: 'call', id, from: tab, op: p.op, args: p.args } satisfies Message)
+}
+
+/** Runs `op` on the database, wherever it is. */
+export function call<O extends Op>(op: O, args: Args<O>): Promise<Result<O>> {
+  if (leader) return run(op, args)
+  return new Promise((resolve, reject) => {
+    const id = nextId++
+    const p: Pending = {
+      op,
+      args,
+      resolve: resolve as (v: never) => void,
+      reject,
+      timer: setTimeout(() => {
+        pending.delete(id)
+        reject(new Error('the local database isn\'t answering'))
+      }, TIMEOUT),
+    }
+    pending.set(id, p)
+    send(id, p)
+  })
+}
+
+export const isLeader = () => leader
+
+/** Tells the other tabs' workers `event`. */
+export function announce(event: unknown) {
+  channel?.postMessage({ kind: 'event', event } satisfies Message)
+}
+
+/** Asks the tab that syncs to sync `account`'s drive. */
+export function wantSync(account: string) {
+  if (leader) emit({ type: 'syncWanted', account })
+  else channel?.postMessage({ kind: 'wantSync', account } satisfies Message)
+}
+
+/** Says, here and in the other tabs, that chunks were cached. */
+export function cacheChanged() {
+  emit({ type: 'cacheChanged' })
+  channel?.postMessage({ kind: 'cacheChanged' } satisfies Message)
+}
+
+/** Starts: asks for the lock (granted at once if no other tab has it), and listens. */
+export function start(onEvent: (event: StoreEvent) => void) {
+  emit = onEvent
+  channel = new BroadcastChannel(CHANNEL)
+  channel.onmessage = (e: MessageEvent<Message>) => {
+    const m = e.data
+    switch (m.kind) {
+      case 'call':
+        if (!leader) return
+        run(m.op, m.args as never).then(
+          (result) => channel?.postMessage({ kind: 'reply', id: m.id, to: m.from, ok: true, result } satisfies Message),
+          (error: unknown) =>
+            channel?.postMessage({
+              kind: 'reply',
+              id: m.id,
+              to: m.from,
+              ok: false,
+              message: error instanceof Error ? error.message : String(error),
+            } satisfies Message),
+        )
+        return
+      case 'reply': {
+        if (m.to !== tab) return
+        const p = pending.get(m.id)
+        if (!p) return
+        pending.delete(m.id)
+        clearTimeout(p.timer)
+        if (m.ok) p.resolve(m.result as never)
+        else p.reject(new Error(m.message))
+        return
+      }
+      case 'leader':
+        // A new owner: what was sent to the old one may never be answered.
+        for (const [id, p] of pending) send(id, p)
+        return
+      case 'event':
+        emit({ type: 'event', event: m.event })
+        return
+      case 'wantSync':
+        if (leader) emit({ type: 'syncWanted', account: m.account })
+        return
+      case 'cacheChanged':
+        emit({ type: 'cacheChanged' })
+        return
+    }
+  }
+  if (!('locks' in navigator)) {
+    void becomeLeader()
+    return
+  }
+  // Held until this worker goes: the promise never settles.
+  void navigator.locks.request(LOCK, () => new Promise<never>(() => void becomeLeader()))
+}

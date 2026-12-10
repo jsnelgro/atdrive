@@ -1,7 +1,7 @@
 module Drive.Home exposing
     ( Home, Source, Problem(..), Action(..)
-    , open, act, source, describe, mountedSpaces
-    , homeSpace
+    , build, act, source, describe, mountedSpaces
+    , homeSpace, ownerOf
     )
 
 {-| The signed-in account's drive, as `JoinedDrive` lays it out in the Swift client: the home
@@ -14,9 +14,11 @@ own PDS, and if it's encrypted, with the keys wrapped for this browser as one of
 (`Drive.Device`); mounts through it too when they're the account's own, or with a credential
 when they're someone else's (a member's, traded for a delegation token).
 
+It's built from what's kept here (`Drive.Sync`), so it opens offline: syncing is the worker's.
+
 @docs Home, Source, Problem, Action
-@docs open, act, source, describe, mountedSpaces
-@docs homeSpace
+@docs build, act, source, describe, mountedSpaces
+@docs homeSpace, ownerOf
 
 -}
 
@@ -27,6 +29,7 @@ import Drive.Keys as Keys
 import Drive.Readable exposing (Keys)
 import Drive.Records as Records
 import Drive.Share as Share
+import Drive.Sync exposing (Kept)
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
 import Json.Decode as Decode
 import Service.Device
@@ -47,17 +50,18 @@ type alias Home =
     }
 
 
-{-| Where a node's chunks are read from: a session, and the repo.
+{-| Where a node's chunks are read from: the space, and the repo in it. (The session to read
+it with is the worker's: `Drive.Sync.target`.)
 -}
 type alias Source =
-    { session : String
+    { space : String
     , repo : String
     }
 
 
 type Problem
     = OwnerUnknown Identity.Error
-    | Unreadable Space.Error
+    | Unreadable String
     | Locked Device.Locked
     | Broken Share.Problem
 
@@ -67,63 +71,80 @@ homeSpace did =
     "at://" ++ did ++ "/space/app.atdrive.drive/default"
 
 
-{-| The account's own repo in its home drive, through its PDS; `Nothing` if it has none yet
+{-| The space a mount (or any space address) belongs to: its authority.
+-}
+ownerOf : String -> String
+ownerOf spaceUri =
+    String.dropLeft 5 spaceUri |> String.split "/" |> List.head |> Maybe.withDefault ""
+
+
+{-| What the drive is built from: who you are (what's known of it), each space as kept here
+(by address), and the spaces that are held (and why). No home space kept: the drive is empty
 (it's made by the first upload).
 -}
-readHome : String -> ConcurrentTask Space.Error ( String, Maybe (List Records.Stored) )
-readHome did =
-    Space.openOwn { space = homeSpace did }
-        |> ConcurrentTask.andThen
-            (\own ->
-                Space.readRepo { session = own.session, repo = did, kemKey = Nothing }
-                    |> ConcurrentTask.map (\repo -> ( own.session, Just repo.records ))
-                    |> ConcurrentTask.onError
-                        (\error ->
-                            case error of
-                                Space.NotShared ->
-                                    ConcurrentTask.succeed ( own.session, Nothing )
-
-                                _ ->
-                                    ConcurrentTask.fail error
-                        )
-            )
+type alias Parts =
+    { did : String
+    , me : Maybe Identity.ResolveDidResult
+    , kept : Dict String Kept
+    , held : Dict String String
+    }
 
 
-open : String -> ConcurrentTask Problem Home
-open did =
-    Identity.resolveDid { did = did }
-        |> ConcurrentTask.mapError OwnerUnknown
-        |> ConcurrentTask.andThen
-            (\me ->
-                readHome did
-                    |> ConcurrentTask.mapError Unreadable
-                    |> ConcurrentTask.andThen
-                        (\( session, records ) ->
-                            case records of
-                                Nothing ->
-                                    ConcurrentTask.succeed
-                                        { did = did
-                                        , handle = verifiedHandle me
-                                        , pds = me.pds
-                                        , encrypted = False
-                                        , declined = []
-                                        , tree = Tree.fromNodes [] []
-                                        , held = Dict.empty
-                                        , home = { session = session, repo = did }
-                                        , mounts = Dict.empty
-                                        }
+{-| Builds the drive from what's kept: the home drive's records read (plain, or with this
+browser's keys as a device), and every mount's, joined in. Nothing here goes over the network.
+-}
+build : Parts -> ConcurrentTask Problem Home
+build parts =
+    let
+        space =
+            homeSpace parts.did
 
-                                Just stored ->
-                                    readDrive did stored
-                                        |> ConcurrentTask.andThen
-                                            (\opened ->
-                                                ConcurrentTask.map2
-                                                    (\declined home -> { home | declined = declined, encrypted = opened.keys.encrypted })
-                                                    (declinedShares opened.keys (homeSpace did) stored)
-                                                    (withMounts did me session opened.tree)
-                                            )
-                        )
-            )
+        homeSource =
+            { space = space, repo = parts.did }
+
+        empty =
+            { did = parts.did
+            , handle = Maybe.andThen verifiedHandle parts.me
+            , pds = Maybe.map .pds parts.me |> Maybe.withDefault ""
+            , encrypted = False
+            , declined = []
+            , tree = Tree.fromNodes [] []
+            , held = Dict.empty
+            , home = homeSource
+            , mounts = Dict.empty
+            }
+    in
+    case
+        Dict.get space parts.kept
+            |> Maybe.andThen
+                (\k ->
+                    if List.isEmpty k.records then
+                        Nothing
+
+                    else
+                        Just k
+                )
+    of
+        Nothing ->
+            ConcurrentTask.succeed empty
+
+        Just kept ->
+            readDrive parts.did kept.records
+                |> ConcurrentTask.andThen
+                    (\opened ->
+                        ConcurrentTask.map2
+                            (\declined mounts ->
+                                { empty
+                                    | declined = declined
+                                    , encrypted = opened.keys.encrypted
+                                    , tree = Tree.fromNodes (Dict.values opened.tree.nodes ++ mounts.nodes) opened.tree.unreadable
+                                    , held = mounts.held
+                                    , mounts = mounts.sources
+                                }
+                            )
+                            (declinedShares opened.keys space kept.records)
+                            (withMounts parts opened.tree)
+                    )
 
 
 {-| The home drive's records, read: plain, or with the keys this browser holds as a device.
@@ -192,11 +213,11 @@ type Action
     | UseRecoveryKey String
 
 
-{-| Does it, then opens the drive again. If it failed, the drive is still locked, and the lock
-says why (`problem`).
+{-| Does it, with the home drive's records as kept. `Nothing` if it worked; otherwise why not.
+The drive is built again after (from its records synced again, which hold what changed).
 -}
-act : String -> Action -> ConcurrentTask Problem Home
-act did action =
+act : String -> List Records.Stored -> Action -> ConcurrentTask x (Maybe String)
+act did stored action =
     let
         space =
             homeSpace did
@@ -210,39 +231,16 @@ act did action =
                     Device.confirm { did = did, space = space, sender = sender }
 
                 UseRecoveryKey key ->
-                    readHome did
-                        |> ConcurrentTask.mapError (\_ -> "Couldn't read your drive.")
-                        |> ConcurrentTask.andThen
-                            (\( _, records ) ->
-                                case records of
-                                    Just stored ->
-                                        case Records.find "app.atdrive.settings" Records.settingsKey stored of
-                                            Just settingsRecord ->
-                                                Device.recover { did = did, space = space, recoveryKey = key } settingsRecord stored
+                    case Records.find "app.atdrive.settings" Records.settingsKey stored of
+                        Just settingsRecord ->
+                            Device.recover { did = did, space = space, recoveryKey = key } settingsRecord stored
 
-                                            Nothing ->
-                                                ConcurrentTask.fail "Your drive has no settings."
-
-                                    Nothing ->
-                                        ConcurrentTask.fail "You have no drive yet."
-                            )
+                        Nothing ->
+                            ConcurrentTask.fail "Your drive has no settings."
     in
     doing
         |> ConcurrentTask.map (\_ -> Nothing)
         |> ConcurrentTask.onError (Just >> ConcurrentTask.succeed)
-        |> ConcurrentTask.andThen
-            (\failed ->
-                open did
-                    |> ConcurrentTask.mapError
-                        (\problem ->
-                            case problem of
-                                Locked locked ->
-                                    Locked { locked | problem = failed }
-
-                                _ ->
-                                    problem
-                        )
-            )
 
 
 verifiedHandle : Identity.ResolveDidResult -> Maybe String
@@ -263,51 +261,42 @@ isSealed settingsRecord =
 
 type alias Mounted =
     { id : String
-    , result : Result String ( Source, List Node )
+    , space : String
+    , result : Result String (List Node)
     }
 
 
-{-| Opens every mount in the home tree, at once, and joins what they hold into it.
+{-| Reads every mount in the home tree from what's kept of its space, and joins what they hold
+into it. A mount whose space is held, or not kept yet, is held too.
 -}
-withMounts : String -> Identity.ResolveDidResult -> String -> Tree -> ConcurrentTask Problem Home
-withMounts did me session home =
-    let
-        mountNodes =
-            Dict.values home.nodes |> List.filter (\n -> n.kind == Mount)
-    in
-    mountNodes
+withMounts : Parts -> Tree -> ConcurrentTask x { nodes : List Node, held : Dict String String, sources : Dict String Source }
+withMounts parts home =
+    Dict.values home.nodes
+        |> List.filter (\n -> n.kind == Mount)
         |> List.map
             (\node ->
                 case node.mount of
                     Just info ->
-                        openMount did info
-                            |> ConcurrentTask.map (\r -> { id = node.id, result = r })
+                        readMount parts info
+                            |> ConcurrentTask.map (\r -> { id = node.id, space = info.space, result = r })
 
                     Nothing ->
-                        ConcurrentTask.succeed { id = node.id, result = Err "it doesn't say what it mounts" }
+                        ConcurrentTask.succeed { id = node.id, space = "", result = Err "It doesn't say what it mounts." }
             )
         |> ConcurrentTask.batch
         |> ConcurrentTask.map
             (\mounted ->
-                let
-                    joined =
-                        List.concatMap
-                            (\m ->
-                                case m.result of
-                                    Ok ( _, nodes ) ->
-                                        List.map (inMount m.id) nodes
+                { nodes =
+                    List.concatMap
+                        (\m ->
+                            case m.result of
+                                Ok nodes ->
+                                    List.map (inMount m.id) nodes
 
-                                    Err _ ->
-                                        []
-                            )
-                            mounted
-                in
-                { did = did
-                , handle = verifiedHandle me
-                , pds = me.pds
-                , encrypted = False
-                , declined = []
-                , tree = Tree.fromNodes (Dict.values home.nodes ++ joined) home.unreadable
+                                Err _ ->
+                                    []
+                        )
+                        mounted
                 , held =
                     mounted
                         |> List.filterMap
@@ -320,10 +309,9 @@ withMounts did me session home =
                                         Nothing
                             )
                         |> Dict.fromList
-                , home = { session = session, repo = did }
-                , mounts =
+                , sources =
                     mounted
-                        |> List.filterMap (\m -> Result.toMaybe m.result |> Maybe.map (\( src, _ ) -> ( m.id, src )))
+                        |> List.map (\m -> ( m.id, { space = m.space, repo = ownerOf m.space } ))
                         |> Dict.fromList
                 }
             )
@@ -341,50 +329,24 @@ inMount mount node =
     }
 
 
-{-| A mounted space, read: yours through your PDS, someone else's with a member's credential.
-Never fails: why it can't be read is the mount's problem, shown on its folder.
+{-| A mounted space, read from what's kept of it. Never fails: why it can't be read is the
+mount's problem, shown on its folder.
 -}
-openMount : String -> Tree.MountInfo -> ConcurrentTask x (Result String ( Source, List Node ))
-openMount did info =
-    let
-        owner =
-            String.dropLeft 5 info.space |> String.split "/" |> List.head |> Maybe.withDefault ""
+readMount : Parts -> Tree.MountInfo -> ConcurrentTask x (Result String (List Node))
+readMount parts info =
+    case ( Dict.get info.space parts.held, Dict.get info.space parts.kept ) of
+        ( Just why, _ ) ->
+            ConcurrentTask.succeed (Err why)
 
-        read session kemKey =
-            Space.readRepo { session = session, repo = owner, kemKey = kemKey }
-                |> ConcurrentTask.mapError Share.SpaceProblem
-                |> ConcurrentTask.andThen
-                    (\repo ->
-                        Share.readSpace
-                            { space = info.space, keyring = info.keyring, linkKey = info.linkKey, mustBeEncrypted = info.encrypted }
-                            repo.records
-                    )
-                |> ConcurrentTask.map (\opened -> ( { session = session, repo = owner }, Dict.values opened.tree.nodes ))
+        ( Nothing, Just kept ) ->
+            Share.readSpace
+                { space = info.space, keyring = info.keyring, linkKey = info.linkKey, mustBeEncrypted = info.encrypted }
+                kept.records
+                |> ConcurrentTask.map (\opened -> Ok (Dict.values opened.tree.nodes))
+                |> ConcurrentTask.onError (\problem -> ConcurrentTask.succeed (Err (Share.describe problem).detail))
 
-        reading =
-            if owner == did then
-                Space.openOwn { space = info.space }
-                    |> ConcurrentTask.mapError Share.SpaceProblem
-                    |> ConcurrentTask.andThen (\own -> read own.session Nothing)
-
-            else
-                Identity.resolveDid { did = owner }
-                    |> ConcurrentTask.mapError Share.OwnerUnknown
-                    |> ConcurrentTask.andThen
-                        (\them ->
-                            case them.kemKey of
-                                Nothing ->
-                                    ConcurrentTask.fail Share.NoKemKey
-
-                                Just kemKey ->
-                                    Space.connect { space = info.space, pds = them.pds, delegated = Just True }
-                                        |> ConcurrentTask.mapError Share.SpaceProblem
-                                        |> ConcurrentTask.andThen (\connected -> read connected.session (Just kemKey))
-                        )
-    in
-    reading
-        |> ConcurrentTask.map Ok
-        |> ConcurrentTask.onError (\problem -> ConcurrentTask.succeed (Err (Share.describe problem).detail))
+        ( Nothing, Nothing ) ->
+            ConcurrentTask.succeed (Err "Not synced yet: it shows once this browser has reached its server.")
 
 
 {-| The shares this account declined (`app.atdrive.declined`, sealed in an encrypted drive).
@@ -422,8 +384,8 @@ describe problem =
         OwnerUnknown error ->
             Share.describe (Share.OwnerUnknown error)
 
-        Unreadable error ->
-            Share.describe (Share.SpaceProblem error)
+        Unreadable why ->
+            { title = "Your drive can't be read", detail = why }
 
         Locked _ ->
             { title = "Your drive is encrypted"
