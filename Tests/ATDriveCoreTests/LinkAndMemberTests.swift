@@ -57,12 +57,48 @@ import Testing
         let space = XRPCClient.spaceURI(authority: "did:plc:abc", type: Lexicon.driveSpace, key: "k1")
         let key = ShareLink.newKey()
         let link = ShareLinkAddress(space: space, key: key)
-        #expect(link.description.hasPrefix("atdrive://open?at=at%3A%2F%2Fdid%3Aplc%3Aabc%2Fspace%2F"))
+        let encoded = "at%3A%2F%2Fdid%3Aplc%3Aabc%2Fspace%2Fapp.atdrive.drive%2Fk1"
+        #expect(link.description == "https://my.atdrive.app/open#at=\(encoded)&key=\(Base64URL.encode(key))")
         #expect(try ShareLinkAddress(parsing: link.description) == link)
+        #expect(link.url(webHost: "drive.example.com").hasPrefix("https://drive.example.com/open#at=\(encoded)&key="))
+        #expect(link.url(webHost: "") == link.appURL)
+        #expect(link.url(webHost: "http://127.0.0.1:5173").hasPrefix("http://127.0.0.1:5173/open#at="))
+        #expect(try ShareLinkAddress(parsing: link.url(webHost: "http://127.0.0.1:5173")) == link)
+        #expect(ShareLinkAddress(space: space).description == "https://my.atdrive.app/open#at=\(encoded)")
         #expect(try ShareLinkAddress(parsing: space) == ShareLinkAddress(space: space))
         #expect(throws: ATDriveError.self) { try ShareLinkAddress(parsing: "https://example.com") }
+        #expect(throws: ATDriveError.self) { try ShareLinkAddress(parsing: "https://example.com/open") }
+        #expect(throws: ATDriveError.self) { try ShareLinkAddress(parsing: "https://example.com/other#at=\(encoded)") }
+        #expect(ShareLinkAddress.looksLikeLink(link.description))
+        #expect(!ShareLinkAddress.looksLikeLink("/photos"))
         let other = try ShareLinkAddress(parsing: "at://did:plc:abc/space/com.example.board/b1")
         #expect(!other.isDrive)
+    }
+
+    /// Links from before they were the web client's pages still open; and the web client's own
+    /// addresses do, from any host, with a path inside the share (`&path=`) and in any order.
+    @Test func everyFormOfLinkOpens() throws {
+        let space = XRPCClient.spaceURI(authority: "did:plc:abc", type: Lexicon.driveSpace, key: "k1")
+        let key = ShareLink.newKey()
+        let link = ShareLinkAddress(space: space, key: key)
+        let encoded = "at%3A%2F%2Fdid%3Aplc%3Aabc%2Fspace%2Fapp.atdrive.drive%2Fk1"
+        #expect(link.appURL == "atdrive://open?at=\(encoded)#\(Base64URL.encode(key))")
+        for text in [
+            link.appURL,
+            "atdrive://open?at=at%3A%2F%2Fdid%3Aplc%3Aabc%2Fspace%2Fapp.atdrive.drive%2Fk1#\(Base64URL.encode(key))",
+            "  https://my.atdrive.app/open#at=\(encoded)&key=\(Base64URL.encode(key))\n",
+            "https://self.hosted.example/atdrive/open#key=\(Base64URL.encode(key))&at=\(encoded)",
+            "https://my.atdrive.app/open#at=\(encoded)&key=\(Base64URL.encode(key))&path=/Photos/beach.jpg",
+            "\(space)#\(Base64URL.encode(key))",
+        ] {
+            #expect(try ShareLinkAddress(parsing: text) == link, "\(text)")
+        }
+        #expect(
+            try ShareLinkAddress(parsing: "https://my.atdrive.app/open#at=\(encoded)&key=")
+                == ShareLinkAddress(space: space))
+        #expect(throws: SharingError.self) {
+            try ShareLinkAddress(parsing: "https://my.atdrive.app/open#at=\(encoded)&key=short")
+        }
     }
 
     /// A link with the space in the PDS's form (`at:space/…`), as a newer client may make: the

@@ -650,7 +650,8 @@ backward compatible.
 
 - Share from Finder (right-click) and from the CLI.
 - What's shared with you shows up in your own drive: in Finder, and in `atdrive sync` folders.
-- **Links open ATDrive directly** (`atdrive://`). Nothing hosted.
+- **Links open ATDrive directly** (`atdrive://`). Nothing hosted. (Since #100 they're the web
+  client's pages, with `atdrive://` kept: see *Links*.)
 - An encrypted share stays unreadable to whoever runs the PDS, even behind a public link.
 
 ### What shapes the design
@@ -790,17 +791,23 @@ Checked against the proposal and the reference branch on 2026-11-17:
 
 ### Links
 
-- **Format:** `atdrive://open?at=<the space's address, URL-encoded>`, plus `#<link key>` for an
-  encrypted share's public link. The CLI also takes the bare `at://` address. A link works for
-  members and, with the link on, for anyone.
-- **Opening one:** the Mac app (`CFBundleURLTypes`: a window with Add to My Drive and
-  Download…), `atdrive accept <link>`, or `atdrive get <link>` to download
-  once (signed out for a public link). `atdrive sync --install` makes ATDrive the
-  `x-scheme-handler/atdrive` on a Linux desktop (running `atdrive accept %u`).
+- **Format** (#100): `https://<web host>/open#at=<the space's address, URL-encoded>`, plus
+  `&key=<link key>` for an encrypted share's public link: the web client's page (*Web client →
+  Links in the browser*). The web host is `web.host` in config.toml, `my.atdrive.app` by default;
+  `""` makes links `atdrive://open?at=<address>[#<link key>]` again, the form before #100. Every
+  form opens everywhere, whatever this machine's `web.host`: the page on any host, `atdrive://`
+  and the bare `at://` address. A link works for members and, with the link on, for anyone.
+- **Nothing local needs the page:** the CLI and the Mac app read the address and key out of an
+  `https://` link without fetching it, so links work with the host down.
+- **Opening one:** in a browser, the web client (signed out for a public link), whose page has
+  **Open in ATDrive app** (the `atdrive://` link). The Mac app (`CFBundleURLTypes`, and Universal
+  Links when built with `LINK_DOMAIN`: a window with Add to My Drive and Download…),
+  `atdrive accept <link>`, or `atdrive get <link>` to download once (signed out for a public
+  link). `atdrive sync --install` makes ATDrive the `x-scheme-handler/atdrive` on a Linux desktop
+  (running `atdrive accept %u`).
 - **A link to another app's space** says so; the Spaces folder (#28) shows those (`spaces.include`).
-- **Clickability:** many email and chat apps don't make `atdrive://` links clickable. Links
-  become `https://` pages of the web client, which open ATDrive where it's installed (#100, see
-  *Web client → Links in the browser*).
+- **Clickability:** many email and chat apps don't make `atdrive://` links clickable, which is
+  why links became `https://` pages of the web client (#100).
 
 ### Pending shares
 
@@ -937,8 +944,8 @@ the drive.
 
 ## Web client
 
-ATDrive in a browser (milestone *Web interface*): a static app at `atdrive.app`, or anywhere
-someone hosts the same files, that talks to the PDS directly. It's another client of the same
+ATDrive in a browser (milestone *Web interface*): a static app at `my.atdrive.app` (`atdrive.app`
+is the product's page), or anywhere someone hosts the same files, that talks to the PDS directly. It's another client of the same
 drive, as the Mac app and the CLI are, and also the page a public link opens for people who
 don't have ATDrive.
 
@@ -993,9 +1000,17 @@ Checked against `bluesky-social/atproto` `main` on 2026-12-08:
 
 - **`/open#at=<space address>[&key=<link key>]`.** Both stay in the fragment, so the host never
   sees what's opened or its key. The page also takes `atdrive://` links and bare addresses.
-- **Links become this page** (#100, breaking): `https://<web host>/open#…`, opening ATDrive
-  where it's installed (Universal Links on Apple platforms) and the page elsewhere. The web host
-  is `atdrive.app` unless `web.host` says otherwise.
+- **Links are this page** (#100): `https://<web host>/open#…`, opening ATDrive where it's
+  installed (Universal Links on Apple platforms) and the page elsewhere. The web host is
+  `my.atdrive.app` (where the web client is hosted; `atdrive.app` is the product's page) unless
+  `web.host` says otherwise. `/open` stays the route: it's a page of its own
+  already, links into a share add `&path=` to it, and the drive's own pages are `/#/…`.
+- **Universal Links** need three things outside the code: the web client hosted at the link
+  host (`my.atdrive.app`, which is the associated domain; `atdrive.app` needs nothing), built with `ATDRIVE_APPLE_APP_ID=<Team ID>.app.atdrive` (it writes
+  `/.well-known/apple-app-site-association`, served as `application/json`); a provisioning
+  profile for the app whose App ID has Associated Domains; and the app built with
+  `LINK_DOMAIN=<host> APP_PROFILE=…` (`build-app.sh`). Without them, links open the page, whose
+  **Open in ATDrive app** opens the app.
 
 ### Encrypted drives
 

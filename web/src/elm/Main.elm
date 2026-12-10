@@ -2095,7 +2095,7 @@ linkForm home =
                 [ Attr.id "link"
                 , Attr.value home.input
                 , onInput Typed
-                , Attr.placeholder "https://atdrive.app/open#at=…"
+                , Attr.placeholder "https://my.atdrive.app/open#at=…"
                 , Attr.autofocus True
                 , Attr.attribute "autocomplete" "off"
                 , Attr.spellcheck False

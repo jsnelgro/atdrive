@@ -5,6 +5,35 @@ import elm from 'vite-plugin-elm'
 import { built, commit, hosting, version } from './vite/hosting.ts'
 
 /**
+ * `.well-known/apple-app-site-association`, if the build names the Mac app
+ * (`ATDRIVE_APPLE_APP_ID`, `<Team ID>.<bundle ID>`, such as `ABCDE12345.app.atdrive`): links to
+ * shares (`/open#…`) then open the app where it's installed (Universal Links), and this page
+ * elsewhere. The host must serve it as `application/json`, without a redirect.
+ */
+function appleAppSiteAssociation(): Plugin {
+  return {
+    name: 'atdrive-apple-app-site-association',
+    generateBundle() {
+      const appID = process.env.ATDRIVE_APPLE_APP_ID
+      if (!appID) return
+      if (!/^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/.test(appID)) {
+        throw new Error(`ATDRIVE_APPLE_APP_ID must be <Team ID>.<bundle ID>, not ${appID}`)
+      }
+      const association = {
+        applinks: {
+          details: [{ appIDs: [appID], components: [{ '/': '/open', comment: 'Links to shares' }] }],
+        },
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: '.well-known/apple-app-site-association',
+        source: JSON.stringify(association, null, 2) + '\n',
+      })
+    },
+  }
+}
+
+/**
  * pdf.js's decoders for the image formats scans use (JPEG 2000, JBIG2), at `/pdfjs/`, where
  * `<pdf-view>` tells pdf.js to look (src/ts/elements/pdfView.ts). Only these two: its fonts and
  * CMaps would add 2.5 MB to every release, which the service worker keeps (system fonts stand
@@ -32,7 +61,7 @@ function pdfJsDecoders(): Plugin {
 
 export default defineConfig({
   // `hosting`: the CSP, release.json, the OAuth client's metadata and `_headers` (vite/hosting.ts).
-  plugins: [elm(), pdfJsDecoders(), hosting()],
+  plugins: [elm(), appleAppSiteAssociation(), pdfJsDecoders(), hosting()],
   define: {
     __ATDRIVE_VERSION__: JSON.stringify(version()),
     __ATDRIVE_BUILT__: JSON.stringify(built()),

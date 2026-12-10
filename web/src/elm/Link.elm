@@ -189,7 +189,7 @@ isDrive l =
     l.space.spaceType == "app.atdrive.drive"
 
 
-{-| This client's page for a link, on the host at `origin` (`https://atdrive.app`).
+{-| This client's page for a link, on the host at `origin` (`https://my.atdrive.app`).
 -}
 webUrl : String -> Link -> String
 webUrl origin l =
