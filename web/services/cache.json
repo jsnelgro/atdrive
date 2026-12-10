@@ -1,0 +1,156 @@
+{
+  "service": "cache",
+  "description": "File contents kept in this browser (PLAN.md \"Web client \u2192 Offline\"): chunks in OPFS, named by CID and stored as fetched (encrypted chunks stay encrypted), filled as files are read and by \"Keep offline\". What's kept offline stays; the rest is evicted least recently used, within the limits Elm sets. Only while signed in.",
+  "definitions": {
+    "Chunk": {
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "size": {
+          "type": "int"
+        }
+      },
+      "optionalProperties": {
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "Usage": {
+      "description": "What the cache holds (`cached` bytes, `kept` of them kept offline), and what the browser says of this origin's storage: its quota and use (all of it, the database included), and whether it's persistent (not cleared under storage pressure).",
+      "properties": {
+        "cached": {
+          "type": "int"
+        },
+        "kept": {
+          "type": "int"
+        },
+        "persisted": {
+          "type": "boolean"
+        }
+      },
+      "optionalProperties": {
+        "quota": {
+          "type": "int"
+        },
+        "usage": {
+          "type": "int"
+        }
+      }
+    },
+    "Error": {
+      "discriminator": "kind",
+      "mapping": {
+        "network": {
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "full": {
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "failed": {
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "functions": {
+    "usage": {
+      "args": {},
+      "returns": {
+        "ref": "Usage"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "configure": {
+      "description": "What to keep (`keep`: the chunks of what's kept offline) and the limits: the whole cache within `total` bytes, and what isn't kept within `recent`. Evicts what's over now, least recently used first, and again whenever a chunk is added.",
+      "args": {
+        "properties": {
+          "keep": {
+            "elements": {
+              "type": "string"
+            }
+          },
+          "total": {
+            "type": "int"
+          },
+          "recent": {
+            "type": "int"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "evicted": {
+            "type": "int"
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "has": {
+      "description": "Which of `cids` are cached.",
+      "args": {
+        "properties": {
+          "cids": {
+            "elements": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "returns": {
+        "elements": {
+          "type": "string"
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "download": {
+      "description": "Fetches the chunks of `chunks` that aren't cached from `repo`'s blobs in the session's space, checks each (a plain chunk against its CID, an encrypted one by decrypting it), and caches them. Returns how many bytes it fetched.",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "chunks": {
+            "elements": {
+              "ref": "Chunk"
+            }
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "fetched": {
+            "type": "int"
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    }
+  }
+}

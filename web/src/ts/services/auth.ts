@@ -3,11 +3,21 @@
 // non-extractable), Web Locks so tabs don't refresh a token at once, and IndexedDB for the
 // session. The page only goes to the sign-in page and comes back (`/oauth/callback`).
 
-import { OAuthClient, type OAuthSession, WebcryptoKey } from '@atproto/oauth-client-browser'
+import {
+  AuthMethodUnsatisfiableError,
+  OAuthClient,
+  type OAuthSession,
+  TokenInvalidError,
+  TokenRefreshError,
+  TokenRevokedError,
+  WebcryptoKey,
+} from '@atproto/oauth-client-browser'
 import type { Handlers } from '../../../generated/ts/services.ts'
 import { config } from '../config.ts'
 import { clientMetadata } from '../oauthMetadata.ts'
+import { DB_DIRECTORY } from '../store/db.ts'
 import { forgetDevices, rememberDevices } from './device.ts'
+import { wipeStore } from './store.ts'
 
 // MARK: Storage
 
@@ -16,25 +26,57 @@ const STORES = ['state', 'session', 'dpopNonce', 'account'] as const
 type StoreName = (typeof STORES)[number]
 
 let db: Promise<IDBDatabase> | undefined
-function open(): Promise<IDBDatabase> {
+/** The database; made only if `create` (signing in). An open that waited behind signing out's
+ * delete would otherwise make it anew, empty: it's refused instead (`AbortError`). */
+function open(create: boolean): Promise<IDBDatabase> {
   db ??= new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1)
     request.onupgradeneeded = () => {
+      if (!create) {
+        request.transaction?.abort()
+        return
+      }
       for (const name of STORES) request.result.createObjectStore(name)
     }
     request.onsuccess = () => {
       // Signing out deletes the database: any connection still open closes itself rather than
-      // block that.
-      request.result.onversionchange = () => request.result.close()
+      // block that (and is opened again when it's next needed: signed in again, in another tab).
+      request.result.onversionchange = () => {
+        request.result.close()
+        db = undefined
+      }
       resolve(request.result)
     }
-    request.onerror = () => reject(request.error)
+    request.onerror = () => {
+      db = undefined
+      reject(request.error)
+    }
   })
   return db
 }
 
+/** Whether the database is there (signing out deletes it). Browsers that can't say: assumed. */
+async function exists(): Promise<boolean> {
+  if (db) return true
+  try {
+    return (await indexedDB.databases()).some((d) => d.name === DB_NAME)
+  } catch {
+    return true
+  }
+}
+
 async function run<T>(store: StoreName, mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-  const database = await open()
+  // Only signing in makes the database (its first write is the sign-in's `state`): after
+  // signing out (in any tab), nothing is there, and a read, or a write that was under way (a
+  // DPoP nonce from a request still in flight), mustn't bring one back.
+  if (store !== 'state' && !(await exists())) return undefined as T
+  let database: IDBDatabase
+  try {
+    database = await open(store === 'state')
+  } catch (e) {
+    if (store !== 'state' && e instanceof DOMException && e.name === 'AbortError') return undefined as T
+    throw e
+  }
   return new Promise((resolve, reject) => {
     const request = f(database.transaction(store, mode).objectStore(store))
     request.onsuccess = () => resolve(request.result)
@@ -114,13 +156,27 @@ let current: OAuthSession | undefined
 let signedOut = false
 
 export async function signedIn(): Promise<OAuthSession> {
-  if (signedOut) throw new Error('not signed in')
-  if (current) return current
+  if (signedOut) {
+    // Signed out here: not signed in again unless another tab has since.
+    if (!(await exists())) throw new Error('not signed in')
+    signedOut = false
+  }
+  // Who's signed in is asked each time: another tab may have signed out, or in as someone else.
   const did = await accounts.get('current')
   if (!did) throw new Error('not signed in')
+  if (current?.did === did) return current
   current = await oauth().restore(did)
   return current
 }
+
+/** The session is gone for good (refreshing it was refused, or it was revoked), not just out of
+ * reach for now. */
+const sessionGone = (e: unknown) =>
+  e instanceof TokenRefreshError ||
+  e instanceof TokenRevokedError ||
+  e instanceof TokenInvalidError ||
+  e instanceof AuthMethodUnsatisfiableError ||
+  (e instanceof Error && /not signed in/.test(e.message))
 
 const account = async (session: OAuthSession) => ({
   did: session.did,
@@ -135,9 +191,14 @@ function authError(e: unknown) {
 }
 
 export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'auth:restore' | 'auth:signOut'> = {
-  'auth:signIn': async ({ input }) => {
+  'auth:signIn': async ({ input, returnTo }) => {
     try {
-      const url = await oauth().authorize(input.trim().replace(/^@/, ''), { scope: clientMetadata(self.location.origin).scope })
+      // `state` is the library's app state: kept with the sign-in's own state in this origin's
+      // IndexedDB, never sent (the authorization server gets a random one).
+      const url = await oauth().authorize(input.trim().replace(/^@/, ''), {
+        scope: clientMetadata(self.location.origin).scope,
+        state: returnTo,
+      })
       return { url: url.href }
     } catch (e) {
       return { error: authError(e) }
@@ -148,27 +209,37 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     try {
       signedOut = false
       rememberDevices()
-      const { session } = await oauth().callback(new URLSearchParams(params))
+      const { session, state } = await oauth().callback(new URLSearchParams(params))
       await accounts.set('current', session.did)
       current = session
-      return await account(session)
+      const signedInAccount = await account(session)
+      await accounts.set('pds', signedInAccount.pds)
+      return { account: signedInAccount, returnTo: state ?? null }
     } catch (e) {
       return { error: authError(e) }
     }
   },
 
   'auth:restore': async () => {
+    const did = await accounts.get('current')
+    if (!did) return null
     try {
-      const did = await accounts.get('current')
-      if (!did) return null
-      return await account(await signedIn())
+      const restored = await account(await signedIn())
+      await accounts.set('pds', restored.pds)
+      return restored
     } catch (e) {
-      // A session that can't be restored (revoked, expired) is no session.
+      if (sessionGone(e)) {
+        // Revoked, or expired for good: no session.
+        current = undefined
+        await accounts.del('current').catch(() => {})
+        return null
+      }
+      // Offline, or the PDS unreachable: still signed in as far as anyone can tell, so the drive
+      // opens from what's kept here. The session is restored when it's next used.
       current = undefined
-      await accounts.del('current').catch(() => {})
-      return e instanceof Error && /network|fetch/i.test(e.message)
-        ? { error: { kind: 'unavailable', message: e.message } }
-        : null
+      const pds = await accounts.get('pds').catch(() => undefined)
+      if (pds) return { did, pds }
+      return { error: { kind: 'unavailable', message: e instanceof Error ? e.message : String(e) } }
     }
   },
 
@@ -182,6 +253,9 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     signedOut = true
     current = undefined
     client = undefined
+    // The local database and the chunk cache (wherever the database is open: another tab's
+    // worker may own it).
+    await wipeStore().catch((e: unknown) => console.warn('the local database wasn\'t wiped:', e))
     const closing = db
     db = undefined
     ;(await closing)?.close()
@@ -194,11 +268,12 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     // This browser's devices (and what they trusted): signing out forgets them, so signing in
     // again means approving this browser again.
     await forgetDevices()
-    // Everything else this origin keeps (OPFS, caches), as signing out promises.
+    // Everything else this origin keeps (OPFS, caches), as signing out promises. The database's
+    // own files stay open in the worker that owns it: wiped above, not deleted.
     try {
       const root = await navigator.storage.getDirectory()
       for await (const name of (root as unknown as { keys(): AsyncIterable<string> }).keys())
-        await root.removeEntry(name, { recursive: true })
+        if (name !== DB_DIRECTORY) await root.removeEntry(name, { recursive: true }).catch(() => {})
     } catch {
       // No OPFS, or nothing in it.
     }

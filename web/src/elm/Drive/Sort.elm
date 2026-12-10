@@ -1,7 +1,8 @@
 module Drive.Sort exposing (Sort, Key(..), default, sort, toggle)
 
-{-| The order a folder's contents are listed in. Folders always come first, as in Finder; a value
-a node doesn't have (a folder's size, a date an older record lacks) sorts last either way.
+{-| The order a folder's contents are listed in. Folders always come first, and numbers in names
+sort by value, as in Finder; a value a node doesn't have (a folder's size, a date an older record
+lacks) sorts last either way.
 
 @docs Sort, Key, default, sort, toggle
 
@@ -44,10 +45,43 @@ toggle key current =
 sort : Sort -> List Node -> List Node
 sort { key, ascending } nodes =
     let
+        -- Each node's sort keys, worked out once (a large folder is compared many times over).
+        decorate node =
+            { node = node
+            , isFile = node.kind == File
+            , name = naturalKey node.name
+            , value =
+                case key of
+                    Name ->
+                        Nothing
+
+                    Size ->
+                        if node.kind == File then
+                            node.size
+
+                        else
+                            Nothing
+
+                    Created ->
+                        time node.createdAt
+
+                    Modified ->
+                        time node.modifiedAt
+            }
+
+        time field =
+            field |> Maybe.andThen Timestamp.parse |> Maybe.map Time.posixToMillis
+
         byName a b =
-            case compare (String.toLower a.name) (String.toLower b.name) of
+            case compare a.name b.name of
                 EQ ->
-                    compare a.id b.id
+                    -- "file 7" and "file 07", "Notes" and "notes": still always the same way.
+                    case compare a.node.name b.node.name of
+                        EQ ->
+                            compare a.node.id b.node.id
+
+                        order ->
+                            order
 
                 order ->
                     order
@@ -60,52 +94,31 @@ sort { key, ascending } nodes =
                 flip order
 
         -- Missing values last, whichever the direction; ties by name.
-        byValue : (Node -> Maybe Int) -> Node -> Node -> Order
-        byValue value a b =
-            case ( value a, value b ) of
-                ( Just x, Just y ) ->
-                    case compare x y of
-                        EQ ->
-                            byName a b
+        within a b =
+            if key == Name then
+                directed (byName a b)
 
-                        order ->
-                            directed order
+            else
+                case ( a.value, b.value ) of
+                    ( Just x, Just y ) ->
+                        case compare x y of
+                            EQ ->
+                                byName a b
 
-                ( Just _, Nothing ) ->
-                    LT
+                            order ->
+                                directed order
 
-                ( Nothing, Just _ ) ->
-                    GT
+                    ( Just _, Nothing ) ->
+                        LT
 
-                ( Nothing, Nothing ) ->
-                    byName a b
+                    ( Nothing, Just _ ) ->
+                        GT
 
-        time field node =
-            field node |> Maybe.andThen Timestamp.parse |> Maybe.map Time.posixToMillis
-
-        within =
-            case key of
-                Name ->
-                    \a b -> directed (byName a b)
-
-                Size ->
-                    byValue
-                        (\n ->
-                            if n.kind == File then
-                                n.size
-
-                            else
-                                Nothing
-                        )
-
-                Created ->
-                    byValue (time .createdAt)
-
-                Modified ->
-                    byValue (time .modifiedAt)
+                    ( Nothing, Nothing ) ->
+                        byName a b
 
         folderFirst a b =
-            case ( a.kind == File, b.kind == File ) of
+            case ( a.isFile, b.isFile ) of
                 ( False, True ) ->
                     LT
 
@@ -115,7 +128,49 @@ sort { key, ascending } nodes =
                 _ ->
                     within a b
     in
-    List.sortWith folderFirst nodes
+    nodes |> List.map decorate |> List.sortWith folderFirst |> List.map .node
+
+
+{-| A name as it sorts: without case, and the numbers in it by their value, as Finder has them
+("file 2" before "file 10"). Each run of digits is its length (as one character) and then its
+digits, leading zeros left out.
+-}
+naturalKey : String -> String
+naturalKey name =
+    let
+        -- `run`: the digits read since the last character that isn't one, last first.
+        number run out =
+            case run of
+                [] ->
+                    out
+
+                _ ->
+                    let
+                        digits =
+                            dropZeros (List.reverse run)
+                    in
+                    List.reverse digits ++ Char.fromCode (0x30 + List.length digits) :: out
+
+        dropZeros digits =
+            case digits of
+                '0' :: rest ->
+                    dropZeros rest
+
+                _ ->
+                    digits
+
+        step c ( out, run ) =
+            if Char.isDigit c then
+                ( out, c :: run )
+
+            else
+                ( c :: number run out, [] )
+    in
+    String.toLower name
+        |> String.foldl step ( [], [] )
+        |> (\( out, run ) -> number run out)
+        |> List.reverse
+        |> String.fromList
 
 
 flip : Order -> Order

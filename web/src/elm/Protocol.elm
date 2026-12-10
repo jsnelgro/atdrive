@@ -1,12 +1,12 @@
 module Protocol exposing
-    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..)
+    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..), SyncState, Progress, OfflineState
     , encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
     )
 
 {-| What the page and the worker say to each other. Both Elm programs import this module, so the
 two sides can't disagree about it.
 
-@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking
+@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking, SyncState, Progress, OfflineState
 @docs encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
 
 -}
@@ -25,9 +25,12 @@ type ToWorker
     | UnlockHome { request : Int, how : Unlocking }
     | PrepareFile { request : Int, file : String, from : Source }
     | Restore
-    | SignIn { input : String }
+    | SignIn { input : String, returnTo : String }
     | CompleteSignIn { params : String }
     | SignOut
+    | SyncNow { force : Bool }
+    | KeepOffline { id : String, on : Bool }
+    | Search { request : Int, query : String, limit : Int }
 
 
 type FromWorker
@@ -35,12 +38,54 @@ type FromWorker
     | ShareFailed { request : Int, title : String, detail : String }
     | FileReady { request : Int, file : String, url : String, downloadUrl : String }
     | FileFailed { request : Int, file : String, message : String }
-    | SignedIn Account
+    | SignedIn { account : Account, returnTo : Maybe String }
     | SignedOut
     | GoSignIn { url : String }
     | SignInFailed { message : String }
     | PendingShares (List Pending)
     | HomeLocked { request : Int, locked : Locked }
+    | HomeChanged { share : ShareView }
+    | Syncing SyncState
+    | Reading Progress
+    | Offline OfflineState
+    | Found { request : Int, ids : List String, indexed : Bool }
+
+
+{-| How far reading the drive is, the first time (a whole repo, which for a large drive takes a
+while on a slow network): records read so far, and bytes.
+-}
+type alias Progress =
+    { items : Int
+    , bytes : Int
+    }
+
+
+{-| How the drive's sync stands: whether one is under way, when the drive was last brought up
+to date (ms since the epoch), and why the last one couldn't reach the server, if it couldn't
+(offline, most likely: what's shown is what's kept here).
+-}
+type alias SyncState =
+    { syncing : Bool
+    , syncedAt : Maybe Int
+    , unreachable : Maybe String
+    }
+
+
+{-| What's kept offline (node IDs, as chosen), which files open offline (every chunk cached),
+what the cache holds (bytes: all of it, and what's kept offline), the browser's quota for this
+site and whether its storage is persistent, how many kept files are still being fetched, and
+why keeping them stopped, if it did.
+-}
+type alias OfflineState =
+    { pinned : List String
+    , available : List String
+    , cached : Int
+    , kept : Int
+    , quota : Maybe Int
+    , persisted : Bool
+    , fetching : Int
+    , problem : Maybe String
+    }
 
 
 {-| What the user does about their locked drive (`Drive.Home.Action`): ask to be approved,
@@ -80,8 +125,8 @@ type alias Account =
     }
 
 
-{-| A share (or the account's drive) as the page shows it: the tree without chunk lists, and
-the mounts that can't be read, with why.
+{-| A share (or the account's drive) as the page shows it: the tree without chunk lists, the
+mounts that can't be read, with why, and whose each mount is (mount ID → its owner's DID).
 -}
 type alias ShareView =
     { ownerDid : String
@@ -91,6 +136,7 @@ type alias ShareView =
     , isFile : Bool
     , tree : Tree
     , held : Dict.Dict String String
+    , owners : Dict.Dict String String
     }
 
 
@@ -142,14 +188,23 @@ encodeToWorker toWorker =
         Restore ->
             Encode.object [ ( "type", Encode.string "restore" ) ]
 
-        SignIn { input } ->
-            Encode.object [ ( "type", Encode.string "signIn" ), ( "input", Encode.string input ) ]
+        SignIn { input, returnTo } ->
+            Encode.object [ ( "type", Encode.string "signIn" ), ( "input", Encode.string input ), ( "returnTo", Encode.string returnTo ) ]
 
         CompleteSignIn { params } ->
             Encode.object [ ( "type", Encode.string "completeSignIn" ), ( "params", Encode.string params ) ]
 
         SignOut ->
             Encode.object [ ( "type", Encode.string "signOut" ) ]
+
+        SyncNow { force } ->
+            Encode.object [ ( "type", Encode.string "syncNow" ), ( "force", Encode.bool force ) ]
+
+        KeepOffline { id, on } ->
+            Encode.object [ ( "type", Encode.string "keepOffline" ), ( "id", Encode.string id ), ( "on", Encode.bool on ) ]
+
+        Search { request, query, limit } ->
+            Encode.object [ ( "type", Encode.string "search" ), ( "request", Encode.int request ), ( "query", Encode.string query ), ( "limit", Encode.int limit ) ]
 
 
 toWorkerDecoder : Decoder ToWorker
@@ -206,13 +261,29 @@ toWorkerDecoder =
                         Decode.succeed Restore
 
                     "signIn" ->
-                        Decode.map (\i -> SignIn { input = i }) (Decode.field "input" Decode.string)
+                        Decode.map2 (\i r -> SignIn { input = i, returnTo = r })
+                            (Decode.field "input" Decode.string)
+                            (Decode.field "returnTo" Decode.string)
 
                     "completeSignIn" ->
                         Decode.map (\pr -> CompleteSignIn { params = pr }) (Decode.field "params" Decode.string)
 
                     "signOut" ->
                         Decode.succeed SignOut
+
+                    "syncNow" ->
+                        Decode.map (\f -> SyncNow { force = f }) (Decode.field "force" Decode.bool)
+
+                    "keepOffline" ->
+                        Decode.map2 (\i o -> KeepOffline { id = i, on = o })
+                            (Decode.field "id" Decode.string)
+                            (Decode.field "on" Decode.bool)
+
+                    "search" ->
+                        Decode.map3 (\r q l -> Search { request = r, query = q, limit = l })
+                            (Decode.field "request" Decode.int)
+                            (Decode.field "query" Decode.string)
+                            (Decode.field "limit" Decode.int)
 
                     _ ->
                         Decode.fail ("unknown message " ++ t)
@@ -258,11 +329,12 @@ encodeFromWorker fromWorker =
                 , ( "message", Encode.string message )
                 ]
 
-        SignedIn account ->
+        SignedIn { account, returnTo } ->
             Encode.object
                 [ ( "type", Encode.string "signedIn" )
                 , ( "did", Encode.string account.did )
                 , ( "handle", Codec.encodeNullable Encode.string account.handle )
+                , ( "returnTo", Codec.encodeNullable Encode.string returnTo )
                 ]
 
         SignedOut ->
@@ -279,6 +351,45 @@ encodeFromWorker fromWorker =
                 [ ( "type", Encode.string "homeLocked" )
                 , ( "request", Encode.int request )
                 , ( "locked", encodeLocked locked )
+                ]
+
+        HomeChanged { share } ->
+            Encode.object [ ( "type", Encode.string "homeChanged" ), ( "share", encodeShare share ) ]
+
+        Syncing state ->
+            Encode.object
+                [ ( "type", Encode.string "syncing" )
+                , ( "syncing", Encode.bool state.syncing )
+                , ( "syncedAt", Codec.encodeNullable Encode.int state.syncedAt )
+                , ( "unreachable", Codec.encodeNullable Encode.string state.unreachable )
+                ]
+
+        Reading reading ->
+            Encode.object
+                [ ( "type", Encode.string "reading" )
+                , ( "items", Encode.int reading.items )
+                , ( "bytes", Encode.int reading.bytes )
+                ]
+
+        Offline state ->
+            Encode.object
+                [ ( "type", Encode.string "offline" )
+                , ( "pinned", Encode.list Encode.string state.pinned )
+                , ( "available", Encode.list Encode.string state.available )
+                , ( "cached", Encode.int state.cached )
+                , ( "kept", Encode.int state.kept )
+                , ( "quota", Codec.encodeNullable Encode.int state.quota )
+                , ( "persisted", Encode.bool state.persisted )
+                , ( "fetching", Encode.int state.fetching )
+                , ( "problem", Codec.encodeNullable Encode.string state.problem )
+                ]
+
+        Found { request, ids, indexed } ->
+            Encode.object
+                [ ( "type", Encode.string "found" )
+                , ( "request", Encode.int request )
+                , ( "ids", Encode.list Encode.string ids )
+                , ( "indexed", Encode.bool indexed )
                 ]
 
         PendingShares shares ->
@@ -333,10 +444,12 @@ fromWorkerDecoder =
                             (Decode.field "message" Decode.string)
 
                     "signedIn" ->
-                        Decode.map2 Account
-                            (Decode.field "did" Decode.string)
-                            (Codec.optionalField "handle" Decode.string)
-                            |> Decode.map SignedIn
+                        Decode.map2 (\account returnTo -> SignedIn { account = account, returnTo = returnTo })
+                            (Decode.map2 Account
+                                (Decode.field "did" Decode.string)
+                                (Codec.optionalField "handle" Decode.string)
+                            )
+                            (Codec.optionalField "returnTo" Decode.string)
 
                     "signedOut" ->
                         Decode.succeed SignedOut
@@ -351,6 +464,41 @@ fromWorkerDecoder =
                         Decode.map2 (\r l -> HomeLocked { request = r, locked = l })
                             (Decode.field "request" Decode.int)
                             (Decode.field "locked" lockedDecoder)
+
+                    "homeChanged" ->
+                        Decode.map (\sh -> HomeChanged { share = sh }) (Decode.field "share" shareDecoder)
+
+                    "syncing" ->
+                        Decode.map3 SyncState
+                            (Decode.field "syncing" Decode.bool)
+                            (Codec.optionalField "syncedAt" Decode.int)
+                            (Codec.optionalField "unreachable" Decode.string)
+                            |> Decode.map Syncing
+
+                    "reading" ->
+                        Decode.map2 Progress
+                            (Decode.field "items" Decode.int)
+                            (Decode.field "bytes" Decode.int)
+                            |> Decode.map Reading
+
+                    "offline" ->
+                        (Decode.succeed OfflineState
+                            |> Codec.andMap (Decode.field "pinned" (Decode.list Decode.string))
+                            |> Codec.andMap (Decode.field "available" (Decode.list Decode.string))
+                            |> Codec.andMap (Decode.field "cached" Decode.int)
+                            |> Codec.andMap (Decode.field "kept" Decode.int)
+                            |> Codec.andMap (Codec.optionalField "quota" Decode.int)
+                            |> Codec.andMap (Decode.field "persisted" Decode.bool)
+                            |> Codec.andMap (Decode.field "fetching" Decode.int)
+                            |> Codec.andMap (Codec.optionalField "problem" Decode.string)
+                        )
+                            |> Decode.map Offline
+
+                    "found" ->
+                        Decode.map3 (\r i x -> Found { request = r, ids = i, indexed = x })
+                            (Decode.field "request" Decode.int)
+                            (Decode.field "ids" (Decode.list Decode.string))
+                            (Decode.field "indexed" Decode.bool)
 
                     "pendingShares" ->
                         Decode.field "shares"
@@ -387,13 +535,14 @@ encodeShare share =
                 share.tree.unreadable
           )
         , ( "held", Encode.dict identity Encode.string share.held )
+        , ( "owners", Encode.dict identity Encode.string share.owners )
         ]
 
 
 shareDecoder : Decoder ShareView
 shareDecoder =
     Decode.succeed
-        (\did handle name encrypted isFile nodes unreadable held ->
+        (\did handle name encrypted isFile nodes unreadable held owners ->
             { ownerDid = did
             , ownerHandle = handle
             , name = name
@@ -401,6 +550,7 @@ shareDecoder =
             , isFile = isFile
             , tree = Tree.fromNodes nodes unreadable
             , held = held
+            , owners = owners
             }
         )
         |> Codec.andMap (Decode.field "ownerDid" Decode.string)
@@ -419,6 +569,7 @@ shareDecoder =
                 )
             )
         |> Codec.andMap (Decode.field "held" (Decode.dict Decode.string))
+        |> Codec.andMap (Decode.field "owners" (Decode.dict Decode.string))
 
 
 {-| A node without its chunk list, which only the worker needs.

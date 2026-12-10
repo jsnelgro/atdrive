@@ -44,6 +44,10 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   end against the reference PDS in Chrome). In `web/`: `npm run dev`, `npm test`, `npm run
   format` (elm-format). No package.elm-lang.org in the sandbox? `python3 web/scripts/elm-offline.py`
   fills Elm's package cache from GitHub; don't hunt for another way.
+- `scripts/deploy-web.sh`: the web client on Cloudflare (`web/wrangler.toml`, docs/CLOUDFLARE.md):
+  my.atdrive.app on each release, and a Preview of each pull request (`web-preview.yml`; comment
+  `/preview` on one stacked on another). The Worker writes `client-metadata.json` for the host
+  it's asked on, so sign-in works on every Preview's URL.
 - `scripts/build-app.sh` / `scripts/run-app.sh` (macOS): build `build/ATDrive.app` (and install
   and launch it). Signing needs an Apple Development certificate; `ALLOW_ADHOC=1` builds
   without one (it can't add the drive to Finder).

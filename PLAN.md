@@ -1023,21 +1023,72 @@ Checked against `bluesky-social/atproto` `main` on 2026-12-08:
 
 ### Offline
 
-- **SQLite in the worker** (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`): records as fetched (sealed
-  ones still sealed), each space's cursor, and a full-text index of names. **Names are kept in
-  plaintext for search**, as the Mac keeps files on disk; signing out deletes everything.
-- **The Elm worker syncs:** each space's change feed (`listWriters` with its cursor, then
-  `listRepoOps`), a full listing when the feed can't resume, credentials renewed before anything
-  new is taken in, and a space that can't be read held, never emptied. It polls while a tab is
-  visible: write notifications need a server (see *Sharing → Later*).
-- **Chunks are cached in OPFS by CID,** as fetched (encrypted chunks stay encrypted). "Keep
-  offline" pins files and folders; the rest is evicted least-recently-used. The app asks for
-  persistent storage.
+Built (#103). **Only records sync eagerly; file contents are fetched when they're read**, or
+kept offline, because a browser gives a site a limited, evictable share of the disk.
+
+- **SQLite in the worker** (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`; `web/src/ts/store/`):
+  records as fetched (sealed ones still sealed), each space's revision and set hash, what's kept
+  offline, and a full-text index of names. **Names are kept in plaintext for search**, as the
+  Mac keeps files on disk; signing out deletes everything, and a database that isn't the
+  signed-in account's is wiped before use.
+- **The Elm worker syncs** (`Drive/Sync.elm`): each space's change feed (`listRepoOps` from the
+  kept revision; for a credential, the commit's MAC checked), each write's value checked against
+  its CID, the writes applied only if they follow what's kept (`prev`) and hash to the new
+  commit (LtHash); otherwise a full listing. Credentials are renewed before anything new is
+  taken in; a space that can't be read is held, never emptied; a server behind what's kept is
+  refused. It polls every minute while a tab is visible, and when it comes online or is focused:
+  write notifications need a server (see *Sharing → Later*).
+- **Chunks are cached in OPFS by CID,** as fetched (encrypted chunks stay encrypted), checked
+  again when read back. "Keep offline" pins files and folders (everything in them, now and
+  later) and fetches their chunks; the rest is evicted least-recently-used. The limits come from
+  `navigator.storage.estimate()` (`Drive/Offline.elm`): 80% of what the rest of the origin
+  leaves, of which at most half, and at most 2 GiB, for what was only read. A write the browser
+  refuses for want of space makes room and tries once more; a file that still doesn't fit is
+  served from the network. "Keep offline" asks for persistent storage.
 - **One tab syncs:** a Web Lock elects the tab whose worker owns the database (OPFS's sync access
-  handles work only in a dedicated worker); others reach it over a `BroadcastChannel` and take
-  over when it closes.
+  handles work only in a dedicated worker); others reach it over a `BroadcastChannel`, hear of
+  changes on it, and take over when it closes. Without OPFS each tab syncs into memory.
 - **An outbox table exists from the start,** empty until changing files (#106), so that needs no
   migration.
+- **Reloading offline** needs the page itself kept: the release cache (#105).
+- **The first open of a large drive** reads its whole repo (`getRepo`, about 19 MB for 50,000
+  files): it's read as it downloads, each record hashed into the set hash once (`SetHash`, a
+  BLAKE3 specialized to set-hash elements, several times faster than the reference's), with
+  "Reading your drive · N items" shown meanwhile. The drive is shown before it's saved; saving
+  (and indexing the names) then goes in parts, so a search isn't held up, and a space whose save
+  was cut short isn't kept and is read again. Sealed records are opened in one call to the crypto
+  service. 50,000 files, end to end on the reference PDS: signing in to the drive on screen went
+  from about 23 s to about 6 s (2 s of it the PDS's own sign-in pages); opening it again takes
+  about 3.5 s. The reference PDS doesn't compress `getRepo` (`application/vnd.dasl.star` isn't in
+  its compression filter), which a slow network feels most.
+
+### Search, filters and previews
+
+Built (#104).
+
+- **Search is by name, from the index** (SQLite FTS5, each word a prefix, best match first),
+  answered by the tab that syncs; where there's no index yet (or the index finds nothing, as
+  just after signing in), the Elm worker searches the tree it has. A public link searches in the
+  page. Results show where each one is, and stay within the folder searched from unless "Search
+  all of …" is picked. On a drive of 50,000 files a keystroke takes about 0.2 s, once the names
+  are indexed (indexing again after a sync writes only the names that changed).
+- **Filters:** kind (folders, images, video, audio, documents, archives, from `Mime.elm`),
+  modified within a day / week / month / year, size, shared with me (in someone else's space
+  mounted here) or by me (in a space of this account's mounted here), and kept offline. Sorting by name, date or size,
+  folders first. The search and its filters are in the address (`#/Photos?q=…&kind=image`, or
+  `&q=…` after a link's `path=`), written once typing pauses.
+- **The list is virtualized** (rows of a fixed height, only those on screen drawn), and works by
+  keyboard: arrows, Home/End and Page Up/Down move, Enter opens, Space previews, `/` searches,
+  Escape closes the preview or clears the search, Backspace goes up.
+- **Previews** read `/file/…` from the service worker, so they fetch only what they show and are
+  cached within the same limits: images (over 50 MB only when asked, unless kept offline), video
+  and audio (seeking by range), PDFs (`<pdf-view>`, a custom element around pdf.js, loaded when
+  first needed, in its own worker, by range, with a text layer to select from), text and code
+  highlighted in Elm (`Highlight.elm`, the first megabyte), and Markdown rendered. Anything else
+  gets its details and a download button. All of it works under the strict CSP (#105) and
+  offline for a file that's kept offline.
+- **Not yet:** pdf.js's CMaps and standard fonts aren't shipped (PDFs that need them, CJK ones
+  in particular, may draw wrongly), and search is by name only, not contents.
 
 ### Trust and updates
 
@@ -1058,7 +1109,7 @@ client*). So (#105):
 4. #101 sign in and browse (plain drives, mounts, Spaces)
 5. #102 the browser as a device (encrypted drives)
 6. #103 offline: database, change-feed sync, chunk cache
-7. #104 search, filters, previews
+7. #104 search, filters, previews (built)
 8. #105 hosting, self-hosting, updates on consent
 9. #106 changing files (after the MVP)
 
