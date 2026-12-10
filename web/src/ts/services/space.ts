@@ -7,7 +7,7 @@
 //   a credential bound to a fresh P-256 key. Each read carries the credential and a signature over
 //   it and its audience (RFC 9421). A whole repo comes as a STAR archive, its commit checked with
 //   the MAC the host returns (keyed through the owner's #atproto_kem key), and every record's CID
-//   against the commit.
+//   against the commit (`util/repoArchive.ts`, as it downloads, with the set hash computed once).
 // - The signed-in account's own, through its own PDS with its OAuth session. There's no MAC
 //   there (it's your own server): records are still checked against the commit.
 //
@@ -21,15 +21,16 @@ import {
   createSpaceSigHeaders,
   encapsulate,
   formatMacRequest,
-  readRepoStar,
   RepoCommit,
   serializeRecord,
   type SpaceCommit,
+  SpaceRepoVerificationError,
   verifyCommit,
-  verifyRepoStarFull,
 } from '@atproto/space'
 import type { Handlers, SpaceOp, SpaceStoredRecord } from '../../../generated/ts/services.ts'
 import { fromBase64, randomId, toBase64 } from '../util/bytes.ts'
+import { SetHash } from '../util/lthash.ts'
+import { bodyChunks, readRepoArchive } from '../util/repoArchive.ts'
 import { signedIn } from './auth.ts'
 import { type Call, isCredentialRefused, NetworkError, spaceError, xrpc, XrpcError } from './xrpc.ts'
 
@@ -55,6 +56,15 @@ export type Session =
   | (Common & { kind: 'own' })
 
 const sessions = new Map<string, Session>()
+
+/** How often reading a whole repo says how far it's got (ms). */
+const READING_EVERY = 250
+let reading: (event: { type: 'reading'; space: string; items: number; bytes: number }) => void = () => {}
+
+/** Where to say how far reading a whole repo has got (the worker's `fromServices`). */
+export function reportReading(to: typeof reading) {
+  reading = to
+}
 
 export function session(id: string): Session {
   const found = sessions.get(id)
@@ -176,17 +186,6 @@ export async function signed(
 }
 
 const common = (space: string): Common => ({ space, wire: wire(space), authority: space.slice(5).split('/')[0]! })
-
-const toJson = (r: { collection: string; rkey: string; cid: { toString(): string }; record: unknown }): SpaceStoredRecord => ({
-  collection: r.collection,
-  rkey: r.rkey,
-  cid: r.cid.toString(),
-  value: lexToJson(r.record as Parameters<typeof lexToJson>[0]),
-})
-
-/** The set hash of a repo's records, as its commit hashes them (base64 of the LtHash state). */
-const stateOf = (records: Iterable<{ collection: string; rkey: string; cid: { toString(): string } }>) =>
-  toBase64(RepoCommit.fromRecords(records as Parameters<typeof RepoCommit.fromRecords>[0]).setHash.state())
 
 type OpsPage = {
   ops: { rev: string; collection: string; rkey: string; cid?: string | null; prev?: string | null; value?: unknown }[]
@@ -326,16 +325,17 @@ export const spaceHandlers: Pick<
       const { ops, commit } = await changes(s, repo, since, kemKey)
       const checked: SpaceOp[] = []
       for (const op of ops) checked.push(await checkedOp(op))
-      const repoCommit = RepoCommit.fromState(fromBase64(state))
+      const hash = new SetHash(fromBase64(state))
       for (const op of checked) {
-        if (op.prev) repoCommit.setHash.remove(`${op.collection}/${op.rkey}/${op.prev}`)
-        if (op.cid) repoCommit.setHash.add(`${op.collection}/${op.rkey}/${op.cid}`)
+        if (op.prev) hash.remove(`${op.collection}/${op.rkey}/${op.prev}`)
+        if (op.cid) hash.add(`${op.collection}/${op.rkey}/${op.cid}`)
       }
+      const after = hash.state()
       return {
         ops: checked,
         commit: commit ? { rev: commit.rev, data: toBase64(commit.data) } : null,
-        state: toBase64(repoCommit.setHash.state()),
-        matches: commit ? repoCommit.matches(commit) : false,
+        state: toBase64(after),
+        matches: commit ? RepoCommit.fromState(after).matches(commit) : false,
       }
     } catch (e) {
       return { error: spaceError(e) }
@@ -345,37 +345,44 @@ export const spaceHandlers: Pick<
   'space:readRepo': async ({ session: id, repo, kemKey }) => {
     try {
       const s = session(id)
+      const space = s.wire as SpaceCommit['space']
+      let response: Response
+      let check: (commit: SpaceCommit) => void
       if (s.kind === 'own') {
-        const response = await ownCall('com.atproto.space.getRepo', { params: { space: s.wire, repo } })
-        const read = await readRepoStar([new Uint8Array(await response.arrayBuffer())])
-        if (read.commit.repo !== repo || read.commit.space !== s.wire) {
-          await read[Symbol.asyncDispose]()
-          return { error: { kind: 'unverified', message: 'the commit is for another repo or space' } }
+        // Your own PDS: there's no MAC (it's your own server), so the commit is only checked to
+        // be this repo's; the records are checked against it all the same.
+        response = await ownCall('com.atproto.space.getRepo', { params: { space: s.wire, repo } })
+        check = (commit) => {
+          if (commit.repo !== repo || commit.space !== s.wire)
+            throw new SpaceRepoVerificationError('the commit is for another repo or space')
         }
-        const records: SpaceStoredRecord[] = []
-        const cids: { collection: string; rkey: string; cid: { toString(): string } }[] = []
-        // Draining them all is what checks them against the commit.
-        for await (const r of read.records) {
-          records.push(toJson(r))
-          cids.push(r)
-        }
-        return { rev: read.commit.rev, records, state: stateOf(cids) }
+      } else {
+        if (!kemKey) return { error: { kind: 'unverified', message: 'no key to check the commit with' } }
+        const { keyShare, sharedSecret } = await encapsulate(kemKey as DidString)
+        response = await signed(s, repo, 'com.atproto.space.getRepo', {
+          params: { space: s.wire, repo },
+          headers: { 'accept-signature': formatMacRequest(COMMIT_MAC_PROFILE, keyShare) },
+        })
+        check = (commit) => verifyCommit(commit, { headers: response.headers, keyShare, sharedSecret, space, repo: repo as DidString })
       }
-      if (!kemKey) return { error: { kind: 'unverified', message: 'no key to check the commit with' } }
-      const { keyShare, sharedSecret } = await encapsulate(kemKey as DidString)
-      const response = await signed(s, repo, 'com.atproto.space.getRepo', {
-        params: { space: s.wire, repo },
-        headers: { 'accept-signature': formatMacRequest(COMMIT_MAC_PROFILE, keyShare) },
-      })
-      const star = new Uint8Array(await response.arrayBuffer())
-      const { commit, records } = await verifyRepoStarFull([star], {
-        headers: response.headers,
-        keyShare,
-        sharedSecret,
-        space: s.wire as Parameters<typeof verifyRepoStarFull>[1]['space'],
-        repo: repo as DidString,
-      })
-      return { rev: commit.rev, records: records.map(toJson), state: stateOf(records) }
+      // Read as it downloads, and hashed once (`readRepoArchive`), saying how far it's got.
+      let bytes = 0
+      let told = performance.now()
+      const read = await readRepoArchive(
+        bodyChunks(response, (n) => (bytes = n)),
+        check,
+        (items) => {
+          const now = performance.now()
+          if (now - told < READING_EVERY) return
+          told = now
+          reading({ type: 'reading', space: s.space, items, bytes })
+        },
+      )
+      return {
+        rev: read.commit.rev,
+        records: read.records.map((r) => ({ collection: r.collection, rkey: r.rkey, cid: r.cid, value: lexToJson(r.record as Parameters<typeof lexToJson>[0]) })),
+        state: toBase64(read.state),
+      }
     } catch (e) {
       return { error: spaceError(e) }
     }

@@ -1,12 +1,12 @@
 module Protocol exposing
-    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..), SyncState, OfflineState
+    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..), SyncState, Progress, OfflineState
     , encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
     )
 
 {-| What the page and the worker say to each other. Both Elm programs import this module, so the
 two sides can't disagree about it.
 
-@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking, SyncState, OfflineState
+@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking, SyncState, Progress, OfflineState
 @docs encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
 
 -}
@@ -46,8 +46,18 @@ type FromWorker
     | HomeLocked { request : Int, locked : Locked }
     | HomeChanged { share : ShareView }
     | Syncing SyncState
+    | Reading Progress
     | Offline OfflineState
     | Found { request : Int, ids : List String, indexed : Bool }
+
+
+{-| How far reading the drive is, the first time (a whole repo, which for a large drive takes a
+while on a slow network): records read so far, and bytes.
+-}
+type alias Progress =
+    { items : Int
+    , bytes : Int
+    }
 
 
 {-| How the drive's sync stands: whether one is under way, when the drive was last brought up
@@ -354,6 +364,13 @@ encodeFromWorker fromWorker =
                 , ( "unreachable", Codec.encodeNullable Encode.string state.unreachable )
                 ]
 
+        Reading reading ->
+            Encode.object
+                [ ( "type", Encode.string "reading" )
+                , ( "items", Encode.int reading.items )
+                , ( "bytes", Encode.int reading.bytes )
+                ]
+
         Offline state ->
             Encode.object
                 [ ( "type", Encode.string "offline" )
@@ -457,6 +474,12 @@ fromWorkerDecoder =
                             (Codec.optionalField "syncedAt" Decode.int)
                             (Codec.optionalField "unreachable" Decode.string)
                             |> Decode.map Syncing
+
+                    "reading" ->
+                        Decode.map2 Progress
+                            (Decode.field "items" Decode.int)
+                            (Decode.field "bytes" Decode.int)
+                            |> Decode.map Reading
 
                     "offline" ->
                         (Decode.succeed OfflineState

@@ -47,7 +47,9 @@ Signing out forgets the device: signing in again means approving the browser aga
 
 **Offline,** the drive opens from a database in this browser (SQLite in OPFS, `src/ts/store/`),
 kept up to date from each space's change feed (`Drive/Sync.elm`) every minute while the tab is
-visible. Only records are synced; a file's contents are fetched when it's opened, and cached by
+visible. The first time, each space's whole repo is read as it downloads and checked in one pass
+(`src/ts/util/repoArchive.ts`, with the set hash in `lthash.ts`), the page says how far it's got,
+and the drive is shown before it's saved (in parts, so a search isn't held up). Only records are synced; a file's contents are fetched when it's opened, and cached by
 chunk (`src/ts/services/cache.ts`) until the room is needed, least recently used first. "Keep
 offline" on a file or folder fetches it now and keeps it. How much the cache may take is
 `Drive/Offline.elm`, from what the browser says it allows. One tab's worker owns the database
@@ -117,8 +119,11 @@ shares, home drives with mounts, and invites on it the way the Swift client does
 opens links in Chrome, and signs in through the PDS's own sign-in and consent pages (`CHROME=/path/to/chrome` if it isn't found). Screenshots go to `e2e/out/`.
 
 `E2E_ONLY='<part of a check's name>|…'` runs some checks. `E2E_BIG=<n>` sets the files in the large
-shared folder (5,000); `E2E_BIG_HOME=<n>` adds a drive of that many files and times searching it
-(about a minute and a half for 50,000).
+shared folder (5,000); `E2E_BIG_HOME=<n>` adds a drive of that many files and times opening it
+(the first time and again) and searching it (about a minute and a half for 50,000);
+`E2E_BIG_HOME_ENCRYPTED=1` an encrypted one too (writing 50,000 sealed records takes minutes).
+`E2E_PROFILE=1` writes CPU profiles of the large drive's page and worker to `e2e/out/`
+(`e2e/profile.ts`), unminified.
 
 ## Safety
 

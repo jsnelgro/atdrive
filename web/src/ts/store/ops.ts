@@ -18,6 +18,8 @@ import type {
 export interface Sql {
   run(sql: string, bind?: unknown[]): void
   all<T>(sql: string, bind?: unknown[]): T[]
+  /** Runs one statement for each of `rows` (prepared once). */
+  each(sql: string, rows: Iterable<unknown[]>): void
   transaction<T>(f: () => T): T
 }
 
@@ -108,20 +110,25 @@ export function spaces(sql: Sql): Space[] {
   }))
 }
 
-export function saveSpace(sql: Sql, a: StoreSaveSpaceArgs, now = Date.now()): { syncedAt: number } {
-  sql.transaction(() => {
-    if (a.replace) sql.run(`DELETE FROM records WHERE space = ? AND repo = ?`, [a.space, a.repo])
-    for (const k of a.delete)
-      sql.run(`DELETE FROM records WHERE space = ? AND repo = ? AND collection = ? AND rkey = ?`, [a.space, a.repo, k.collection, k.rkey])
-    for (const r of a.put)
-      sql.run(`INSERT OR REPLACE INTO records (space, repo, collection, rkey, cid, value) VALUES (?, ?, ?, ?, ?, ?)`, [
-        a.space,
-        a.repo,
-        r.collection,
-        r.rkey,
-        r.cid,
-        JSON.stringify(r.value),
-      ])
+/** How many rows a long write takes at a time, before letting other calls in (`pause`). */
+export const PART = 2000
+
+/** What a long write waits on between parts: nothing (the tests), or the event loop (db.ts). */
+export type Pause = () => Promise<void>
+
+const noPause: Pause = () => Promise.resolve()
+
+/**
+ * Saves what a sync took in. A small one is one transaction. A whole repo read again
+ * (`replace`, thousands of records) is written in parts, letting other calls (a search) in
+ * between: the space's row goes first, and comes back, with its revision and set hash, only
+ * once every record is written. Cut short (the tab closed), the space isn't kept, and the next
+ * sync reads it again; records without their space's row aren't read (`spaces`).
+ */
+export async function saveSpace(sql: Sql, a: StoreSaveSpaceArgs, now = Date.now(), pause = noPause): Promise<{ syncedAt: number }> {
+  const insert = `INSERT OR REPLACE INTO records (space, repo, collection, rkey, cid, value) VALUES (?, ?, ?, ?, ?, ?)`
+  const row = (r: Record_) => [a.space, a.repo, r.collection, r.rkey, r.cid, JSON.stringify(r.value)]
+  const finish = () =>
     sql.run(`INSERT OR REPLACE INTO spaces (space, repo, rev, state, synced_at) VALUES (?, ?, ?, ?, ?)`, [
       a.space,
       a.repo,
@@ -129,6 +136,26 @@ export function saveSpace(sql: Sql, a: StoreSaveSpaceArgs, now = Date.now()): { 
       a.state,
       now,
     ])
+  if (a.replace && a.put.length > PART) {
+    sql.transaction(() => {
+      sql.run(`DELETE FROM spaces WHERE space = ? AND repo = ?`, [a.space, a.repo])
+      sql.run(`DELETE FROM records WHERE space = ? AND repo = ?`, [a.space, a.repo])
+    })
+    for (let i = 0; i < a.put.length; i += PART) {
+      await pause()
+      sql.transaction(() => sql.each(insert, a.put.slice(i, i + PART).map(row)))
+    }
+    finish()
+    return { syncedAt: now }
+  }
+  sql.transaction(() => {
+    if (a.replace) sql.run(`DELETE FROM records WHERE space = ? AND repo = ?`, [a.space, a.repo])
+    sql.each(
+      `DELETE FROM records WHERE space = ? AND repo = ? AND collection = ? AND rkey = ?`,
+      a.delete.map((k) => [a.space, a.repo, k.collection, k.rkey]),
+    )
+    sql.each(insert, a.put.map(row))
+    finish()
   })
   return { syncedAt: now }
 }
@@ -164,9 +191,11 @@ export function setPin(sql: Sql, id: string, on: boolean): void {
 /**
  * Makes the index's names for `space` these: only what changed is written (a drive of 50,000
  * files is indexed again after every change that comes in, and rewriting it all would hold the
- * database, and a search, for a second or more).
+ * database, and a search, for a second or more). Many changes (the first time) are written in
+ * parts, with `pause` between; what's indexed meanwhile is partly old (`db.ts` doesn't search it
+ * then), and the next time finishes it if this is cut short.
  */
-export function indexNames(sql: Sql, space: string, names: readonly Name[]): void {
+export async function indexNames(sql: Sql, space: string, names: readonly Name[], pause = noPause): Promise<void> {
   const indexed = new Map<string, { rowid: number; name: string }>()
   for (const row of sql.all<{ rowid: number; id: string; name: string }>(`SELECT rowid, id, name FROM names WHERE space = ?`, [space])) {
     // A name indexed twice (it can't be, but the table doesn't prevent it) goes, and comes back once.
@@ -174,16 +203,21 @@ export function indexNames(sql: Sql, space: string, names: readonly Name[]): voi
     if (twice) sql.run(`DELETE FROM names WHERE rowid = ?`, [twice.rowid])
     indexed.set(row.id, { rowid: row.rowid, name: row.name })
   }
-  sql.transaction(() => {
-    for (const n of names) {
-      const was = indexed.get(n.id)
-      indexed.delete(n.id)
-      if (was?.name === n.name) continue
-      if (was) sql.run(`DELETE FROM names WHERE rowid = ?`, [was.rowid])
-      sql.run(`INSERT INTO names (id, space, name) VALUES (?, ?, ?)`, [n.id, space, n.name])
-    }
-    for (const gone of indexed.values()) sql.run(`DELETE FROM names WHERE rowid = ?`, [gone.rowid])
-  })
+  const added: unknown[][] = []
+  const removed: unknown[][] = []
+  for (const n of names) {
+    const was = indexed.get(n.id)
+    indexed.delete(n.id)
+    if (was?.name === n.name) continue
+    if (was) removed.push([was.rowid])
+    added.push([n.id, space, n.name])
+  }
+  for (const gone of indexed.values()) removed.push([gone.rowid])
+  if (removed.length) sql.transaction(() => sql.each(`DELETE FROM names WHERE rowid = ?`, removed))
+  for (let i = 0; i < added.length; i += PART) {
+    if (i > 0) await pause()
+    sql.transaction(() => sql.each(`INSERT INTO names (id, space, name) VALUES (?, ?, ?)`, added.slice(i, i + PART)))
+  }
 }
 
 /** `query`'s words as an FTS5 query: each a quoted prefix, so nothing typed is FTS syntax. */

@@ -1,6 +1,6 @@
 module Drive.Sync exposing
-    ( Kept, Target, Decision(..), Synced(..)
-    , decide, space, target, resolve
+    ( Kept, Target, Decision(..), Synced(..), Save
+    , decide, space, save, target, resolve
     )
 
 {-| Keeping a space's records here up to date (`Drive.update` and `MountState` in the Swift
@@ -19,17 +19,20 @@ since.
 
 Nothing here touches the page: `Worker` decides when, and what to show.
 
-@docs Kept, Target, Decision, Synced
-@docs decide, space, target, resolve
+@docs Kept, Target, Decision, Synced, Save
+@docs decide, space, save, target, resolve
 
 -}
 
 import ConcurrentTask exposing (ConcurrentTask)
+import ConcurrentTask.Time
 import Dict exposing (Dict)
 import Json.Decode as Decode
 import Service.Identity as Identity
 import Service.Space as Space
 import Service.Store as Store
+import Set
+import Time
 
 
 {-| A space's repo as kept here.
@@ -70,14 +73,14 @@ type Decision
 
 {-| What a sync came to.
 
-  - `Fresh`: what's kept now, and whether that changed. Your own space with no repo (a drive
-    never written to) is kept as empty, with no revision.
+  - `Fresh`: what's kept now, whether that changed, and what to save of it (`save`). Your own
+    space with no repo (a drive never written to) is kept as empty, with no revision.
   - `Held`: the space can't be seen (why, in words). `forget`: it's gone for good (deleted).
   - `Unreachable`: the network or the server failed: what's kept is all there is for now.
 
 -}
 type Synced
-    = Fresh Kept Bool
+    = Fresh Kept Bool Save
     | Held { why : String, forget : Bool }
     | Unreachable String
 
@@ -177,8 +180,9 @@ decide kept result =
 
 
 {-| Brings a space up to date: from the change feed when something's kept, otherwise (and when
-the feed won't do) by reading the whole repo. Saves what it took in. Saving is best effort: a
-browser that can't keep a database still syncs, into memory.
+the feed won't do) by reading the whole repo. What it took in is saved by `save`, which the
+worker runs once the drive is shown: a whole repo of 50,000 records takes seconds to save, and
+the first view shouldn't wait on it.
 -}
 space : Target -> Maybe Kept -> ConcurrentTask x Synced
 space t kept =
@@ -197,18 +201,17 @@ space t kept =
                         (\result ->
                             case decide k result of
                                 Unchanged ->
-                                    save t k { put = [], delete = [], rev = k.rev, state = k.state, replace = False }
-                                        |> ConcurrentTask.map (\saved -> Fresh saved False)
+                                    fresh t k { put = [], delete = [], rev = k.rev, state = k.state, replace = False } False
 
                                 Take writes ->
                                     confirm t
                                         |> ConcurrentTask.andThen
                                             (\_ ->
-                                                save t
+                                                fresh t
                                                     k
                                                     { put = writes.put, delete = writes.delete, rev = writes.rev, state = writes.state, replace = False }
+                                                    True
                                             )
-                                        |> ConcurrentTask.map (\saved -> Fresh saved True)
 
                                 Relist _ ->
                                     relist t kept
@@ -252,12 +255,12 @@ relist t kept =
                 confirm t
                     |> ConcurrentTask.andThen
                         (\_ ->
-                            save t
+                            fresh t
                                 (Maybe.withDefault { space = t.space, repo = t.repo, rev = "", state = "", syncedAt = 0, records = [] } kept)
                                 { put = repo.records, delete = [], rev = repo.rev, state = repo.state, replace = True }
+                                True
                         )
             )
-        |> ConcurrentTask.map (\saved -> Fresh saved True)
         |> ConcurrentTask.onError
             (\error ->
                 case ( error, Maybe.map .rev kept, t.credential ) of
@@ -269,8 +272,8 @@ relist t kept =
                             |> ConcurrentTask.map
                                 (\synced ->
                                     case synced of
-                                        Fresh k _ ->
-                                            Fresh k False
+                                        Fresh k _ writes ->
+                                            Fresh k False writes
 
                                         _ ->
                                             synced
@@ -286,8 +289,7 @@ in the other tabs.
 -}
 empty : Target -> ConcurrentTask x Synced
 empty t =
-    save t { emptyKept | space = t.space, repo = t.repo } { put = [], delete = [], rev = "", state = "", replace = True }
-        |> ConcurrentTask.map (\saved -> Fresh saved True)
+    fresh t { emptyKept | space = t.space, repo = t.repo } { put = [], delete = [], rev = "", state = "", replace = True } True
 
 
 emptyKept : Kept
@@ -310,36 +312,63 @@ type alias Writes =
     { put : List Store.Record, delete : List Store.Key, rev : String, state : String, replace : Bool }
 
 
-{-| Saves writes, and returns what's kept now.
+{-| What a sync took in, to save: `Store.saveSpace`'s arguments.
 -}
-save : Target -> Kept -> Writes -> ConcurrentTask x Kept
-save t kept writes =
-    let
-        records =
-            if writes.replace then
-                writes.put
+type alias Save =
+    Store.SaveSpaceArgs
 
-            else
-                let
-                    gone =
-                        List.map (\k -> key k.collection k.rkey) (writes.delete ++ List.map (\r -> { collection = r.collection, rkey = r.rkey }) writes.put)
-                in
-                List.filter (\r -> not (List.member (key r.collection r.rkey) gone)) kept.records ++ writes.put
 
-        withTime syncedAt =
-            { space = t.space, repo = t.repo, rev = writes.rev, state = writes.state, syncedAt = syncedAt, records = records }
-    in
-    Store.saveSpace
-        { space = t.space
-        , repo = t.repo
-        , rev = writes.rev
-        , state = writes.state
-        , replace = writes.replace
-        , put = writes.put
-        , delete = writes.delete
-        }
-        |> ConcurrentTask.map (\saved -> withTime saved.syncedAt)
-        |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed (withTime kept.syncedAt))
+{-| What's kept once `writes` are taken in (now), and what to save of it.
+-}
+fresh : Target -> Kept -> Writes -> Bool -> ConcurrentTask x Synced
+fresh t kept writes changed =
+    ConcurrentTask.Time.now
+        |> ConcurrentTask.map
+            (\now ->
+                Fresh
+                    { space = t.space
+                    , repo = t.repo
+                    , rev = writes.rev
+                    , state = writes.state
+                    , syncedAt = Time.posixToMillis now
+                    , records = apply kept.records writes
+                    }
+                    changed
+                    { space = t.space
+                    , repo = t.repo
+                    , rev = writes.rev
+                    , state = writes.state
+                    , replace = writes.replace
+                    , put = writes.put
+                    , delete = writes.delete
+                    }
+            )
+
+
+apply : List Store.Record -> Writes -> List Store.Record
+apply records writes =
+    if writes.replace then
+        writes.put
+
+    else if List.isEmpty writes.put && List.isEmpty writes.delete then
+        records
+
+    else
+        let
+            gone =
+                Set.fromList (List.map (\k -> key k.collection k.rkey) writes.delete ++ List.map (\r -> key r.collection r.rkey) writes.put)
+        in
+        List.filter (\r -> not (Set.member (key r.collection r.rkey) gone)) records ++ writes.put
+
+
+{-| Saves what a sync took in (`Fresh`). Best effort: a browser that can't keep a database still
+syncs, into memory.
+-}
+save : Save -> ConcurrentTask x ()
+save writes =
+    Store.saveSpace writes
+        |> ConcurrentTask.map (\_ -> ())
+        |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed ())
 
 
 failed : Target -> Maybe Kept -> Space.Error -> Synced

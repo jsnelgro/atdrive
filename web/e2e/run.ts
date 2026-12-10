@@ -24,6 +24,7 @@ import {
   writeRecovery,
   writeShare,
 } from './fixtures.ts'
+import { profile } from './profile.ts'
 import { pdf, png, wav } from './samples.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -208,7 +209,12 @@ try {
 
   const chrome =
     process.env.CHROME ?? ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync)
-  const browser = await chromium.launch({ executablePath: chrome, headless: true })
+  const profilePort = 9300 + Math.floor(Math.random() * 300)
+  const browser = await chromium.launch({
+    executablePath: chrome,
+    headless: true,
+    args: process.env.E2E_PROFILE ? [`--remote-debugging-port=${profilePort}`] : [],
+  })
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
   currentPage = page
   page.on('pageerror', (e) => console.log('  page error:', e.message))
@@ -964,11 +970,17 @@ try {
       })
       console.log(`  (written in ${Date.now() - written} ms)`)
       const context = await browser.newContext({ viewport: { width: 1200, height: 800 } })
+      // `E2E_PROFILE=1`: CPU profiles of the page and its worker, in e2e/out/big-*.cpuprofile.
+      const profiler = process.env.E2E_PROFILE ? await profile(profilePort, join(out, 'big')) : undefined
       const p = await context.newPage()
+      await profiler?.attachPages()
       currentPage = p
       try {
         const started = Date.now()
         await signIn(p, 'erin.test')
+        // The first time, a large drive says how far reading it has got.
+        await p.getByText(/^Reading your drive · [\d,]+ items · /).waitFor({ timeout: 300_000 })
+        await p.screenshot({ path: join(out, 'big-drive-reading.png') })
         await p.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 300_000 })
         await p.getByRole('link', { name: /^Folder 0( |$)/ }).waitFor({ timeout: 300_000 })
         const opened = Date.now() - started
@@ -989,7 +1001,67 @@ try {
           times.push(`"${typed}" ${Date.now() - at} ms`)
         }
         console.log(`  (${bigHome} files: signed in and open in ${opened} ms; ${times.join(', ')})`)
+        if (profiler) console.log(`  (${await profiler.stop()} CPU profiles in e2e/out)`)
+        // Opened again, from what this browser keeps: once it's kept (saved after the drive is
+        // shown; a tab closed before that reads it all again next time).
+        await p.waitForTimeout(10_000)
+        const again = Date.now()
+        await p.goto(`${origin}/`)
+        await p.getByRole('link', { name: /^Folder 0( |$)/ }).waitFor({ timeout: 300_000 })
+        console.log(`  opened again in ${Date.now() - again} ms`)
         await p.screenshot({ path: join(out, 'big-drive.png') })
+      } finally {
+        await context.close()
+      }
+    })
+  }
+
+  // An encrypted one (opt-in besides: `E2E_BIG_HOME_ENCRYPTED=1`): opened once this browser is
+  // approved, which is when its records are read with the drive's keys.
+  if (bigHome > 0 && process.env.E2E_BIG_HOME_ENCRYPTED) {
+    await check(`an encrypted drive of ${bigHome} files opens`, async () => {
+      const frank = await createAccount(pds, 'frank.test')
+      const folders = Array.from({ length: 50 }, (_, i) => ({
+        id: `3mfolder${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}222`,
+        name: `Folder ${i}`,
+      }))
+      const written = Date.now()
+      const drive = await writeShare(pds, frank, {
+        name: 'Frank',
+        encrypted: true,
+        home: true,
+        folders,
+        files: Array.from({ length: bigHome }, (_, i) => ({ name: `file ${i}.txt`, parent: folders[i % 50]!.id, contents: new TextEncoder().encode('same\n') })),
+      })
+      const franks = newDevice('Laptop')
+      await approve(pds, frank, drive.space, drive.key!, franks, franks)
+      console.log(`  (written in ${Date.now() - written} ms)`)
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } })
+      const p = await context.newPage()
+      currentPage = p
+      try {
+        const started = Date.now()
+        await signIn(p, 'frank.test')
+        await p.getByRole('heading', { name: 'Your drive is encrypted' }).waitFor({ timeout: 300_000 })
+        const locked = Date.now() - started
+        await p.getByRole('button', { name: 'Ask to approve this browser' }).click()
+        await p.getByRole('heading', { name: 'Waiting for approval' }).waitFor({ timeout: 60_000 })
+        let found: [string, { publicKey: { $bytes: string } }] | undefined
+        for (let i = 0; i < 100 && !found; i++) {
+          found = Object.entries(await deviceRecords(pds, frank, drive.space)).find(([rkey]) => rkey !== franks.id && rkey !== 'recovery') as typeof found
+          if (!found) await new Promise((r) => setTimeout(r, 200))
+        }
+        expect(found !== undefined, "the browser's device record appears")
+        await approve(pds, frank, drive.space, drive.key!, franks, {
+          id: found![0],
+          name: 'Chrome',
+          publicKey: new Uint8Array(Buffer.from(found![1].publicKey.$bytes, 'base64')),
+        })
+        await p.getByRole('button', { name: 'Codes match' }).waitFor({ timeout: 60_000 })
+        const approved = Date.now()
+        await p.getByRole('button', { name: 'Codes match' }).click()
+        await p.getByRole('link', { name: /^Folder 0( |$)/ }).waitFor({ timeout: 300_000 })
+        console.log(`  (${bigHome} encrypted files: locked screen in ${locked} ms; open ${Date.now() - approved} ms after the codes matched)`)
       } finally {
         await context.close()
       }

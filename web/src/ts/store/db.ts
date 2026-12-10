@@ -12,6 +12,7 @@ import { randomId } from '../util/bytes.ts'
 import * as chunks from './chunks.ts'
 import * as ops from './ops.ts'
 import type { Limits, Sql } from './ops.ts'
+import { sqlOf } from './sql.ts'
 
 const LOCK = 'atdrive-database'
 const CHANNEL = 'atdrive-database'
@@ -46,14 +47,24 @@ const handlers = {
     if (wiped) void chunks.removeAll()
   },
   spaces: (sql: Sql) => ops.spaces(sql),
-  saveSpace: (sql: Sql, a: Parameters<typeof ops.saveSpace>[1]) => ops.saveSpace(sql, a),
-  forgetSpace: (sql: Sql, a: { space: string }) => ops.forgetSpace(sql, a.space),
+  saveSpace: (sql: Sql, a: Parameters<typeof ops.saveSpace>[1]) => writing(() => ops.saveSpace(sql, a, Date.now(), pause)),
+  forgetSpace: (sql: Sql, a: { space: string }) => writing(() => ops.forgetSpace(sql, a.space)),
   get: (sql: Sql, a: { key: string }) => ops.get(sql, a.key),
   put: (sql: Sql, a: { key: string; value: unknown }) => ops.put(sql, a.key, a.value),
   pins: (sql: Sql) => ops.pins(sql),
   setPin: (sql: Sql, a: { id: string; on: boolean }) => ops.setPin(sql, a.id, a.on),
-  indexNames: (sql: Sql, a: { space: string; names: readonly StoreName[] }) => ops.indexNames(sql, a.space, a.names),
-  search: (sql: Sql, a: { query: string; limit: number }) => ops.search(sql, a.query, a.limit),
+  indexNames: (sql: Sql, a: { space: string; names: readonly StoreName[] }) =>
+    writing(async () => {
+      indexing++
+      try {
+        await ops.indexNames(sql, a.space, a.names, pause)
+      } finally {
+        indexing--
+      }
+    }),
+  // While names are being indexed, the index is partly old: nothing found, so the worker searches
+  // its tree instead.
+  search: (sql: Sql, a: { query: string; limit: number }) => (indexing ? [] : ops.search(sql, a.query, a.limit)),
   cachedAmong: (sql: Sql, a: { cids: readonly string[] }) => ops.cachedAmong(sql, a.cids),
   totals: (sql: Sql) => ops.totals(sql),
   chunksUsed: (sql: Sql, a: { used: { cid: string; size: number }[] }) => ops.chunksUsed(sql, a.used),
@@ -67,11 +78,30 @@ const handlers = {
     ops.keep(sql, a.keep)
     return { evicted: await evict(sql, 0) }
   },
-  wipe: async (sql: Sql) => {
-    ops.wipe(sql)
-    await chunks.removeAll()
-  },
+  wipe: (sql: Sql) =>
+    writing(async () => {
+      ops.wipe(sql)
+      await chunks.removeAll()
+    }),
 }
+
+/**
+ * Long writes (a whole repo saved, its names indexed) are written in parts, letting other calls
+ * in between (`ops.PART`), so a search typed meanwhile isn't kept waiting seconds; writes still go
+ * one at a time, in the order they came.
+ */
+let writes: Promise<unknown> = Promise.resolve()
+function writing<T>(f: () => T | Promise<T>): Promise<T> {
+  const done = writes.then(f)
+  writes = done.catch(() => {})
+  return done
+}
+
+/** Lets other calls (and the worker's Elm) run, between parts of a long write. */
+const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+/** How many `indexNames` are under way. */
+let indexing = 0
 
 export type Op = keyof typeof handlers
 type Args<O extends Op> = Parameters<(typeof handlers)[O]>[1]
@@ -99,11 +129,12 @@ async function openDatabase(): Promise<Sql> {
   const sqlite3 = await init()
   const pool = await sqlite3.installOpfsSAHPoolVfs({ name: 'atdrive-sahpool', directory: DB_DIRECTORY })
   const db = new pool.OpfsSAHPoolDb('/atdrive.sqlite3')
-  const sql: Sql = {
-    run: (s, bind) => void db.exec({ sql: s, bind: bind as never }),
-    all: <T>(s: string, bind?: unknown[]) => db.selectObjects(s, bind as never) as T[],
-    transaction: <T>(f: () => T) => db.transaction(() => f()) as T,
-  }
+  const sql = sqlOf(db as never)
+  // Pages of 16 KiB (a new database's; one already made keeps its own), and room for 32 MiB of
+  // them in memory: saving a repo of 50,000 records (about 30 MB) with SQLite's defaults (4 KiB,
+  // 2 MiB) spilled pages to the file and wrote them again and again, which took seconds.
+  sql.run('PRAGMA page_size = 16384')
+  sql.run('PRAGMA cache_size = -32768')
   ops.migrate(sql)
   return sql
 }

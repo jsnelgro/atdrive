@@ -2,17 +2,13 @@ import init from '@sqlite.org/sqlite-wasm'
 import { beforeEach, describe, expect, it } from 'vitest'
 import * as ops from '../../src/ts/store/ops.ts'
 import type { Sql } from '../../src/ts/store/ops.ts'
+import { sqlOf } from '../../src/ts/store/sql.ts'
 
 // The same queries the worker runs on its database in OPFS, on one in memory.
 const sqlite3 = await init()
 
 function memory(): Sql {
-  const db = new sqlite3.oo1.DB(':memory:', 'c')
-  return {
-    run: (s, bind) => void db.exec({ sql: s, bind: bind as never }),
-    all: <T>(s: string, bind?: unknown[]) => db.selectObjects(s, bind as never) as T[],
-    transaction: <T>(f: () => T) => db.transaction(() => f()) as T,
-  }
+  return sqlOf(new sqlite3.oo1.DB(':memory:', 'c') as never)
 }
 
 const record = (rkey: string, cid: string, value: unknown = { name: rkey }) => ({ collection: 'app.atdrive.node', rkey, cid, value })
@@ -25,13 +21,13 @@ beforeEach(() => {
 })
 
 describe('the database', () => {
-  it('migrates once', () => {
+  it('migrates once', async () => {
     expect(sql.all<{ user_version: number }>('PRAGMA user_version')[0]!.user_version).toBe(ops.VERSION)
     ops.migrate(sql)
     expect(sql.all<{ n: number }>('SELECT COUNT(*) AS n FROM outbox')[0]!.n).toBe(0)
   })
 
-  it("is one account's, and wiped for another", () => {
+  it("is one account's, and wiped for another", async () => {
     expect(ops.open(sql, 'did:plc:a')).toEqual({ wiped: true })
     ops.put(sql, 'identity:did:plc:a', { pds: 'https://pds.example' })
     ops.setPin(sql, 'n1', true)
@@ -45,7 +41,7 @@ describe('the database', () => {
     expect(ops.allChunks(sql)).toEqual([])
   })
 
-  it('wipes what was written with no account (after signing out)', () => {
+  it('wipes what was written with no account (after signing out)', async () => {
     ops.open(sql, 'did:plc:a')
     ops.wipe(sql)
     ops.setPin(sql, 'late', true)
@@ -57,14 +53,14 @@ describe('the database', () => {
 describe('spaces', () => {
   const base = { space: 'at://did:plc:a/space/app.atdrive.drive/self', repo: 'did:plc:a' }
 
-  it('keep their records, revision and set hash', () => {
-    ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('a', 'c1'), record('b', 'c2')], delete: [] }, 1000)
+  it('keep their records, revision and set hash', async () => {
+    await ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('a', 'c1'), record('b', 'c2')], delete: [] }, 1000)
     expect(ops.spaces(sql)).toEqual([{ ...base, rev: 'r1', state: 's1', syncedAt: 1000, records: [record('a', 'c1'), record('b', 'c2')] }])
   })
 
-  it('take changes in, or are replaced whole', () => {
-    ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('a', 'c1'), record('b', 'c2')], delete: [] })
-    ops.saveSpace(sql, {
+  it('take changes in, or are replaced whole', async () => {
+    await ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('a', 'c1'), record('b', 'c2')], delete: [] })
+    await ops.saveSpace(sql, {
       ...base,
       rev: 'r2',
       state: 's2',
@@ -80,13 +76,46 @@ describe('spaces', () => {
     ])
     expect(s!.records[0]!.value).toEqual({ name: 'a2' })
 
-    ops.saveSpace(sql, { ...base, rev: 'r3', state: 's3', replace: true, put: [record('z', 'c9')], delete: [] })
+    await ops.saveSpace(sql, { ...base, rev: 'r3', state: 's3', replace: true, put: [record('z', 'c9')], delete: [] })
     expect(ops.spaces(sql)[0]!.records.map((r) => r.rkey)).toEqual(['z'])
   })
 
-  it('are forgotten with their names', () => {
-    ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('a', 'c1')], delete: [] })
-    ops.indexNames(sql, base.space, [{ id: 'a', name: 'Report.pdf' }])
+  it('read again whole are saved in parts, and kept only once every part is', async () => {
+    await ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('old', 'c0')], delete: [] })
+    const many = Array.from({ length: ops.PART * 2 + 10 }, (_, i) => record(`n${String(i).padStart(5, '0')}`, `c${i}`))
+    const seen: number[] = []
+    await ops.saveSpace(sql, { ...base, rev: 'r2', state: 's2', replace: true, put: many, delete: [] }, 2000, async () => {
+      // Between parts: a search can run, and the space isn't kept, so nothing reads it half written.
+      seen.push(ops.spaces(sql).length)
+    })
+    expect(seen).toEqual([0, 0, 0])
+    const [s] = ops.spaces(sql)
+    expect(s!.rev).toBe('r2')
+    expect(s!.records.map((r) => r.rkey)).toEqual(many.map((r) => r.rkey))
+
+    // Cut short (the tab closed): not kept, so the next sync reads it again.
+    let parts = 0
+    await expect(
+      ops.saveSpace(sql, { ...base, rev: 'r3', state: 's3', replace: true, put: many, delete: [] }, 3000, async () => {
+        if (++parts === 2) throw new Error('closed')
+      }),
+    ).rejects.toThrow('closed')
+    expect(ops.spaces(sql)).toEqual([])
+  })
+
+  it('have their names indexed in parts', async () => {
+    const names = Array.from({ length: ops.PART * 2 + 10 }, (_, i) => ({ id: `n${i}`, name: `photo ${i}` }))
+    let pauses = 0
+    await ops.indexNames(sql, base.space, names, async () => {
+      pauses++
+    })
+    expect(pauses).toBe(2)
+    expect(ops.search(sql, 'photo', 10_000).length).toBe(names.length)
+  })
+
+  it('are forgotten with their names', async () => {
+    await ops.saveSpace(sql, { ...base, rev: 'r1', state: 's1', replace: true, put: [record('a', 'c1')], delete: [] })
+    await ops.indexNames(sql, base.space, [{ id: 'a', name: 'Report.pdf' }])
     ops.forgetSpace(sql, base.space)
     expect(ops.spaces(sql)).toEqual([])
     expect(ops.search(sql, 'report', 10)).toEqual([])
@@ -94,32 +123,32 @@ describe('spaces', () => {
 })
 
 describe('searching names', () => {
-  it('finds words by prefix, accents and case aside', () => {
-    ops.indexNames(sql, 's1', [
+  it('finds words by prefix, accents and case aside', async () => {
+    await ops.indexNames(sql, 's1', [
       { id: 'a', name: 'Café menu.pdf' },
       { id: 'b', name: 'Trip to Lisbon' },
     ])
-    ops.indexNames(sql, 's2', [{ id: 'x/c', name: 'lisbon-map.png' }])
+    await ops.indexNames(sql, 's2', [{ id: 'x/c', name: 'lisbon-map.png' }])
     expect(ops.search(sql, 'cafe', 10)).toEqual(['a'])
     expect(ops.search(sql, 'LIS', 10).sort()).toEqual(['b', 'x/c'])
     expect(ops.search(sql, 'trip lis', 10)).toEqual(['b'])
   })
 
-  it('takes nothing typed as query syntax', () => {
-    ops.indexNames(sql, 's1', [{ id: 'a', name: 'notes (draft) "v2"' }])
+  it('takes nothing typed as query syntax', async () => {
+    await ops.indexNames(sql, 's1', [{ id: 'a', name: 'notes (draft) "v2"' }])
     expect(ops.ftsQuery('a OR b')).toBe('"a"* "OR"* "b"*')
     expect(ops.ftsQuery('*"()')).toBeUndefined()
     expect(ops.search(sql, '"draft*', 10)).toEqual(['a'])
     expect(ops.search(sql, ')(', 10)).toEqual([])
   })
 
-  it('searches 50,000 names as you type', () => {
+  it('searches 50,000 names as you type', async () => {
     const words = ['report', 'photo', 'invoice', 'notes', 'draft', 'trip', 'lisbon', 'budget', 'scan', 'music']
     const names = Array.from({ length: 50_000 }, (_, i) => ({
       id: `n${i}`,
       name: `${words[i % 10]} ${words[(i * 7) % 10]} ${i}.${i % 3 ? 'pdf' : 'jpg'}`,
     }))
-    ops.indexNames(sql, 's1', names)
+    await ops.indexNames(sql, 's1', names)
     // Each keystroke of "invoice 12", as the page asks.
     const typed = 'invoice 12'
     let slowest = 0
@@ -135,28 +164,28 @@ describe('searching names', () => {
     expect(slowest).toBeLessThan(250)
     // Indexed again with one name changed: quick, as after each sync.
     const again = performance.now()
-    ops.indexNames(sql, 's1', names.map((n) => (n.id === 'n7' ? { ...n, name: 'renamed' } : n)))
+    await ops.indexNames(sql, 's1', names.map((n) => (n.id === 'n7' ? { ...n, name: 'renamed' } : n)))
     expect(performance.now() - again).toBeLessThan(1000)
     expect(ops.search(sql, 'renamed', 10)).toEqual(['n7'])
   })
 
-  it('replaces a space’s names when indexed again', () => {
-    ops.indexNames(sql, 's1', [{ id: 'a', name: 'old' }])
-    ops.indexNames(sql, 's1', [{ id: 'a', name: 'new' }])
+  it('replaces a space’s names when indexed again', async () => {
+    await ops.indexNames(sql, 's1', [{ id: 'a', name: 'old' }])
+    await ops.indexNames(sql, 's1', [{ id: 'a', name: 'new' }])
     expect(ops.search(sql, 'old', 10)).toEqual([])
     expect(ops.search(sql, 'new', 10)).toEqual(['a'])
   })
 
-  it('writes only what changed when indexed again, and leaves other spaces be', () => {
-    ops.indexNames(sql, 's1', [
+  it('writes only what changed when indexed again, and leaves other spaces be', async () => {
+    await ops.indexNames(sql, 's1', [
       { id: 'a', name: 'alpha' },
       { id: 'b', name: 'beta' },
       { id: 'c', name: 'gamma' },
     ])
-    ops.indexNames(sql, 's2', [{ id: 'x/a', name: 'alpha two' }])
+    await ops.indexNames(sql, 's2', [{ id: 'x/a', name: 'alpha two' }])
     const rowids = () => new Map(sql.all<{ rowid: number; id: string }>('SELECT rowid, id FROM names').map((r) => [r.id, r.rowid]))
     const before = rowids()
-    ops.indexNames(sql, 's1', [
+    await ops.indexNames(sql, 's1', [
       { id: 'a', name: 'alpha' },
       { id: 'b', name: 'bravo' },
       { id: 'd', name: 'delta' },
@@ -174,7 +203,7 @@ describe('searching names', () => {
 })
 
 describe('the chunk cache', () => {
-  it('says what it has, and how much is kept', () => {
+  it('says what it has, and how much is kept', async () => {
     ops.chunkAdded(sql, 'c1', 3 * MiB)
     ops.chunkAdded(sql, 'c2', 2 * MiB)
     ops.keep(sql, ['c2', 'c9'])
@@ -183,7 +212,7 @@ describe('the chunk cache', () => {
     expect(ops.totals(sql)).toEqual({ cached: 5 * MiB, kept: 2 * MiB })
   })
 
-  it('evicts the least recently used first, never what is kept', () => {
+  it('evicts the least recently used first, never what is kept', async () => {
     ops.chunkAdded(sql, 'old', MiB, 1)
     ops.chunkAdded(sql, 'kept', MiB, 2)
     ops.chunkAdded(sql, 'mid', MiB, 3)
@@ -198,7 +227,7 @@ describe('the chunk cache', () => {
     expect(ops.allChunks(sql)).toEqual(['kept'])
   })
 
-  it('makes room when a write was refused, within its limits or not', () => {
+  it('makes room when a write was refused, within its limits or not', async () => {
     ops.chunkAdded(sql, 'a', MiB, 1)
     ops.chunkAdded(sql, 'b', MiB, 2)
     ops.chunkAdded(sql, 'c', MiB, 3)
@@ -207,7 +236,7 @@ describe('the chunk cache', () => {
     expect(ops.evict(sql, limits, MiB + 1)).toEqual(['a', 'b'])
   })
 
-  it('adds back a chunk the index lost when it is used', () => {
+  it('adds back a chunk the index lost when it is used', async () => {
     ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 10)
     ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 20)
     expect(sql.all('SELECT cid, size, used FROM chunks')).toEqual([{ cid: 'lost', size: 7, used: 20 }])

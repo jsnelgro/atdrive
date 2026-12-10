@@ -60,7 +60,8 @@ port receive : (Decode.Value -> msg) -> Sub msg
 
 
 {-| What happens without being asked (src/ts/worker.ts): this worker now owns the database, news
-from the one that does, a sync asked for, chunks cached, the network back.
+from the one that does, a sync asked for, chunks cached, the network back, how far reading a
+whole repo has got.
 -}
 port fromServices : (Decode.Value -> msg) -> Sub msg
 
@@ -85,6 +86,8 @@ type alias Model =
   - `kept`, `held`: each space as last synced, and those that can't be seen (why).
   - `targets`: how each space is read (its session), made as they're needed.
   - `waiting`: the page's requests for the drive, answered once it's built.
+  - `unsaved`: what syncs took in, saved once the drive they built is shown (`saveSynced`);
+    `unannounced`: the other tabs are told it changed once it's saved.
 
 -}
 type alias Drive =
@@ -109,6 +112,8 @@ type alias Drive =
     , failedFetches : Set String
     , fetchProblem : Maybe String
     , askedPending : Bool
+    , unsaved : List Sync.Save
+    , unannounced : Bool
     }
 
 
@@ -152,6 +157,8 @@ newDrive did =
     , failedFetches = Set.empty
     , fetchProblem = Nothing
     , askedPending = False
+    , unsaved = []
+    , unannounced = False
     }
 
 
@@ -198,6 +205,7 @@ type Msg
     | OfflineRefreshed String (ConcurrentTask.Response Never Refreshed)
     | Fetched String String (ConcurrentTask.Response Never ( Maybe Sync.Target, Result Cache.Error () ))
     | Searched Int Int String (ConcurrentTask.Response Store.Error (List String))
+    | Saved String Bool (ConcurrentTask.Response Never ())
     | Done (ConcurrentTask.Response Never ())
     | OnProgress ( ConcurrentTask.Pool Msg, Cmd Msg )
 
@@ -485,6 +493,13 @@ update msg model =
                 _ ->
                     ( model, searchHere request limit query model )
 
+        Saved did changed _ ->
+            if changed && Maybe.map .did model.drive == Just did then
+                announce (Encode.object [ ( "type", Encode.string "changed" ) ]) model
+
+            else
+                ( model, Cmd.none )
+
         Done _ ->
             ( model, Cmd.none )
 
@@ -707,6 +722,20 @@ fromTheServices value model =
         Ok "online" ->
             askSync True model
 
+        Ok "reading" ->
+            -- How far reading a whole repo has got: told the page while it waits for your drive
+            -- the first time.
+            case ( model.drive, Decode.decodeValue readingDecoder value ) of
+                ( Just drive, Ok ( space, progress ) ) ->
+                    if drive.home == NotBuilt && space == Home.homeSpace drive.did then
+                        ( model, reply (Protocol.Reading progress) )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
         Ok "cacheChanged" ->
             case model.drive of
                 Just drive ->
@@ -903,6 +932,8 @@ built response drive model =
                     |> step forgetUnmounted
                     |> step refreshOffline
                     |> settle
+                    -- Shown: now what was synced is saved, and its names indexed.
+                    |> andThen saveSynced
                     |> andThen (indexNames home)
                     -- Mounts it shows now that weren't synced yet (it was locked, say).
                     |> andThen syncAgain
@@ -915,6 +946,7 @@ built response drive model =
                 ( { model | drive = Just { drive | home = LockedOut shown, waiting = [], unlockProblem = Nothing } }
                 , Cmd.batch (List.map (\request -> reply (HomeLocked { request = request, locked = shown })) drive.waiting)
                 )
+                    |> andThen saveSynced
 
             ConcurrentTask.Error problem ->
                 broken (Home.describe problem) drive model
@@ -928,6 +960,33 @@ broken { title, detail } drive model =
     ( { model | drive = Just { drive | home = Broken { title = title, detail = detail }, waiting = [] } }
     , Cmd.batch (List.map (\request -> reply (ShareFailed { request = request, title = title, detail = detail })) drive.waiting)
     )
+        |> andThen saveSynced
+
+
+{-| Saves what syncs took in (`Drive.Sync.save`), unless a build is under way: then once it's
+done, so the page isn't kept waiting (saving a whole repo of 50,000 records takes seconds, and
+holds this worker while it does). A space forgotten meanwhile isn't saved again. The other tabs
+hear that it changed once it's saved, so what they read again is new.
+-}
+saveSynced : Model -> ( Model, Cmd Msg )
+saveSynced model =
+    case model.drive of
+        Just drive ->
+            if drive.building || (List.isEmpty drive.unsaved && not drive.unannounced) then
+                ( model, Cmd.none )
+
+            else
+                attempt (Saved drive.did drive.unannounced)
+                    (drive.unsaved
+                        |> List.filter (\w -> Dict.member w.space drive.kept)
+                        |> List.map Sync.save
+                        |> ConcurrentTask.sequence
+                        |> ConcurrentTask.map (\_ -> ())
+                    )
+                    { model | drive = Just { drive | unsaved = [], unannounced = False } }
+
+        Nothing ->
+            ( model, Cmd.none )
 
 
 homeOf : Drive -> Maybe Home
@@ -1144,9 +1203,10 @@ synced results drive model =
                     r.space == Home.homeSpace drive.did
             in
             case r.synced of
-                Sync.Fresh kept changed ->
+                Sync.Fresh kept changed writes ->
                     { d
                         | targets = targets
+                        , unsaved = writes :: d.unsaved
                         , kept = Dict.insert r.space kept d.kept
                         , held = Dict.remove r.space d.held
                         , changed = d.changed || changed || Dict.member r.space d.held
@@ -1192,6 +1252,7 @@ synced results drive model =
                 , syncedAt = Nothing
                 , unreachable = Nothing
                 , forgotten = []
+                , unsaved = []
                 }
                 results
 
@@ -1219,6 +1280,8 @@ synced results drive model =
                 , held = after.held
                 , sync = syncedNow
                 , failedFetches = Set.empty
+                , unsaved = drive.unsaved ++ List.reverse after.unsaved
+                , unannounced = drive.unannounced || after.changed
             }
 
         ( afterBuild, buildCmd ) =
@@ -1227,16 +1290,10 @@ synced results drive model =
 
             else
                 ( { model | drive = Just updated }, Cmd.none )
-
-        news m =
-            if after.changed then
-                announce (Encode.object [ ( "type", Encode.string "changed" ) ]) m
-
-            else
-                ( m, Cmd.none )
     in
     ( afterBuild, Cmd.batch [ buildCmd, reply (Syncing (syncState syncedNow)) ] )
-        |> andThen news
+        -- Saved now, unless a build started: then once the drive is shown.
+        |> andThen saveSynced
         |> andThen (announce (statusEvent syncedNow))
         |> andThen (forgottenSpaces after.forgotten)
         |> andThen syncAgain
@@ -1296,6 +1353,14 @@ statusEvent s =
         , ( "syncedAt", Maybe.map Encode.int s.syncedAt |> Maybe.withDefault Encode.null )
         , ( "unreachable", Maybe.map Encode.string s.unreachable |> Maybe.withDefault Encode.null )
         ]
+
+
+readingDecoder : Decode.Decoder ( String, Protocol.Progress )
+readingDecoder =
+    Decode.map3 (\space items bytes -> ( space, { items = items, bytes = bytes } ))
+        (Decode.field "space" Decode.string)
+        (Decode.field "items" Decode.int)
+        (Decode.field "bytes" Decode.int)
 
 
 statusDecoder : Decode.Decoder Protocol.SyncState

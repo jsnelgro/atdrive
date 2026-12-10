@@ -73,56 +73,112 @@ a record that can't be read is an `Err` with the reason, for the caller to keep 
 -}
 readPayload : Keys -> String -> Decoder a -> Stored -> ConcurrentTask x (Result Reason ( a, Maybe (List Blob) ))
 readPayload keys space decoder stored =
-    case Decode.decodeValue outerDecoder stored.value of
-        Err _ ->
-            ConcurrentTask.succeed (Err NewerFormat)
+    readPayloads keys space decoder [ stored ]
+        |> ConcurrentTask.map (List.head >> Maybe.withDefault (Err NewerFormat))
 
-        Ok outer ->
-            let
-                decodePayload value =
-                    case Decode.decodeValue decoder value of
-                        Ok payload ->
-                            Ok ( payload, outer.chunks )
 
-                        Err _ ->
-                            -- Authentic (or plain) but not understood: written by a newer version.
-                            Err NewerFormat
-            in
-            case ( Readable.decide keys (Maybe.map .keyID outer.sealed), outer.sealed ) of
-                ( ReadPlain, _ ) ->
-                    ConcurrentTask.succeed (decodePayload stored.value)
+{-| A record read here, or to be opened by the crypto service.
+-}
+type Step
+    = Ready (Result Reason ( Decode.Value, Maybe (List Blob) ))
+    | ToOpen Outer Crypto.Sealed
 
-                ( OpenWith handle, Just sealed ) ->
-                    Crypto.unseal
-                        { keyring = handle
-                        , sealed = { keyID = sealed.keyID, sealed = sealed.sealed }
-                        , space = space
-                        , collection = stored.collection
-                        , rkey = stored.rkey
-                        }
-                        |> ConcurrentTask.map (.value >> decodePayload)
-                        |> ConcurrentTask.onError
-                            (\error ->
-                                ConcurrentTask.succeed
-                                    (Err
-                                        (case error of
-                                            Crypto.UnknownKey ->
-                                                MissingKey
 
-                                            Crypto.AuthenticationFailed ->
-                                                Tampered
+{-| `readPayload` for many records, in order: the sealed ones are opened in one call to the
+crypto service, not one each (a drive of 50,000 sealed records took seconds longer that way).
+-}
+readPayloads : Keys -> String -> Decoder a -> List Stored -> ConcurrentTask x (List (Result Reason ( a, Maybe (List Blob) )))
+readPayloads keys space decoder records =
+    let
+        step stored =
+            case Decode.decodeValue outerDecoder stored.value of
+                Err _ ->
+                    Ready (Err NewerFormat)
 
-                                            Crypto.Malformed ->
-                                                NewerFormat
-                                        )
-                                    )
-                            )
+                Ok outer ->
+                    case ( Readable.decide keys (Maybe.map .keyID outer.sealed), outer.sealed ) of
+                        ( ReadPlain, _ ) ->
+                            Ready (Ok ( stored.value, outer.chunks ))
 
-                ( OpenWith _, Nothing ) ->
-                    ConcurrentTask.succeed (Err NewerFormat)
+                        ( OpenWith handle, Just sealed ) ->
+                            ToOpen outer
+                                { keyring = handle
+                                , sealed = { keyID = sealed.keyID, sealed = sealed.sealed }
+                                , collection = stored.collection
+                                , rkey = stored.rkey
+                                }
 
-                ( Unreadable reason, _ ) ->
-                    ConcurrentTask.succeed (Err reason)
+                        ( OpenWith _, Nothing ) ->
+                            Ready (Err NewerFormat)
+
+                        ( Unreadable reason, _ ) ->
+                            Ready (Err reason)
+
+        steps =
+            List.map step records
+
+        toOpen =
+            List.filterMap
+                (\s ->
+                    case s of
+                        ToOpen _ sealed ->
+                            Just sealed
+
+                        Ready _ ->
+                            Nothing
+                )
+                steps
+
+        -- Authentic (or plain) but not understood: written by a newer version.
+        decodePayload ( value, chunks ) =
+            case Decode.decodeValue decoder value of
+                Ok payload ->
+                    Ok ( payload, chunks )
+
+                Err _ ->
+                    Err NewerFormat
+
+        opened outer unsealed =
+            case unsealed of
+                Crypto.Opened { value } ->
+                    Ok ( value, outer.chunks )
+
+                Crypto.Failed { error } ->
+                    Err
+                        (case error of
+                            Crypto.UnknownKey ->
+                                MissingKey
+
+                            Crypto.AuthenticationFailed ->
+                                Tampered
+
+                            Crypto.Malformed ->
+                                NewerFormat
+                        )
+
+        join remaining unsealed done =
+            case remaining of
+                [] ->
+                    List.reverse done
+
+                (Ready result) :: rest ->
+                    join rest unsealed (Result.andThen decodePayload result :: done)
+
+                (ToOpen outer _) :: rest ->
+                    case unsealed of
+                        u :: more ->
+                            join rest more (Result.andThen decodePayload (opened outer u) :: done)
+
+                        [] ->
+                            join rest [] (Err NewerFormat :: done)
+    in
+    (if List.isEmpty toOpen then
+        ConcurrentTask.succeed []
+
+     else
+        Crypto.unsealMany { space = space, records = toOpen }
+    )
+        |> ConcurrentTask.map (\unsealed -> join steps unsealed [])
 
 
 
@@ -160,48 +216,69 @@ readNodes keys space records =
                 |> List.filter (\r -> r.collection == "app.atdrive.chunks")
                 |> List.map (\r -> ( r.rkey, r ))
                 |> Dict.fromList
+
+        nodeRecords =
+            List.filter (\r -> r.collection == "app.atdrive.node") records
+
+        unreadable stored reason =
+            { id = stored.rkey, reason = Readable.reasonText reason }
     in
-    records
-        |> List.filter (\r -> r.collection == "app.atdrive.node")
-        |> List.map
-            (\stored ->
-                readNode keys space continuations stored
-                    |> ConcurrentTask.map
-                        (Result.mapError (\reason -> { id = stored.rkey, reason = Readable.reasonText reason }))
-            )
-        |> ConcurrentTask.batch
-        |> ConcurrentTask.map
-            (\results ->
-                ( List.filterMap Result.toMaybe results
-                , List.filterMap
-                    (\r ->
-                        case r of
-                            Err e ->
-                                Just e
-
-                            Ok _ ->
-                                Nothing
-                    )
-                    results
-                )
-            )
-
-
-readNode : Keys -> String -> Dict String Stored -> Stored -> ConcurrentTask x (Result Reason Tree.Node)
-readNode keys space continuations stored =
-    readPayload keys space Lexicon.Node.nodeDecoder stored
+    readPayloads keys space Lexicon.Node.nodeDecoder nodeRecords
         |> ConcurrentTask.andThen
-            (\result ->
-                case result |> Result.andThen (toNode stored.rkey) of
-                    Err reason ->
-                        ConcurrentTask.succeed (Err reason)
+            (\payloads ->
+                let
+                    read =
+                        List.map2 (\stored payload -> ( stored, Result.andThen (toNode stored.rkey) payload )) nodeRecords payloads
 
-                    Ok ( node, Nothing ) ->
-                        ConcurrentTask.succeed (Ok node)
+                    -- Read now, or (a long chunk list) once its continuations are.
+                    ( nodes, failed ) =
+                        List.foldr
+                            (\( stored, result ) ( ns, fs ) ->
+                                case result of
+                                    Ok ( node, Nothing ) ->
+                                        ( node :: ns, fs )
 
-                    Ok ( node, Just continued ) ->
-                        readContinuations keys space continuations continued
-                            |> ConcurrentTask.map (Result.map (\chunks -> { node | chunks = chunks }))
+                                    Err reason ->
+                                        ( ns, unreadable stored reason :: fs )
+
+                                    Ok ( _, Just _ ) ->
+                                        ( ns, fs )
+                            )
+                            ( [], [] )
+                            read
+                in
+                read
+                    |> List.filterMap
+                        (\( stored, result ) ->
+                            case result of
+                                Ok ( node, Just continued ) ->
+                                    readContinuations keys space continuations continued
+                                        |> ConcurrentTask.map
+                                            (Result.map (\chunks -> { node | chunks = chunks })
+                                                >> Result.mapError (unreadable stored)
+                                            )
+                                        |> Just
+
+                                _ ->
+                                    Nothing
+                        )
+                    |> ConcurrentTask.batch
+                    |> ConcurrentTask.map
+                        (\more ->
+                            ( nodes ++ List.filterMap Result.toMaybe more
+                            , failed
+                                ++ List.filterMap
+                                    (\r ->
+                                        case r of
+                                            Err e ->
+                                                Just e
+
+                                            Ok _ ->
+                                                Nothing
+                                    )
+                                    more
+                            )
+                        )
             )
 
 
