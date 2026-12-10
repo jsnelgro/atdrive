@@ -1,0 +1,308 @@
+{
+  "service": "store",
+  "description": "The local database (SQLite in OPFS, PLAN.md \"Web client \u2192 Offline\"): the signed-in account's spaces as last synced (records as fetched, sealed ones still sealed, and each space's place in its change feed), what's kept offline, an index of names, and the outbox. One tab's worker owns it (a Web Lock elects it); the others reach it through a BroadcastChannel, so every tab calls the same functions. Signing out deletes it all.",
+  "definitions": {
+    "Record": {
+      "description": "A record as the repo holds it (the space service's StoredRecord).",
+      "properties": {
+        "collection": {
+          "type": "string"
+        },
+        "rkey": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "value": {
+          "type": "json"
+        }
+      }
+    },
+    "Key": {
+      "properties": {
+        "collection": {
+          "type": "string"
+        },
+        "rkey": {
+          "type": "string"
+        }
+      }
+    },
+    "Space": {
+      "description": "A space's repo as last synced: its revision, the set hash of its records (base64, the LtHash state, so changes can be checked against the next commit), when, and its records.",
+      "properties": {
+        "space": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "syncedAt": {
+          "type": "int"
+        },
+        "records": {
+          "elements": {
+            "ref": "Record"
+          }
+        }
+      }
+    },
+    "Name": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "Error": {
+      "description": "The database couldn't do it (it isn't open, or the tab that has it doesn't answer).",
+      "properties": {
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "functions": {
+    "open": {
+      "description": "Opens the database for `account`. Anything kept for another account is deleted first. Fails if this browser can't keep a database (no OPFS): then nothing works offline, and everything else still does.",
+      "args": {
+        "properties": {
+          "account": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "role": {
+      "description": "Whether this tab's worker owns the database (and so syncs).",
+      "args": {},
+      "returns": {
+        "properties": {
+          "leader": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "spaces": {
+      "description": "Every space kept, with its records.",
+      "args": {},
+      "returns": {
+        "elements": {
+          "ref": "Space"
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "saveSpace": {
+      "description": "Saves what a sync took in, in one transaction: the records to put and to delete (`replace`: every other record of the space's repo goes), its revision and set hash. Returns when it was synced (now).",
+      "args": {
+        "properties": {
+          "space": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "replace": {
+            "type": "boolean"
+          },
+          "put": {
+            "elements": {
+              "ref": "Record"
+            }
+          },
+          "delete": {
+            "elements": {
+              "ref": "Key"
+            }
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "syncedAt": {
+            "type": "int"
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "forgetSpace": {
+      "description": "Deletes a space's records and names (one that was unmounted, or deleted by its owner).",
+      "args": {
+        "properties": {
+          "space": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "get": {
+      "description": "A value kept under `key` (what's known of an account, say), if any.",
+      "args": {
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "json",
+        "nullable": true
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "put": {
+      "args": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "json"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "pins": {
+      "description": "What's kept offline: node IDs of the joined drive (files, folders and mounts).",
+      "args": {},
+      "returns": {
+        "elements": {
+          "type": "string"
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "setPin": {
+      "args": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "indexNames": {
+      "description": "Replaces a space's names in the full-text index (plaintext, as the Mac keeps file names on disk).",
+      "args": {
+        "properties": {
+          "space": {
+            "type": "string"
+          },
+          "names": {
+            "elements": {
+              "ref": "Name"
+            }
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "search": {
+      "description": "Node IDs whose names match every word of `query` (as prefixes, case and accents ignored), best first.",
+      "args": {
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "int"
+          }
+        }
+      },
+      "returns": {
+        "elements": {
+          "type": "string"
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "announce": {
+      "description": "Tells the other tabs' workers `event` (they get it as a `store` event).",
+      "args": {
+        "properties": {
+          "event": {
+            "type": "json"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      }
+    },
+    "wantSync": {
+      "description": "Asks the tab that syncs to sync now, `account`'s drive (it may not have opened it: it opens it then).",
+      "args": {
+        "properties": {
+          "account": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "unit"
+      }
+    }
+  }
+}

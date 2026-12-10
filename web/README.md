@@ -3,8 +3,8 @@
 A static web app that reads ATDrive straight from the PDS: no server of its own. It opens public
 links, signed out, on plain and encrypted shares; and signed in, your drive with the shares
 mounted in it, and the shares waiting for you; an encrypted drive once this browser is one of its
-devices. Browse, preview, download. Offline comes next (PLAN.md, *Web client*; milestone *Web
-interface*).
+devices. Browse, preview, download; and offline, what this browser keeps (PLAN.md, *Web client*;
+milestone *Web interface*).
 
 ## Running it
 
@@ -19,6 +19,14 @@ npm run format     # elm-format
 
 `../scripts/test-web.sh` runs what CI runs (`--e2e` adds the end-to-end run). Open a link with
 `/open#at=<share address, percent-encoded>[&key=<link key>]`, or paste one on the start page.
+
+**Where you are is in the address** (`src/elm/Location.elm`), so Back and Forward work and a copied
+address opens the same folder or file: `/#/Photos/beach.jpg` in your drive,
+`/open#at=…&key=…&path=/Photos/beach.jpg` in a share. The path is by name, each name
+percent-encoded, and always in the fragment, like the link key: names are private too, and a
+fragment never reaches a server. A name two items in one folder share is followed by `;<ID>`.
+Folders and files are links (`<a href>`), so they open in a new tab and copy like any link;
+signing in comes back to the address you started from.
 
 **Signing in** uses atproto OAuth, from the worker (`src/ts/services/auth.ts`; the client's
 metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, which needs nothing
@@ -45,6 +53,17 @@ person compares the approval code before it takes the keys. Or the recovery key 
 Swift client). Writing device records is the one write the app asks for in its OAuth scope.
 Signing out forgets the device: signing in again means approving the browser again.
 
+**Offline,** the drive opens from a database in this browser (SQLite in OPFS, `src/ts/store/`),
+kept up to date from each space's change feed (`Drive/Sync.elm`) every minute while the tab is
+visible. The first time, each space's whole repo is read as it downloads and checked in one pass
+(`src/ts/util/repoArchive.ts`, with the set hash in `lthash.ts`), the page says how far it's got,
+and the drive is shown before it's saved (in parts, so a search isn't held up). Only records are synced; a file's contents are fetched when it's opened, and cached by
+chunk (`src/ts/services/cache.ts`) until the room is needed, least recently used first. "Keep
+offline" on a file or folder fetches it now and keeps it. How much the cache may take is
+`Drive/Offline.elm`, from what the browser says it allows. One tab's worker owns the database
+and syncs (a Web Lock elects it); the others ask it over a `BroadcastChannel`
+(`src/ts/store/db.ts`). Signing out deletes it all.
+
 Build-time settings (`src/ts/config.ts`): `VITE_HANDLE_RESOLVER` (the service that resolves a
 handle at sign-in; `https://bsky.social` unless set; signing in with a DID or a PDS's URL needs
 none), `VITE_PLC_URL`, and `VITE_ALLOW_HTTP` (local tests only).
@@ -61,8 +80,12 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
     (`Drive/Home.elm`: the home space, its mounts joined in as `<mount>/<rkey>`, held when they
     can't be read; `Drive/Device.elm` and `Drive/Keys.elm` when it's encrypted), finds shares waiting for you (`Drive/Inbox.elm`), reads records
     as the format says (`Drive/Records.elm`, `Drive/Readable.elm` for FORMAT.md's table), builds
-    the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`).
-  - `Main.elm`, the page.
+    the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`), syncs what's kept
+    here (`Drive/Sync.elm`) and decides what's kept offline (`Drive/Offline.elm`).
+  - `Main.elm`, the page; `Location.elm`, where in a drive or share its address says.
+  - `Drive/Search.elm`: what a search and its filters match (`#/Photos?q=…&kind=image` in the
+    address), and name matching where there's no index; `Highlight.elm`, code highlighted for
+    previews.
   - `Protocol.elm` — what the two say to each other; both import it, so they can't disagree.
 - `src/ts/services/` — the side effects, each a narrow service that returns results and never
   decides: `auth.ts` (OAuth sign-in and out: the session and its DPoP key in IndexedDB, the key
@@ -71,11 +94,17 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
   `@atproto/space`), `identity.ts` (DID documents), `crypto.ts` (WebCrypto: keys stay here,
   non-extractable; Elm holds handles), `device.ts` (this browser as a device: its key pair, its
   record, what it trusts), `files.ts` (streaming files, checked and decrypted, to
-  the service worker).
+  the service worker), `store.ts` (the local database), `cache.ts` (the chunk cache).
+- `src/ts/store/` — the local database: `ops.ts` (every query, plain SQL, tested on an in-memory
+  database in `tests/ts/store.test.ts`), `chunks.ts` (chunk files in OPFS), `db.ts` (which tab
+  owns it, and calls to it from the others).
 - `src/ts/worker.ts`, `main.ts`, `sw.ts` — wiring: the worker, the page, and the service worker
   that serves `/file/…` URLs from the worker (protocol in `fileProtocol.ts`), so previews and
   downloads stream and never sit in memory, and everything else from the installed release
   (`release/`).
+- `src/ts/elements/` — custom elements Elm puts in the page: `<pdf-view src>` (pdf.js, imported
+  when first needed, reading by range from those URLs; its decoders' WebAssembly is served from
+  `/pdfjs/`, by a plugin in `vite.config.ts`).
 
 **Calls from Elm to TypeScript** are `elm-concurrent-task` tasks. Each service has a schema in
 `services/*.json` (the language is in `codegen/schema.ts`); `npm run gen` writes
@@ -97,6 +126,13 @@ the vectors: `tests/ts/vectors.test.ts` checks the crypto against
 shares, home drives with mounts, and invites on it the way the Swift client does
 (`e2e/fixtures.ts`, written independently of the client's code), builds the client against them,
 opens links in Chrome, and signs in through the PDS's own sign-in and consent pages (`CHROME=/path/to/chrome` if it isn't found). Screenshots go to `e2e/out/`.
+
+`E2E_ONLY='<part of a check's name>|…'` runs some checks. `E2E_BIG=<n>` sets the files in the large
+shared folder (5,000); `E2E_BIG_HOME=<n>` adds a drive of that many files and times opening it
+(the first time and again) and searching it (about a minute and a half for 50,000);
+`E2E_BIG_HOME_ENCRYPTED=1` an encrypted one too (writing 50,000 sealed records takes minutes).
+`E2E_PROFILE=1` writes CPU profiles of the large drive's page and worker to `e2e/out/`
+(`e2e/profile.ts`), unminified.
 
 ## Safety
 

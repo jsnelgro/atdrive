@@ -1,22 +1,54 @@
-import { defineConfig } from 'vite'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { defineConfig, type Plugin } from 'vite'
 import elm from 'vite-plugin-elm'
 import { built, commit, hosting, version } from './vite/hosting.ts'
 
+/**
+ * pdf.js's decoders for the image formats scans use (JPEG 2000, JBIG2), at `/pdfjs/`, where
+ * `<pdf-view>` tells pdf.js to look (src/ts/elements/pdfView.ts). Only these two: its fonts and
+ * CMaps would add 2.5 MB to every release, which the service worker keeps (system fonts stand
+ * in for the standard ones).
+ */
+function pdfJsDecoders(): Plugin {
+  const files = ['openjpeg.wasm', 'jbig2.wasm']
+  const require = createRequire(import.meta.url)
+  const path = (file: string) => require.resolve(`pdfjs-dist/wasm/${file}`)
+  return {
+    name: 'atdrive-pdfjs-decoders',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const file = req.url?.match(/^\/pdfjs\/([\w.]+)$/)?.[1]
+        if (!file || !files.includes(file)) return next()
+        res.setHeader('content-type', 'application/wasm')
+        res.end(readFileSync(path(file)))
+      })
+    },
+    generateBundle() {
+      for (const file of files) this.emitFile({ type: 'asset', fileName: `pdfjs/${file}`, source: readFileSync(path(file)) })
+    },
+  }
+}
+
 export default defineConfig({
   // `hosting`: the CSP, release.json, the OAuth client's metadata and `_headers` (vite/hosting.ts).
-  plugins: [elm(), hosting()],
+  plugins: [elm(), pdfJsDecoders(), hosting()],
   define: {
     __ATDRIVE_VERSION__: JSON.stringify(version()),
     __ATDRIVE_BUILT__: JSON.stringify(built()),
     __ATDRIVE_COMMIT__: JSON.stringify(commit()),
   },
   worker: { format: 'es', plugins: () => [elm()] },
+  // SQLite's wasm build finds its .wasm next to itself, which pre-bundling would break.
+  optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },
   // 127.0.0.1, where a loopback OAuth client is sent back to.
   server: { host: '127.0.0.1', headers: { 'Service-Worker-Allowed': '/' } },
   preview: { host: '127.0.0.1' },
   // Every route is the one page (an SPA): `/open#…` included.
   appType: 'spa',
   build: {
+    // The code's own names in CPU profiles (`E2E_PROFILE=1`, e2e/profile.ts).
+    minify: process.env.E2E_PROFILE ? false : undefined,
     target: 'es2022',
     rollupOptions: {
       input: { main: 'index.html', sw: 'src/ts/sw.ts' },

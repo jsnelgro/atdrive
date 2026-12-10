@@ -6,13 +6,17 @@
 // Nothing per-release belongs here (no version, no file list): a release that doesn't change
 // this file's code leaves `sw.js` byte for byte the same, and the browser keeps this one.
 
-import type { PortMessage, ToServiceWorker, ToWorker } from './fileProtocol.ts'
+import type { PortMessage, ReconnectMessage, ToServiceWorker, ToWorker } from './fileProtocol.ts'
 import * as release from './release/serviceWorker.ts'
 
 declare const self: ServiceWorkerGlobalScope
 
-/** Each tab's worker, by the tab ID its file URLs carry. */
+/** Each tab's worker, by the tab ID its file URLs carry. Kept only while this service worker
+ * runs: the browser stops it when it's idle (within a minute, sooner on phones), and the one it
+ * starts for the next request asks the pages for their ports again (`reconnect`). */
 const tabs = new Map<string, MessagePort>()
+/** Says a tab's port arrived (an event named by the tab). */
+const arrived = new EventTarget()
 let nextRequest = 1
 const waiting = new Map<number, (message: ToServiceWorker) => void>()
 
@@ -29,8 +33,10 @@ self.addEventListener('message', (event) => {
   if (data?.type !== 'atdrive-port' || !port) return
   port.onmessage = (e: MessageEvent<ToServiceWorker>) => {
     const message = e.data
-    if (message.type === 'hello') tabs.set(message.tab, port)
-    else waiting.get(message.req)?.(message)
+    if (message.type === 'hello') {
+      tabs.set(message.tab, port)
+      arrived.dispatchEvent(new Event(message.tab))
+    } else waiting.get(message.req)?.(message)
   }
 })
 
@@ -44,8 +50,25 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(serve(m[1]!, m[2]!, url.searchParams.get('download') === '1', event.request.headers.get('range')))
 })
 
+/** The port to `tab`'s worker: asked of the pages again if this service worker was stopped since
+ * they gave it (each sends a new one, `main.ts`). `undefined` if no page answers for that tab:
+ * it was closed. */
+async function reconnect(tab: string): Promise<MessagePort | undefined> {
+  const known = tabs.get(tab)
+  if (known) return known
+  let heard = () => {}
+  const here = new Promise<void>((resolve) => {
+    heard = resolve
+    arrived.addEventListener(tab, heard, { once: true })
+  })
+  for (const client of await self.clients.matchAll({ type: 'window' })) client.postMessage({ type: 'atdrive-reconnect' } satisfies ReconnectMessage)
+  await Promise.race([here, new Promise((r) => setTimeout(r, 5_000))])
+  arrived.removeEventListener(tab, heard)
+  return tabs.get(tab)
+}
+
 async function serve(tab: string, token: string, download: boolean, range: string | null): Promise<Response> {
-  const port = tabs.get(tab)
+  const port = await reconnect(tab)
   if (!port) return gone()
   const req = nextRequest++
   const post = (message: ToWorker) => port.postMessage(message)

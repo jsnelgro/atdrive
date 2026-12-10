@@ -1,7 +1,7 @@
 // Encrypted drives' cryptography (docs/FORMAT.md, "Cryptography"), on WebCrypto. Keys stay
 // here, as non-extractable CryptoKeys: Elm holds a keyring's handle and its keys' IDs.
 
-import type { Handlers } from '../../../generated/ts/services.ts'
+import type { CryptoSealedValue, CryptoUnsealed, Handlers } from '../../../generated/ts/services.ts'
 import { buffer, concat, fromBase64, randomId, toHex, utf8 } from '../util/bytes.ts'
 import { parseRecoveryKey, RecoveryKeyError } from '../util/codes.ts'
 import { openAuth } from '../util/hpke.ts'
@@ -102,11 +102,39 @@ export async function decryptChunk(id: Uint8Array, ciphertext: Uint8Array): Prom
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, buffer(ciphertext)))
 }
 
+/** Opens a sealed record with the keyring's key it names (`crypto:unseal`). */
+async function unseal(
+  handle: string,
+  sealed: CryptoSealedValue,
+  space: string,
+  collection: string,
+  rkey: string,
+): Promise<CryptoUnsealed> {
+  // The newest key with that ID, as the Swift client's `Keyring.key(id:)`.
+  const key = keyrings
+    .get(handle)
+    ?.filter((k) => k.id === sealed.keyID)
+    .pop()
+  if (!key) return { kind: 'failed', error: 'unknownKey' }
+  let plaintext: Uint8Array
+  try {
+    plaintext = await open(key.sealing, fromBase64(sealed.sealed), recordAAD(space, collection, rkey))
+  } catch {
+    return { kind: 'failed', error: 'authenticationFailed' }
+  }
+  try {
+    return { kind: 'opened', value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext)) as unknown }
+  } catch {
+    return { kind: 'failed', error: 'malformed' }
+  }
+}
+
 export const cryptoHandlers: Pick<
   Handlers,
   | 'crypto:openLinkKeyring'
   | 'crypto:importKeys'
   | 'crypto:unseal'
+  | 'crypto:unsealMany'
   | 'crypto:forget'
   | 'crypto:unwrapKeyring'
   | 'crypto:openRecovery'
@@ -180,25 +208,13 @@ export const cryptoHandlers: Pick<
     }
   },
 
-  'crypto:unseal': async ({ keyring: handle, sealed, space, collection, rkey }) => {
-    // The newest key with that ID, as the Swift client's `Keyring.key(id:)`.
-    const key = keyrings
-      .get(handle)
-      ?.filter((k) => k.id === sealed.keyID)
-      .pop()
-    if (!key) return { error: 'unknownKey' }
-    let plaintext: Uint8Array
-    try {
-      plaintext = await open(key.sealing, fromBase64(sealed.sealed), recordAAD(space, collection, rkey))
-    } catch {
-      return { error: 'authenticationFailed' }
-    }
-    try {
-      return { value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext)) }
-    } catch {
-      return { error: 'malformed' }
-    }
+  'crypto:unseal': async ({ keyring, sealed, space, collection, rkey }) => {
+    const r = await unseal(keyring, sealed, space, collection, rkey)
+    return r.kind === 'opened' ? { value: r.value } : { error: r.error }
   },
+
+  'crypto:unsealMany': ({ space, records }) =>
+    Promise.all(records.map((r) => unseal(r.keyring, r.sealed, space, r.collection, r.rkey))),
 
   'crypto:forget': ({ keyring: handle }) => {
     keyrings.delete(handle)

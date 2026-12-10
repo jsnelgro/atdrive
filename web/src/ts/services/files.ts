@@ -1,16 +1,14 @@
 // Serving files: Elm registers a plan (chunks, sizes, digest), and the service worker asks for
-// its bytes over a port (see fileProtocol.ts). Each chunk is fetched with the session's
-// credential, checked (a plain chunk against its CID; an encrypted one by decrypting it), and
-// sliced to the range asked for. A whole file is also checked against its SHA-256: if it doesn't
+// its bytes over a port (see fileProtocol.ts). Each chunk comes from the cache, or is fetched
+// with the session's credential and cached (`cache.ts`); either way it's checked (a plain chunk
+// against its CID; an encrypted one by decrypting it), and sliced to the range asked for. A whole file is also checked against its SHA-256: if it doesn't
 // match, the stream fails, so a download never completes with the wrong bytes.
 
-import { isCidForBytes, parseCid } from '@atproto/lex-data'
 import { sha256 } from '@noble/hashes/sha2.js'
 import type { FilesRegisterArgs, Handlers } from '../../../generated/ts/services.ts'
 import type { ToServiceWorker, ToWorker } from '../fileProtocol.ts'
-import { fromBase64, randomId, toHex } from '../util/bytes.ts'
-import { decryptChunk } from './crypto.ts'
-import { session, signed } from './space.ts'
+import { randomId, toHex } from '../util/bytes.ts'
+import { getChunk, plainSize } from './cache.ts'
 
 type Plan = FilesRegisterArgs & { starts: number[] }
 
@@ -32,8 +30,6 @@ export const filesHandlers: Pick<Handlers, 'files:register'> = {
     return { url, downloadUrl: `${url}?download=1` }
   },
 }
-
-const plainSize = (chunk: FilesRegisterArgs['chunks'][number]) => (chunk.id ? chunk.size - 16 : chunk.size)
 
 // MARK: Headers
 
@@ -85,7 +81,6 @@ export function parseRange(header: string | null, size: number): { start: number
 
 /** The bytes of `plan` from `start` to `end` (inclusive), chunk by chunk, one fetched ahead. */
 async function* stream(plan: Plan, start: number, end: number): AsyncGenerator<Uint8Array> {
-  const s = session(plan.session)
   const whole = start === 0 && end === plan.size - 1 && plan.sha256 !== undefined
   const hash = whole ? sha256.create() : undefined
   const wanted = plan.chunks.map((_, i) => i).filter((i) => {
@@ -93,26 +88,8 @@ async function* stream(plan: Plan, start: number, end: number): AsyncGenerator<U
     const to = from + plainSize(plan.chunks[i]!) - 1
     return to >= start && from <= end
   })
-  const fetchChunk = async (i: number): Promise<Uint8Array> => {
-    const chunk = plan.chunks[i]!
-    const response = await signed(s, plan.repo, 'com.atproto.space.getBlob', {
-      params: { space: s.wire, repo: plan.repo, cid: chunk.cid },
-    })
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    let plain: Uint8Array
-    if (chunk.id) {
-      try {
-        plain = await decryptChunk(fromBase64(chunk.id), bytes)
-      } catch {
-        throw new Error('a chunk doesn\'t decrypt: it was changed on the server')
-      }
-    } else {
-      if (!(await isCidForBytes(parseCid(chunk.cid), bytes))) throw new Error('a chunk doesn\'t match its CID')
-      plain = bytes
-    }
-    if (plain.length !== plainSize(chunk)) throw new Error('a chunk isn\'t the size its record says')
-    return plain
-  }
+  // From the cache when it's there; otherwise fetched, checked and cached (`cache.ts`).
+  const fetchChunk = (i: number): Promise<Uint8Array> => getChunk(plan.session, plan.repo, plan.chunks[i]!)
   let next = wanted.length ? fetchChunk(wanted[0]!) : undefined
   for (let n = 0; n < wanted.length; n++) {
     const i = wanted[n]!

@@ -3,7 +3,8 @@
 
 // @ts-expect-error: compiled by vite-plugin-elm
 import { Elm } from '../elm/Main.elm'
-import type { PortMessage } from './fileProtocol.ts'
+import { definePdfView } from './elements/pdfView.ts'
+import type { PortMessage, ReconnectMessage } from './fileProtocol.ts'
 import type { ReleaseMessage, ReleaseRequest } from './release/serviceWorker.ts'
 import { installTrustedTypesPolicy } from './trustedTypes.ts'
 import Worker from './worker.ts?worker'
@@ -11,6 +12,7 @@ import Worker from './worker.ts?worker'
 type Ports = {
   toWorker: { subscribe(f: (value: unknown) => void): void }
   fromWorker: { send(value: unknown): void }
+  windowFocused?: { send(value: unknown): void }
   releaseStatus: { send(value: unknown): void }
   toServiceWorker: { subscribe(f: (request: Omit<ReleaseRequest, 'type'>) => void): void }
 }
@@ -27,12 +29,34 @@ if (location.hostname === 'localhost') {
   location.replace(`${location.protocol}//127.0.0.1${location.port ? `:${location.port}` : ''}${location.pathname}${location.search}${location.hash}`)
 }
 
+definePdfView()
+
 const worker = new Worker()
 const app = Elm.Main.init({
   flags: { origin: location.origin, version: __ATDRIVE_VERSION__, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ },
 }) as { ports: Ports }
 
-app.ports.toWorker.subscribe((value) => worker.postMessage({ type: 'elm', value }))
+app.ports.toWorker.subscribe((value) => {
+  // Keeping something offline asks for persistent storage, so the browser doesn't clear it under
+  // pressure. Asked here, when it's chosen: only a page can ask, and some browsers ask the person.
+  const message = value as { type?: string; on?: boolean }
+  if (message.type === 'keepOffline' && message.on) void navigator.storage?.persist?.().catch(() => {})
+  worker.postMessage({ type: 'elm', value })
+})
+window.addEventListener('focus', () => app.ports.windowFocused?.send(null))
+
+// `/` searches (the search box is Elm's, `#search`), from anywhere but a field being typed in.
+// Here because only a listener on the document sees a key pressed with nothing focused, and
+// only it can keep the browser from taking it (Firefox's quick find).
+document.addEventListener('keydown', (event) => {
+  if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return
+  const search = document.getElementById('search')
+  if (!search) return
+  event.preventDefault()
+  search.focus()
+})
 worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {
   if (event.data.type === 'elm') app.ports.fromWorker.send(event.data.value)
 }
@@ -62,12 +86,19 @@ if ('serviceWorker' in navigator) {
   })
   if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
 
-  // Updates on consent: the page shows what the service worker says, and says yes for the person.
-  navigator.serviceWorker.addEventListener('message', (event: MessageEvent<ReleaseMessage>) => {
+  navigator.serviceWorker.addEventListener('message', (event: MessageEvent<ReleaseMessage | ReconnectMessage>) => {
+    // The browser stopped the service worker while it was idle, and the one serving a file now
+    // doesn't have this tab's port.
+    if (event.data?.type === 'atdrive-reconnect') {
+      if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
+      return
+    }
+    // Updates on consent: the page shows what the service worker says, and says yes for the person.
     if (event.data?.type !== 'atdrive-release') return
     if (event.data.reload) location.reload()
     else app.ports.releaseStatus.send(event.data.status)
   })
+  navigator.serviceWorker.startMessages()
   app.ports.toServiceWorker.subscribe((request) =>
     navigator.serviceWorker.controller?.postMessage({ ...request, type: 'atdrive-release' } as ReleaseRequest),
   )
