@@ -121,4 +121,46 @@ suite =
         , test "shows a path as it's read" <|
             \_ ->
                 Location.display (Location.steps "b" tree) |> Expect.equal "/Photos/Trip 2024/beach & sun/2.jpg"
+        , test "what's searched for follows the path, in your drive" <|
+            \_ ->
+                let
+                    address =
+                        Location.homeSearchUrl (Location.steps "p" tree) [ ( "q", "beach & sun?" ), ( "kind", "image" ) ]
+                in
+                Expect.all
+                    [ \_ -> address |> Expect.equal "/#/Photos?q=beach%20%26%20sun%3F&kind=image"
+                    , \_ -> at ("https://atdrive.app" ++ address) |> Expect.equal ( Just "p", True )
+                    , \_ ->
+                        Url.fromString ("https://atdrive.app" ++ address)
+                            |> Maybe.map Location.searchParams
+                            |> Expect.equal (Just [ ( "q", "beach & sun?" ), ( "kind", "image" ) ])
+                    ]
+                    ()
+        , test "searching the top of your drive" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> Location.homeSearchUrl [] [ ( "q", "x" ) ] |> Expect.equal "/#/?q=x"
+                    , \_ -> at "https://atdrive.app/#/?q=x" |> Expect.equal ( Nothing, True )
+                    , \_ -> Location.homeSearchUrl [] [] |> Expect.equal "/"
+                    ]
+                    ()
+        , test "what's searched for follows the path, in a share, and keeps the link" <|
+            \_ ->
+                let
+                    address =
+                        Location.shareSearchUrl share (Location.steps "t" tree) [ ( "q", "a&b" ) ]
+                in
+                Expect.all
+                    [ \_ -> at address |> Expect.equal ( Just "t", True )
+                    , \_ -> Url.fromString address |> Maybe.map Location.searchParams |> Expect.equal (Just [ ( "q", "a&b" ) ])
+                    , \_ -> Url.fromString address |> Maybe.andThen Link.fromUrl |> Expect.equal (Link.parse share)
+                    ]
+                    ()
+        , test "an address with no search has none" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> Url.fromString share |> Maybe.map Location.searchParams |> Expect.equal (Just [])
+                    , \_ -> Url.fromString "https://atdrive.app/#/Photos" |> Maybe.map Location.searchParams |> Expect.equal (Just [])
+                    ]
+                    ()
         ]

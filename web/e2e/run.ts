@@ -24,6 +24,7 @@ import {
   writeRecovery,
   writeShare,
 } from './fixtures.ts'
+import { pdf, png, wav } from './samples.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const web = join(here, '..')
@@ -58,6 +59,7 @@ try {
     folders: [{ id: '3mfolder22222', name: 'Trip' }],
     files: [
       { name: 'notes.txt', parent: '3mfolder22222', contents: new TextEncoder().encode('Packing list:\n- tent\n- stove\n') },
+      { name: 'packing.ts', parent: '3mfolder22222', contents: new TextEncoder().encode('// What to bring\nconst items = ["tent", 2]\n') },
       { name: 'big.bin', contents: random(300_000), chunkSize: 100_000 },
       { name: 'empty.txt', contents: new Uint8Array(0) },
       { name: 'readme.md', contents: new TextEncoder().encode('# Trip notes\n\n- **tent**\n- [stove](https://example.com)\n\n<script>alert(1)</script>\n') },
@@ -73,6 +75,16 @@ try {
       { name: 'scan.bin', contents: random(250_000), chunkSize: 100_000, continued: true },
     ],
     strayRecord: true,
+  })
+
+  // A large folder (`E2E_BIG` files, 5,000 unless set): one blob, shared by every file.
+  const bigCount = Number(process.env.E2E_BIG ?? 5000)
+  console.log(`writing a share of ${bigCount} files…`)
+  const big = await writeShare(pds, alice, {
+    name: 'Big folder',
+    encrypted: false,
+    folders: [],
+    files: Array.from({ length: bigCount }, (_, i) => ({ name: `file ${i}.txt`, contents: new TextEncoder().encode('same\n') })),
   })
 
   // Signed in: bob shares a folder with alice (a member), carol has an encrypted share with its
@@ -104,10 +116,18 @@ try {
     name: 'Alice',
     encrypted: false,
     home: true,
-    folders: [{ id: '3mdocs2222222', name: 'Docs' }],
+    folders: [
+      { id: '3mdocs2222222', name: 'Docs' },
+      { id: '3mmedia222222', name: 'Media' },
+    ],
     files: [
       { name: 'notes.txt', contents: new TextEncoder().encode('Call the plumber.\n') },
       { name: 'todo.md', parent: '3mdocs2222222', contents: new TextEncoder().encode('# Todo\n\n- taxes\n') },
+      { name: 'Annual report.pdf', parent: '3mmedia222222', contents: pdf(3) },
+      { name: 'pixel.png', parent: '3mmedia222222', contents: png(4) },
+      { name: 'tone.wav', parent: '3mmedia222222', contents: wav(1) },
+      { name: 'app.ts', parent: '3mmedia222222', contents: new TextEncoder().encode('export const answer = 42 // the answer\n') },
+      { name: 'plan.md', parent: '3mmedia222222', contents: new TextEncoder().encode('# Plan\n\nRead the *report*.\n') },
     ],
     mounts: [
       { id: '3mmountbob222', name: 'From Bob', space: recipes.space },
@@ -208,13 +228,34 @@ try {
       [url, range] as const,
     )
   const same = (a: number[], b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i])
+  /** Opens a file and takes its download link from its menu (⋮ on the preview). */
   const downloadUrl = async (p: Page, name: string) => {
     await p.getByRole('link', { name }).click()
-    // This file's link: the previous file's may still be on screen until Elm renders again.
-    const a = p.locator(`a[download="${name}"]`)
+    // This file's preview: the previous file's may still be on screen until Elm renders again.
+    await p.locator('.file-head').getByText(name, { exact: true }).waitFor({ timeout: 20_000 })
+    await p.locator('#menu-for-file').click()
+    const a = p.locator(`.menu a[download="${name}"]`)
     await a.waitFor({ timeout: 20_000 })
-    return (await a.getAttribute('href'))!
+    const href = (await a.getAttribute('href'))!
+    await p.keyboard.press('Escape')
+    await p.locator('.menu').waitFor({ state: 'detached', timeout: 5_000 })
+    return href
   }
+  /** Keeps the folder that's open offline, from its menu. */
+  const keepFolder = async (p: Page) => {
+    await p.locator('#menu-for-folder').click()
+    await p.getByRole('menuitem', { name: 'Keep offline' }).click()
+    await p.locator('.share-head .kept-note').waitFor({ timeout: 10_000 })
+  }
+
+  /** Waits for the address to be what's wanted (written as typing pauses, or as a key moves). */
+  const addressIs = async (p: Page, want: (url: URL) => boolean, what: string) => {
+    for (const start = Date.now(); Date.now() - start < 10_000; await p.waitForTimeout(100)) if (want(new URL(p.url()))) return
+    throw new Error(`the address never ${what} (${p.url()})`)
+  }
+  /** Waits for the keyboard's focus to be on a row with `text` in it. */
+  const focusOn = (p: Page, text: string) =>
+    p.waitForFunction((t) => document.activeElement?.classList.contains('row') && document.activeElement.textContent?.includes(t), text, { timeout: 10_000 })
 
   // The service worker controls the page from its first load (clients.claim): give it a moment.
   await page.goto(origin)
@@ -235,18 +276,16 @@ try {
     expect(r.status === 200, `status ${r.status}`)
     expect(same(r.bytes, plain.files['notes.txt']!), 'the bytes match')
     expect(r.disposition?.startsWith('attachment') ?? false, 'served as an attachment')
-    const preview = page.frameLocator('iframe[title="notes.txt"]').locator('body')
-    await preview.getByText('Packing list').waitFor({ timeout: 10_000 })
+    await page.locator('.preview.source').getByText('Packing list').waitFor({ timeout: 10_000 })
     await page.screenshot({ path: join(out, 'plain-file.png') })
   })
 
   await check('a text preview is legible in dark mode and in light', async () => {
-    // What's painted, not what's styled: the plain-text page follows the browser's color scheme,
-    // and the frame showed Chrome's light text on a white background once.
-    const preview = page.locator('iframe[title="notes.txt"]')
+    // What's painted, not what's styled: a text preview once showed light text on white.
+    const preview = page.locator('.preview.source')
     for (const scheme of ['dark', 'light'] as const) {
       await page.emulateMedia({ colorScheme: scheme })
-      await page.frameLocator('iframe[title="notes.txt"]').getByText('Packing list').waitFor({ timeout: 10_000 })
+      await preview.getByText('Packing list').waitFor({ timeout: 10_000 })
       await page.waitForTimeout(200)
       const png = (await preview.screenshot()).toString('base64')
       if (scheme === 'dark') await page.screenshot({ path: join(out, 'dark-text.png') })
@@ -280,14 +319,14 @@ try {
     expect(new URL(page.url()).hash.includes('at='), 'and still the share')
     await page.goBack()
     await page.waitForURL((url) => path(url) === '/Trip', { timeout: 10_000 })
-    await page.locator('iframe[title="notes.txt"]').waitFor({ state: 'detached', timeout: 10_000 })
+    await page.locator('.preview.source').waitFor({ state: 'detached', timeout: 10_000 })
     await page.goBack()
     await page.waitForURL((url) => path(url) === undefined, { timeout: 10_000 })
     await page.getByRole('link', { name: 'Trip' }).waitFor({ timeout: 10_000 })
     await page.goForward()
     await page.goForward()
     await page.waitForURL((url) => path(url) === '/Trip/notes.txt', { timeout: 10_000 })
-    await page.frameLocator('iframe[title="notes.txt"]').getByText('Packing list').waitFor({ timeout: 10_000 })
+    await page.locator('.preview.source').getByText('Packing list').waitFor({ timeout: 10_000 })
     expect((await page.title()).startsWith('notes.txt · Holiday photos'), `the title says where (${await page.title()})`)
   })
 
@@ -295,7 +334,7 @@ try {
     const copy = await browser.newPage({ viewport: { width: 1200, height: 800 } })
     try {
       await copy.goto(page.url())
-      await copy.frameLocator('iframe[title="notes.txt"]').getByText('Packing list').waitFor({ timeout: 20_000 })
+      await copy.locator('.preview.source').getByText('Packing list').waitFor({ timeout: 20_000 })
       expect(await copy.getByRole('link', { name: 'Holiday photos' }).isVisible(), 'in Trip, under the share')
       await copy.goto(`${link(plain.space)}&path=/Trip/gone.txt`)
       await copy.getByRole('alert').filter({ hasText: "/Trip/gone.txt isn't here" }).waitFor({ timeout: 20_000 })
@@ -320,7 +359,7 @@ try {
     const order = async (want: string[]) => {
       let names: string[] = []
       for (let i = 0; i < 20; i++) {
-        names = await page.locator('.listing li .name').allTextContents()
+        names = await page.locator('.listing li .name .title').allTextContents()
         if (names.join() === want.join()) return
         await page.waitForTimeout(100)
       }
@@ -341,17 +380,110 @@ try {
     expect((await rendered.locator('img').count()) === 0, 'no image loaded')
     expect(await rendered.getByRole('link', { name: 'a photo' }).isVisible(), 'the image is a link')
     await page.getByRole('button', { name: 'Source' }).click()
-    await page.frameLocator('iframe[title="about.md"]').getByText('# About').waitFor({ timeout: 10_000 })
+    await page.locator('.preview.source').getByText('# About').waitFor({ timeout: 10_000 })
     await page.getByRole('button', { name: 'Rendered' }).click()
     // HTML in Markdown isn't rendered: the file shows as source instead.
     await downloadUrl(page, 'readme.md')
     await page.getByText("Can't be rendered").waitFor({ timeout: 10_000 })
-    await page.frameLocator('iframe[title="readme.md"]').getByText('<script>alert(1)</script>').waitFor({ timeout: 10_000 })
+    await page.locator('.preview.source').getByText('<script>alert(1)</script>').waitFor({ timeout: 10_000 })
+    expect((await page.locator('.markdown script, .preview script').count()) === 0, 'no script element')
+  })
+
+  await check('code is highlighted, as text: nothing in it runs', async () => {
+    await page.getByRole('link', { name: 'Trip' }).click()
+    await downloadUrl(page, 'packing.ts')
+    const code = page.locator('.preview.source')
+    await code.locator('.tok-k', { hasText: 'const' }).waitFor({ timeout: 10_000 })
+    expect((await code.locator('.tok-c').textContent()) === '// What to bring', 'the comment')
+    expect((await code.locator('.tok-s').textContent()) === '"tent"', 'the string')
+    expect((await code.locator('.tok-n').textContent()) === '2', 'the number')
+    await page.screenshot({ path: join(out, 'code.png') })
+    await page.getByRole('link', { name: 'Holiday photos' }).click()
+  })
+
+  await check('a share searches by name as you type, and the address says what for', async () => {
+    await page.goto(link(plain.space))
+    await page.getByRole('link', { name: 'Trip' }).waitFor({ timeout: 20_000 })
+    await page.locator('body').press('/')
+    expect(await page.evaluate(() => document.activeElement?.id === 'search'), '/ goes to the search box')
+    await page.keyboard.type('pack')
+    const found = page.locator('.rows.results')
+    await found.getByRole('link', { name: /packing\.ts/ }).waitFor({ timeout: 10_000 })
+    expect(await found.getByText('Holiday photos / Trip').first().isVisible(), 'each result says where it is')
+    expect((await found.locator('li').count()) === 1, 'only what matches')
+    await addressIs(page, (url) => url.hash.includes('&q=pack'), 'changed')
+    await page.screenshot({ path: join(out, 'search-share.png') })
+    // Down to the results, Enter opens one (in its folder); Back is the search again.
+    await page.keyboard.press('ArrowDown')
+    await focusOn(page, 'packing.ts')
+    await page.keyboard.press('Enter')
+    await addressIs(page, (url) => url.hash.includes('&path=/Trip/packing.ts') && !url.hash.includes('q='), 'changed')
+    // The page, not only the address (which changes first): opened in its folder, no search.
+    const opened = page.getByRole('heading', { name: 'packing.ts' })
+    await opened.waitFor({ timeout: 10_000 })
+    await page.locator('.rows:not(.results)').waitFor({ timeout: 10_000 })
+    await page.goBack()
+    // And the page again, once it has heard of Back (which comes after the address changes):
+    // typing before that would be undone by it.
+    await opened.waitFor({ state: 'detached', timeout: 10_000 })
+    await found.getByRole('link', { name: /packing\.ts/ }).waitFor({ timeout: 10_000 })
+    expect((await page.locator('#search').inputValue()) === 'pack', 'the search box has it again')
+    // A filter alone lists what's in the share of that kind.
+    await page.locator('#search').fill('')
+    await page.locator('select.filter.kind').selectOption('document')
+    await addressIs(page, (url) => url.hash.includes('&kind=document') && !url.hash.includes('q='), 'changed')
+    const names = (await found.locator('.title').allTextContents()).sort()
+    expect(names.join() === ['about.md', 'empty.txt', 'notes.txt', 'packing.ts', 'readme.md'].join(), `documents: ${names.join(', ')}`)
+    await page.getByRole('button', { name: 'Clear' }).click()
+    await addressIs(page, (url) => !url.hash.includes('kind='), 'changed')
+    await page.locator('.rows:not(.results)').waitFor({ timeout: 10_000 })
+  })
+
+  await check('the keyboard moves through the list, opens, and goes back up', async () => {
+    await page.locator('#search').focus()
+    await page.keyboard.press('ArrowDown')
+    // The first row: Trip.
+    await focusOn(page, 'Trip')
+    await page.keyboard.press('Enter')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'changed')
+    await focusOn(page, 'notes.txt')
+    await page.keyboard.press('ArrowDown')
+    await focusOn(page, 'packing.ts')
+    await page.keyboard.press(' ')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip/packing.ts'), 'changed')
+    await page.locator('.preview.source').waitFor({ timeout: 10_000 })
+    await page.keyboard.press('Escape')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'changed')
+    await page.keyboard.press('Backspace')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'changed')
+    // Back up, the keyboard is on the folder it came from.
+    await focusOn(page, 'Trip')
   })
 
   await check('an empty file downloads', async () => {
     const r = await get(page, await downloadUrl(page, 'empty.txt'))
     expect(r.status === 200 && r.bytes.length === 0, `status ${r.status}, ${r.bytes.length} bytes`)
+  })
+
+  await check(`a folder of ${bigCount} files lists, scrolls and searches quickly, drawing only what's in view`, async () => {
+    const started = Date.now()
+    await page.goto(link(big.space))
+    await page.getByRole('heading', { name: 'Big folder' }).waitFor({ timeout: 60_000 })
+    await page.getByRole('link', { name: 'file 0.txt' }).waitFor({ timeout: 60_000 })
+    const opened = Date.now() - started
+    const drawn = await page.locator('.rows li').count()
+    expect(drawn < 100, `${drawn} rows drawn`)
+    await page.getByRole('link', { name: 'file 0.txt' }).focus()
+    await page.keyboard.press('End')
+    const last = Array.from({ length: bigCount }, (_, i) => `file ${i}.txt`).sort().at(-1)!
+    await focusOn(page, last)
+    const typed = Date.now()
+    const wanted = String(Math.floor(bigCount * 0.86))
+    await page.locator('#search').fill(wanted)
+    await page.locator('.rows.results').getByRole('link', { name: new RegExp(`file ${wanted}\\.txt`) }).first().waitFor({ timeout: 10_000 })
+    const searched = Date.now() - typed
+    console.log(`  (${bigCount} files: opened in ${opened} ms, searched in ${searched} ms)`)
+    await page.screenshot({ path: join(out, 'big-folder.png') })
   })
 
   await check('an encrypted share opens with its link key, its names decrypted', async () => {
@@ -420,8 +552,33 @@ try {
     await signedIn.getByRole('heading', { name: new RegExp(`${name}$`) }).waitFor({ timeout: 20_000 })
   }
   const home$ = async () => {
-    await signedIn.getByRole('link', { name: 'My drive' }).click()
+    await signedIn.getByRole('link', { name: 'My drive', exact: true }).click()
     await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
+  }
+
+  /** Every kind of preview, in Media: PDF pages drawn (with their text), an image, audio, code
+   * highlighted, Markdown rendered. */
+  const previewsShow = async (p: Page) => {
+    await downloadUrl(p, 'Annual report.pdf')
+    await p.locator('pdf-view .pdf-page canvas').first().waitFor({ timeout: 20_000 })
+    await p.locator('pdf-view .textLayer').first().getByText('Hello PDF, page 1').waitFor({ timeout: 20_000 })
+    expect((await p.locator('pdf-view .pdf-page').count()) === 3, 'three pages')
+    await p.screenshot({ path: join(out, `pdf-${p === signedIn ? 'online' : 'offline'}.png`) })
+    await downloadUrl(p, 'pixel.png')
+    await p.waitForFunction(() => (document.querySelector('.preview img') as HTMLImageElement | null)?.naturalWidth === 4, null, { timeout: 20_000 })
+    await downloadUrl(p, 'tone.wav')
+    await p.waitForFunction(
+      () => {
+        const audio = document.querySelector('.preview audio') as HTMLAudioElement | null
+        return audio !== null && Math.abs(audio.duration - 1) < 0.05
+      },
+      null,
+      { timeout: 20_000 },
+    )
+    await downloadUrl(p, 'app.ts')
+    await p.locator('.preview.source .tok-k', { hasText: 'export' }).first().waitFor({ timeout: 20_000 })
+    await downloadUrl(p, 'plan.md')
+    await p.locator('.markdown').getByRole('heading', { name: 'Plan' }).waitFor({ timeout: 20_000 })
   }
 
   /** Signs in through the PDS's own pages (its password, then authorizing this app), from `at`. */
@@ -492,6 +649,93 @@ try {
     await openFolder('Trip')
     const r = await get(signedIn, await downloadUrl(signedIn, 'map.bin'))
     expect(same(r.bytes, trip.files['map.bin']!), 'map.bin matches')
+    await home$()
+  })
+
+  await check('your drive searches by name from its index, and says where each is', async () => {
+    const found = signedIn.locator('.rows.results')
+    // The index is written once the drive is synced: typed again until it answers.
+    for (let i = 0; i < 20; i++) {
+      await signedIn.locator('#search').fill('')
+      await signedIn.locator('#search').fill('repo')
+      try {
+        await found.getByRole('link', { name: /Annual report\.pdf/ }).waitFor({ timeout: 1_000 })
+        break
+      } catch {
+        // Not indexed yet.
+      }
+    }
+    await found.getByRole('link', { name: /Annual report\.pdf/ }).waitFor({ timeout: 10_000 })
+    expect(await found.getByText('My drive / Media').isVisible(), 'in Media')
+    await addressIs(signedIn, (url) => url.hash === '#/?q=repo', 'changed')
+    await signedIn.screenshot({ path: join(out, 'search-drive.png') })
+    // In a folder, only what's below it, and a way to search everywhere.
+    await signedIn.getByRole('button', { name: 'Clear' }).click()
+    await openFolder('Docs')
+    await signedIn.locator('#search').fill('notes')
+    await signedIn.getByText('Nothing found').waitFor({ timeout: 10_000 })
+    await signedIn.getByRole('link', { name: 'Search all of My drive' }).click()
+    await found.getByRole('link', { name: /notes\.txt/ }).waitFor({ timeout: 10_000 })
+    await addressIs(signedIn, (url) => url.hash === '#/?q=notes', 'changed')
+    await signedIn.getByRole('button', { name: 'Clear' }).click()
+  })
+
+  await check('filters: kind, and shared with you or by you', async () => {
+    const found = signedIn.locator('.rows.results')
+    const names = async (want: (names: string[]) => boolean) => {
+      let seen: string[] = []
+      for (let i = 0; i < 40; i++) {
+        seen = (await found.locator('.title').allTextContents()).sort()
+        if (want(seen)) return seen
+        await signedIn.waitForTimeout(100)
+      }
+      throw new Error(seen.join(', '))
+    }
+    await signedIn.locator('select.filter.kind').selectOption('image')
+    await addressIs(signedIn, (url) => url.hash === '#/?kind=image', 'changed')
+    await names((n) => n.join() === 'pixel.png')
+    await signedIn.locator('select.filter.kind').selectOption('')
+    await signedIn.locator('select.filter.shared').selectOption('with-me')
+    await names((n) => ['From Bob', 'soup.txt', 'From Carol', 'secret.txt'].every((x) => n.includes(x)) && !n.includes('map.bin'))
+    await signedIn.locator('select.filter.shared').selectOption('by-me')
+    await names((n) => n.includes('Trip') && n.includes('map.bin') && !n.includes('soup.txt'))
+    await signedIn.screenshot({ path: join(out, 'filters.png') })
+    await signedIn.getByRole('button', { name: 'Clear' }).click()
+    await signedIn.locator('.rows:not(.results)').waitFor({ timeout: 10_000 })
+  })
+
+  await check('every kind of preview shows: PDF, image, audio, code, Markdown', async () => {
+    await openFolder('Media')
+    await previewsShow(signedIn)
+    await home$()
+  })
+
+  await check("a file's actions are in its menu, from ⋮ or a right click, and the keyboard works it", async () => {
+    await openFolder('Media')
+    const row = signedIn.locator('.rows li', { hasText: 'tone.wav' })
+    await row.locator('a.row').click({ button: 'right' })
+    const menu = signedIn.getByRole('menu', { name: 'Actions for tone.wav' })
+    await menu.waitFor({ timeout: 5_000 })
+    await menu.locator('a[download="tone.wav"]').waitFor({ timeout: 20_000 })
+    const items = await menu.getByRole('menuitem').allTextContents()
+    expect(items.join() === ['Preview', 'Download', 'Keep offline'].join(), `items: ${items.join(', ')}`)
+    // The keyboard is in it: down to Download, then Escape gives it back to the row.
+    await signedIn.waitForFunction(() => document.activeElement?.id === 'menu-item-0', null, { timeout: 5_000 })
+    await signedIn.keyboard.press('ArrowDown')
+    await signedIn.waitForFunction(() => document.activeElement?.id === 'menu-item-1', null, { timeout: 5_000 })
+    await signedIn.keyboard.press('Escape')
+    await menu.waitFor({ state: 'detached', timeout: 5_000 })
+    await focusOn(signedIn, 'tone.wav')
+    // ⋮ on the row; Preview opens it, and the menu goes.
+    await row.getByRole('button', { name: 'Actions for tone.wav' }).click()
+    await menu.getByRole('menuitem', { name: 'Preview' }).click()
+    await menu.waitFor({ state: 'detached', timeout: 5_000 })
+    await signedIn.locator('.preview audio').waitFor({ timeout: 20_000 })
+    // A click outside closes it.
+    await signedIn.locator('#menu-for-file').click()
+    await menu.waitFor({ timeout: 5_000 })
+    await signedIn.mouse.click(5, 5)
+    await menu.waitFor({ state: 'detached', timeout: 5_000 })
     await home$()
   })
 
@@ -568,7 +812,7 @@ try {
     await p.getByRole('heading', { name: new RegExp(`${name}$`) }).waitFor({ timeout: 20_000 })
   }
   const homeIn = async (p: Page) => {
-    await p.getByRole('link', { name: 'My drive' }).click()
+    await p.getByRole('link', { name: 'My drive', exact: true }).click()
     await p.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
   }
 
@@ -593,8 +837,7 @@ try {
 
   await check('Keep offline on a folder fetches its files, and marks them', async () => {
     await openIn(off, 'Trip')
-    await off.getByRole('button', { name: 'Keep offline' }).click()
-    await off.getByRole('button', { name: 'Kept offline' }).waitFor({ timeout: 10_000 })
+    await keepFolder(off)
     // map.bin is two chunks.
     await until('map.bin is cached', async () => (await cachedChunks(off)) === 3, 30_000)
     await off.locator('li', { hasText: 'map.bin' }).getByLabel('Available offline').waitFor({ timeout: 20_000 })
@@ -625,6 +868,25 @@ try {
     await off.getByText(/^Synced /).waitFor({ timeout: 30_000 })
     await deleteNode(pds, alice, home.space, added)
     await syncUntil(off, off.getByRole('link', { name: 'from-cli.txt' }), 'detached')
+  })
+
+  await check('kept offline, every kind of preview shows with the network off, and search works', async () => {
+    await openIn(off, 'Media')
+    await keepFolder(off)
+    await until('Media is fetched', async () => (await off.locator('li .mark.available').count()) === 5, 30_000)
+    // Online once, so pdf.js itself is loaded: reloading offline needs the release cache (#105).
+    await downloadUrl(off, 'Annual report.pdf')
+    await off.locator('pdf-view .pdf-page canvas').first().waitFor({ timeout: 20_000 })
+    await homeIn(off)
+    await offline.setOffline(true)
+    await syncUntil(off, off.getByText(/^Offline/))
+    await openIn(off, 'Media')
+    await previewsShow(off)
+    await off.locator('#search').fill('tone')
+    await off.locator('.rows.results').getByRole('link', { name: /tone\.wav/ }).waitFor({ timeout: 10_000 })
+    await off.getByRole('button', { name: 'Clear' }).click()
+    await offline.setOffline(false)
+    await homeIn(off)
   })
 
   await check('with its servers out of reach, a new tab opens the drive from what this browser keeps', async () => {
@@ -676,6 +938,63 @@ try {
     await until('the cache is emptied', async () => (await cachedChunks(second)) === 0)
   })
   await offline.close()
+
+  // MARK: A large drive (opt-in: `E2E_BIG_HOME=50000`)
+
+  const bigHome = Number(process.env.E2E_BIG_HOME ?? 0)
+  if (bigHome > 0) {
+    await check(`a drive of ${bigHome} files opens, and searches by name as you type`, async () => {
+      const erin = await createAccount(pds, 'erin.test')
+      const words = ['report', 'photo', 'invoice', 'notes', 'draft', 'trip', 'lisbon', 'budget', 'scan', 'music']
+      const folders = Array.from({ length: 50 }, (_, i) => ({
+        id: `3mfolder${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}222`,
+        name: `Folder ${i}`,
+      }))
+      const written = Date.now()
+      await writeShare(pds, erin, {
+        name: 'Erin',
+        encrypted: false,
+        home: true,
+        folders,
+        files: Array.from({ length: bigHome }, (_, i) => ({
+          name: `${words[i % 10]} ${words[(i * 7) % 10]} ${i}.txt`,
+          parent: folders[i % 50]!.id,
+          contents: new TextEncoder().encode('same\n'),
+        })),
+      })
+      console.log(`  (written in ${Date.now() - written} ms)`)
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } })
+      const p = await context.newPage()
+      currentPage = p
+      try {
+        const started = Date.now()
+        await signIn(p, 'erin.test')
+        await p.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 300_000 })
+        await p.getByRole('link', { name: /^Folder 0( |$)/ }).waitFor({ timeout: 300_000 })
+        const opened = Date.now() - started
+        await p.getByText(/^Synced /).waitFor({ timeout: 300_000 })
+        // As it's typed: the first letter (thousands of matches, the best 5,000 asked for), then
+        // more, until one file is left.
+        const found = p.locator('.rows.results')
+        const times: string[] = []
+        for (const [typed, wanted] of [
+          ['i', /invoice/],
+          ['invoice', /invoice/],
+          ['invoice 43', /invoice draft 4322\.txt/],
+          ['invoice 4322', /invoice draft 4322\.txt/],
+        ] as const) {
+          const at = Date.now()
+          await p.locator('#search').fill(typed)
+          await found.getByRole('link', { name: wanted }).first().waitFor({ timeout: 60_000 })
+          times.push(`"${typed}" ${Date.now() - at} ms`)
+        }
+        console.log(`  (${bigHome} files: signed in and open in ${opened} ms; ${times.join(', ')})`)
+        await p.screenshot({ path: join(out, 'big-drive.png') })
+      } finally {
+        await context.close()
+      }
+    })
+  }
 
   // MARK: An encrypted drive
 

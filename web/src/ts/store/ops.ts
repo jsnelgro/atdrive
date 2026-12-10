@@ -161,10 +161,28 @@ export function setPin(sql: Sql, id: string, on: boolean): void {
   else sql.run(`DELETE FROM pins WHERE id = ?`, [id])
 }
 
+/**
+ * Makes the index's names for `space` these: only what changed is written (a drive of 50,000
+ * files is indexed again after every change that comes in, and rewriting it all would hold the
+ * database, and a search, for a second or more).
+ */
 export function indexNames(sql: Sql, space: string, names: readonly Name[]): void {
+  const indexed = new Map<string, { rowid: number; name: string }>()
+  for (const row of sql.all<{ rowid: number; id: string; name: string }>(`SELECT rowid, id, name FROM names WHERE space = ?`, [space])) {
+    // A name indexed twice (it can't be, but the table doesn't prevent it) goes, and comes back once.
+    const twice = indexed.get(row.id)
+    if (twice) sql.run(`DELETE FROM names WHERE rowid = ?`, [twice.rowid])
+    indexed.set(row.id, { rowid: row.rowid, name: row.name })
+  }
   sql.transaction(() => {
-    sql.run(`DELETE FROM names WHERE space = ?`, [space])
-    for (const n of names) sql.run(`INSERT INTO names (id, space, name) VALUES (?, ?, ?)`, [n.id, space, n.name])
+    for (const n of names) {
+      const was = indexed.get(n.id)
+      indexed.delete(n.id)
+      if (was?.name === n.name) continue
+      if (was) sql.run(`DELETE FROM names WHERE rowid = ?`, [was.rowid])
+      sql.run(`INSERT INTO names (id, space, name) VALUES (?, ?, ?)`, [n.id, space, n.name])
+    }
+    for (const gone of indexed.values()) sql.run(`DELETE FROM names WHERE rowid = ?`, [gone.rowid])
   })
 }
 

@@ -24,4 +24,8 @@ suite =
         , test "refuses a time without a zone" <| \_ -> millis "2026-12-08T21:50:03" |> Expect.equal Nothing
         , test "shows the day" <|
             \_ -> Timestamp.parse "2026-12-08T21:50:03Z" |> Maybe.map (Timestamp.formatDay Time.utc) |> Expect.equal (Just "Dec 8, 2026")
+        , test "says how long ago, as people do" <|
+            \_ ->
+                List.map (\seconds -> Timestamp.ago (1000000000 + seconds * 1000) 1000000000) [ -30, 0, 59, 60, 3599, 3600, 86399, 86400, 604799, 604800 ]
+                    |> Expect.equal [ "just now", "just now", "just now", "1m ago", "59m ago", "1h ago", "23h ago", "1d ago", "6d ago", "1w ago" ]
         ]

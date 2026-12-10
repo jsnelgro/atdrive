@@ -30,6 +30,7 @@ type ToWorker
     | SignOut
     | SyncNow { force : Bool }
     | KeepOffline { id : String, on : Bool }
+    | Search { request : Int, query : String, limit : Int }
 
 
 type FromWorker
@@ -46,6 +47,7 @@ type FromWorker
     | HomeChanged { share : ShareView }
     | Syncing SyncState
     | Offline OfflineState
+    | Found { request : Int, ids : List String, indexed : Bool }
 
 
 {-| How the drive's sync stands: whether one is under way, when the drive was last brought up
@@ -113,8 +115,8 @@ type alias Account =
     }
 
 
-{-| A share (or the account's drive) as the page shows it: the tree without chunk lists, and
-the mounts that can't be read, with why.
+{-| A share (or the account's drive) as the page shows it: the tree without chunk lists, the
+mounts that can't be read, with why, and whose each mount is (mount ID → its owner's DID).
 -}
 type alias ShareView =
     { ownerDid : String
@@ -124,6 +126,7 @@ type alias ShareView =
     , isFile : Bool
     , tree : Tree
     , held : Dict.Dict String String
+    , owners : Dict.Dict String String
     }
 
 
@@ -189,6 +192,9 @@ encodeToWorker toWorker =
 
         KeepOffline { id, on } ->
             Encode.object [ ( "type", Encode.string "keepOffline" ), ( "id", Encode.string id ), ( "on", Encode.bool on ) ]
+
+        Search { request, query, limit } ->
+            Encode.object [ ( "type", Encode.string "search" ), ( "request", Encode.int request ), ( "query", Encode.string query ), ( "limit", Encode.int limit ) ]
 
 
 toWorkerDecoder : Decoder ToWorker
@@ -262,6 +268,12 @@ toWorkerDecoder =
                         Decode.map2 (\i o -> KeepOffline { id = i, on = o })
                             (Decode.field "id" Decode.string)
                             (Decode.field "on" Decode.bool)
+
+                    "search" ->
+                        Decode.map3 (\r q l -> Search { request = r, query = q, limit = l })
+                            (Decode.field "request" Decode.int)
+                            (Decode.field "query" Decode.string)
+                            (Decode.field "limit" Decode.int)
 
                     _ ->
                         Decode.fail ("unknown message " ++ t)
@@ -353,6 +365,14 @@ encodeFromWorker fromWorker =
                 , ( "persisted", Encode.bool state.persisted )
                 , ( "fetching", Encode.int state.fetching )
                 , ( "problem", Codec.encodeNullable Encode.string state.problem )
+                ]
+
+        Found { request, ids, indexed } ->
+            Encode.object
+                [ ( "type", Encode.string "found" )
+                , ( "request", Encode.int request )
+                , ( "ids", Encode.list Encode.string ids )
+                , ( "indexed", Encode.bool indexed )
                 ]
 
         PendingShares shares ->
@@ -451,6 +471,12 @@ fromWorkerDecoder =
                         )
                             |> Decode.map Offline
 
+                    "found" ->
+                        Decode.map3 (\r i x -> Found { request = r, ids = i, indexed = x })
+                            (Decode.field "request" Decode.int)
+                            (Decode.field "ids" (Decode.list Decode.string))
+                            (Decode.field "indexed" Decode.bool)
+
                     "pendingShares" ->
                         Decode.field "shares"
                             (Decode.list
@@ -486,13 +512,14 @@ encodeShare share =
                 share.tree.unreadable
           )
         , ( "held", Encode.dict identity Encode.string share.held )
+        , ( "owners", Encode.dict identity Encode.string share.owners )
         ]
 
 
 shareDecoder : Decoder ShareView
 shareDecoder =
     Decode.succeed
-        (\did handle name encrypted isFile nodes unreadable held ->
+        (\did handle name encrypted isFile nodes unreadable held owners ->
             { ownerDid = did
             , ownerHandle = handle
             , name = name
@@ -500,6 +527,7 @@ shareDecoder =
             , isFile = isFile
             , tree = Tree.fromNodes nodes unreadable
             , held = held
+            , owners = owners
             }
         )
         |> Codec.andMap (Decode.field "ownerDid" Decode.string)
@@ -518,6 +546,7 @@ shareDecoder =
                 )
             )
         |> Codec.andMap (Decode.field "held" (Decode.dict Decode.string))
+        |> Codec.andMap (Decode.field "owners" (Decode.dict Decode.string))
 
 
 {-| A node without its chunk list, which only the worker needs.

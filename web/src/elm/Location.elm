@@ -3,6 +3,7 @@ module Location exposing
     , fromUrl, parse, toString, display
     , steps, resolve, Resolved
     , homeUrl, shareUrl
+    , searchParams, homeSearchUrl, shareSearchUrl
     )
 
 {-| Where in a drive or a share the page is, as its address says: the path from the top, by name.
@@ -20,6 +21,11 @@ ID (`/Photos/beach.jpg;3kf2…`), which picks one.
 @docs fromUrl, parse, toString, display
 @docs steps, resolve, Resolved
 @docs homeUrl, shareUrl
+
+What's being searched for is in the fragment too, after the path (`Drive.Search.toParams`):
+`/#/Photos?q=beach&kind=image` in your drive, `…&path=/Photos&q=beach` in a share.
+
+@docs searchParams, homeSearchUrl, shareSearchUrl
 
 -}
 
@@ -52,7 +58,7 @@ fromUrl url =
 
                 Nothing ->
                     if String.startsWith "/" fragment then
-                        parse fragment
+                        parse (beforeQuery fragment)
 
                     else
                         []
@@ -162,28 +168,102 @@ resolve path tree =
 -}
 homeUrl : List Step -> String
 homeUrl path =
-    case path of
-        [] ->
-            "/"
-
-        _ ->
-            "/#" ++ toString path
+    homeSearchUrl path []
 
 
 {-| A share's page at a path: its link (`Link.webUrl`), and `&path=…` after the key.
 -}
 shareUrl : String -> List Step -> String
 shareUrl link path =
-    case path of
+    shareSearchUrl link path []
+
+
+{-| Your drive's page at a path, searching (`?q=…` after the path).
+-}
+homeSearchUrl : List Step -> List ( String, String ) -> String
+homeSearchUrl path params =
+    case ( path, params ) of
+        ( [], [] ) ->
+            "/"
+
+        ( [], _ ) ->
+            "/#/?" ++ encodeParams params
+
+        ( _, [] ) ->
+            "/#" ++ toString path
+
+        _ ->
+            "/#" ++ toString path ++ "?" ++ encodeParams params
+
+
+{-| A share's page at a path, searching (`&q=…` after the path).
+-}
+shareSearchUrl : String -> List Step -> List ( String, String ) -> String
+shareSearchUrl link path params =
+    (case path of
         [] ->
             link
 
         _ ->
             link ++ "&path=" ++ toString path
+    )
+        ++ String.concat (List.map (\p -> "&" ++ encodeParams [ p ]) params)
+
+
+{-| What the address says is searched for (`Drive.Search.fromParams` reads it): in a share's,
+the fragment's parameters other than the link's and the path; in your drive's, those after `?`.
+-}
+searchParams : Url -> List ( String, String )
+searchParams url =
+    case url.fragment of
+        Nothing ->
+            []
+
+        Just fragment ->
+            case Link.fromUrl url of
+                Just _ ->
+                    decodeParams fragment |> List.filter (\( k, _ ) -> not (List.member k [ "at", "key", "path" ]))
+
+                Nothing ->
+                    case String.indices "?" fragment of
+                        i :: _ ->
+                            decodeParams (String.dropLeft (i + 1) fragment)
+
+                        [] ->
+                            []
 
 
 
 -- HELPERS
+
+
+beforeQuery : String -> String
+beforeQuery fragment =
+    case String.indices "?" fragment of
+        i :: _ ->
+            String.left i fragment
+
+        [] ->
+            fragment
+
+
+encodeParams : List ( String, String ) -> String
+encodeParams =
+    List.map (\( k, v ) -> Url.percentEncode k ++ "=" ++ Url.percentEncode v) >> String.join "&"
+
+
+decodeParams : String -> List ( String, String )
+decodeParams text =
+    String.split "&" text
+        |> List.filterMap
+            (\pair ->
+                case String.indices "=" pair of
+                    i :: _ ->
+                        Just ( decode (String.left i pair), decode (String.dropLeft (i + 1) pair) )
+
+                    [] ->
+                        Nothing
+            )
 
 
 decode : String -> String

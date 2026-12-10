@@ -1,4 +1,6 @@
 import { execSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { defineConfig, type Plugin } from 'vite'
 import elm from 'vite-plugin-elm'
 import { clientMetadata } from './src/ts/oauthMetadata.ts'
@@ -34,8 +36,34 @@ function oauthClient(): Plugin {
   }
 }
 
+/**
+ * pdf.js's decoders for the image formats scans use (JPEG 2000, JBIG2), at `/pdfjs/`, where
+ * `<pdf-view>` tells pdf.js to look (src/ts/elements/pdfView.ts). Only these two: its fonts and
+ * CMaps would add 2.5 MB to every release, which the service worker keeps (system fonts stand
+ * in for the standard ones).
+ */
+function pdfJsDecoders(): Plugin {
+  const files = ['openjpeg.wasm', 'jbig2.wasm']
+  const require = createRequire(import.meta.url)
+  const path = (file: string) => require.resolve(`pdfjs-dist/wasm/${file}`)
+  return {
+    name: 'atdrive-pdfjs-decoders',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const file = req.url?.match(/^\/pdfjs\/([\w.]+)$/)?.[1]
+        if (!file || !files.includes(file)) return next()
+        res.setHeader('content-type', 'application/wasm')
+        res.end(readFileSync(path(file)))
+      })
+    },
+    generateBundle() {
+      for (const file of files) this.emitFile({ type: 'asset', fileName: `pdfjs/${file}`, source: readFileSync(path(file)) })
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [elm(), oauthClient()],
+  plugins: [elm(), oauthClient(), pdfJsDecoders()],
   define: {
     __ATDRIVE_BUILT__: JSON.stringify(new Date().toISOString()),
     __ATDRIVE_COMMIT__: JSON.stringify(commit()),

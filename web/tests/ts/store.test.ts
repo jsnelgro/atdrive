@@ -113,11 +113,63 @@ describe('searching names', () => {
     expect(ops.search(sql, ')(', 10)).toEqual([])
   })
 
+  it('searches 50,000 names as you type', () => {
+    const words = ['report', 'photo', 'invoice', 'notes', 'draft', 'trip', 'lisbon', 'budget', 'scan', 'music']
+    const names = Array.from({ length: 50_000 }, (_, i) => ({
+      id: `n${i}`,
+      name: `${words[i % 10]} ${words[(i * 7) % 10]} ${i}.${i % 3 ? 'pdf' : 'jpg'}`,
+    }))
+    ops.indexNames(sql, 's1', names)
+    // Each keystroke of "invoice 12", as the page asks.
+    const typed = 'invoice 12'
+    let slowest = 0
+    for (let n = 1; n <= typed.length; n++) {
+      const started = performance.now()
+      const found = ops.search(sql, typed.slice(0, n), 5000)
+      slowest = Math.max(slowest, performance.now() - started)
+      expect(found.length).toBeGreaterThan(0)
+    }
+    expect(ops.search(sql, 'invoice 12', 5000)).toContain('n12')
+    expect(ops.search(sql, 'invoice 12', 5000).every((id) => names[Number(id.slice(1))]!.name.includes(' 12'))).toBe(true)
+    // Comfortably within a keystroke, even on a slow machine.
+    expect(slowest).toBeLessThan(250)
+    // Indexed again with one name changed: quick, as after each sync.
+    const again = performance.now()
+    ops.indexNames(sql, 's1', names.map((n) => (n.id === 'n7' ? { ...n, name: 'renamed' } : n)))
+    expect(performance.now() - again).toBeLessThan(1000)
+    expect(ops.search(sql, 'renamed', 10)).toEqual(['n7'])
+  })
+
   it('replaces a space’s names when indexed again', () => {
     ops.indexNames(sql, 's1', [{ id: 'a', name: 'old' }])
     ops.indexNames(sql, 's1', [{ id: 'a', name: 'new' }])
     expect(ops.search(sql, 'old', 10)).toEqual([])
     expect(ops.search(sql, 'new', 10)).toEqual(['a'])
+  })
+
+  it('writes only what changed when indexed again, and leaves other spaces be', () => {
+    ops.indexNames(sql, 's1', [
+      { id: 'a', name: 'alpha' },
+      { id: 'b', name: 'beta' },
+      { id: 'c', name: 'gamma' },
+    ])
+    ops.indexNames(sql, 's2', [{ id: 'x/a', name: 'alpha two' }])
+    const rowids = () => new Map(sql.all<{ rowid: number; id: string }>('SELECT rowid, id FROM names').map((r) => [r.id, r.rowid]))
+    const before = rowids()
+    ops.indexNames(sql, 's1', [
+      { id: 'a', name: 'alpha' },
+      { id: 'b', name: 'bravo' },
+      { id: 'd', name: 'delta' },
+    ])
+    const after = rowids()
+    expect(after.get('a')).toBe(before.get('a'))
+    expect(after.get('x/a')).toBe(before.get('x/a'))
+    expect(after.has('c')).toBe(false)
+    expect(ops.search(sql, 'beta', 10)).toEqual([])
+    expect(ops.search(sql, 'bravo', 10)).toEqual(['b'])
+    expect(ops.search(sql, 'delta', 10)).toEqual(['d'])
+    expect(ops.search(sql, 'alpha', 10).sort()).toEqual(['a', 'x/a'])
+    expect(sql.all<{ n: number }>('SELECT COUNT(*) AS n FROM names')[0]!.n).toBe(4)
   })
 })
 

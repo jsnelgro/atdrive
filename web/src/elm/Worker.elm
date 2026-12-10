@@ -23,6 +23,7 @@ import Drive.Download as Download
 import Drive.Home as Home exposing (Home)
 import Drive.Inbox as Inbox
 import Drive.Offline as Offline
+import Drive.Search as Search
 import Drive.Share as Share exposing (Share)
 import Drive.Sync as Sync
 import Drive.Tree as Tree
@@ -196,6 +197,7 @@ type Msg
     | Pinned String (ConcurrentTask.Response Never ())
     | OfflineRefreshed String (ConcurrentTask.Response Never Refreshed)
     | Fetched String String (ConcurrentTask.Response Never ( Maybe Sync.Target, Result Cache.Error () ))
+    | Searched Int Int String (ConcurrentTask.Response Store.Error (List String))
     | Done (ConcurrentTask.Response Never ())
     | OnProgress ( ConcurrentTask.Pool Msg, Cmd Msg )
 
@@ -266,6 +268,7 @@ update msg model =
                                     , isFile = share.isFile
                                     , tree = share.tree
                                     , held = Dict.empty
+                                    , owners = Dict.empty
                                     }
                                 }
                             )
@@ -474,6 +477,14 @@ update msg model =
         Fetched did _ _ ->
             forDrive did model <| \drive -> fetchNext ( { drive | fetching = False }, model )
 
+        Searched request limit query response ->
+            case response of
+                ConcurrentTask.Success ((_ :: _) as ids) ->
+                    ( model, reply (Found { request = request, ids = ids, indexed = True }) )
+
+                _ ->
+                    ( model, searchHere request limit query model )
+
         Done _ ->
             ( model, Cmd.none )
 
@@ -601,6 +612,20 @@ fromThePage toWorker model =
 
                 Nothing ->
                     ( model, Cmd.none )
+
+        Search { request, query, limit } ->
+            -- From the full-text index where there is one (the drive's names, kept by the tab
+            -- that syncs); otherwise, or if it has nothing (not indexed yet), from the tree here.
+            case model.drive |> Maybe.andThen (\d -> homeOf d |> Maybe.map (Tuple.pair d)) of
+                Just ( drive, _ ) ->
+                    if drive.stored then
+                        attempt (Searched request limit query) (Store.search { query = query, limit = limit }) model
+
+                    else
+                        ( model, searchHere request limit query model )
+
+                Nothing ->
+                    ( model, reply (Found { request = request, ids = [], indexed = False }) )
 
         PrepareFile { request, file, from } ->
             let
@@ -924,6 +949,7 @@ homeView home =
     , isFile = False
     , tree = home.tree
     , held = home.held
+    , owners = Dict.map (\_ source -> source.repo) home.mounts
     }
 
 
@@ -981,6 +1007,22 @@ indexNames home model =
 
         Nothing ->
             ( model, Cmd.none )
+
+
+{-| Searches the drive's tree here, as the index would (`Drive.Search.byName`).
+-}
+searchHere : Int -> Int -> String -> Model -> Cmd Msg
+searchHere request limit query model =
+    let
+        ids =
+            case model.drive |> Maybe.andThen homeOf of
+                Just home ->
+                    Search.byName query (Dict.values home.tree.nodes) |> List.take limit
+
+                Nothing ->
+                    []
+    in
+    reply (Found { request = request, ids = ids, indexed = False })
 
 
 
