@@ -20,6 +20,14 @@ npm run format     # elm-format
 `../scripts/test-web.sh` runs what CI runs (`--e2e` adds the end-to-end run). Open a link with
 `/open#at=<share address, percent-encoded>[&key=<link key>]`, or paste one on the start page.
 
+**Where you are is in the address** (`src/elm/Location.elm`), so Back and Forward work and a copied
+address opens the same folder or file: `/#/Photos/beach.jpg` in your drive,
+`/open#at=…&key=…&path=/Photos/beach.jpg` in a share. The path is by name, each name
+percent-encoded, and always in the fragment, like the link key: names are private too, and a
+fragment never reaches a server. A name two items in one folder share is followed by `;<ID>`.
+Folders and files are links (`<a href>`), so they open in a new tab and copy like any link;
+signing in comes back to the address you started from.
+
 **Signing in** uses atproto OAuth, from the worker (`src/ts/services/auth.ts`; the client's
 metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, which needs nothing
 published (and the page moves itself to 127.0.0.1, where sign-in sends you back). On a real host,
@@ -54,7 +62,7 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
     can't be read; `Drive/Device.elm` and `Drive/Keys.elm` when it's encrypted), finds shares waiting for you (`Drive/Inbox.elm`), reads records
     as the format says (`Drive/Records.elm`, `Drive/Readable.elm` for FORMAT.md's table), builds
     the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`).
-  - `Main.elm`, the page.
+  - `Main.elm`, the page; `Location.elm`, where in a drive or share its address says.
   - `Protocol.elm` — what the two say to each other; both import it, so they can't disagree.
 - `src/ts/services/` — the side effects, each a narrow service that returns results and never
   decides: `auth.ts` (OAuth sign-in and out: the session and its DPoP key in IndexedDB, the key

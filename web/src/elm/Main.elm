@@ -16,6 +16,7 @@ import Html.Events exposing (onClick, onInput, onSubmit)
 import Http
 import Json.Decode as Decode
 import Link
+import Location
 import MarkdownView
 import Mime
 import Protocol exposing (Account, FromWorker(..), Pending, ShareView, Source(..), ToWorker(..), Unlocking(..))
@@ -109,12 +110,17 @@ emptyForm =
     { input = "", problem = Nothing, handle = "", signInProblem = Nothing, signingIn = False }
 
 
+{-| A share or your drive, open. `link`: a share's own address (`Link.webUrl`, without a path).
+`folder` and `selected` are where the page's address says (`Location`); `notFound`, the path it
+gave, if it went further than what's there.
+-}
 type alias Viewer =
     { source : Source
     , link : String
     , share : ShareView
     , folder : Maybe String
     , selected : Maybe String
+    , notFound : Maybe String
     , files : Dict String FileState
     , requests : Dict Int String
     , markdown : Dict String (Result String String)
@@ -136,9 +142,6 @@ type Msg
     | SubmittedSignIn
     | SignOutClicked
     | FromWorker Decode.Value
-    | OpenFolder (Maybe String)
-    | Select Node
-    | CloseFile
     | GotZone Time.Zone
     | SortBy Sort.Key
     | RenderMarkdown Bool
@@ -196,7 +199,9 @@ init flags url key =
 
 
 {-| What an address shows: a link opens its share; the start page is your drive, or signing in;
-`/oauth/callback` finishes signing in.
+`/oauth/callback` finishes signing in. Where in the share or the drive is in the fragment too
+(`Location`): moving around is going to an address, so Back and Forward, and a copied address,
+go where the page was.
 -}
 route : Url -> Model -> ( Model, Cmd Msg )
 route url modelBefore =
@@ -205,15 +210,15 @@ route url modelBefore =
             { modelBefore | url = url }
     in
     case Link.fromUrl url of
-        Just _ ->
+        Just link ->
             let
                 text =
-                    Url.toString url
+                    Link.webUrl model.origin link
             in
             case model.page of
                 Viewing viewer ->
                     if viewer.link == text then
-                        ( model, Cmd.none )
+                        goTo viewer model
 
                     else
                         open text model
@@ -277,7 +282,7 @@ route url modelBefore =
 
                     ( In _, Viewing viewer ) ->
                         if viewer.source == FromHome then
-                            ( model, Cmd.none )
+                            goTo viewer model
 
                         else
                             openHome model
@@ -291,6 +296,90 @@ route url modelBefore =
 
                     ( In _, _ ) ->
                         openHome model
+
+
+{-| Shows where the page's address says, in what's open.
+-}
+goTo : Viewer -> Model -> ( Model, Cmd Msg )
+goTo viewer model =
+    Tuple.mapFirst (\v -> { model | page = Viewing v }) (locate model.url viewer)
+
+
+locate : Url -> Viewer -> ( Viewer, Cmd Msg )
+locate url viewer =
+    let
+        tree =
+            viewer.share.tree
+    in
+    case ( viewer.share.isFile, Tree.children Nothing tree ) of
+        ( True, [ file ] ) ->
+            -- A shared file is shown as the file.
+            select file.id viewer
+
+        _ ->
+            let
+                wanted =
+                    Location.fromUrl url
+
+                resolved =
+                    Location.resolve wanted tree
+
+                located =
+                    { viewer
+                        | notFound =
+                            if resolved.found then
+                                Nothing
+
+                            else
+                                Just (Location.display wanted)
+                    }
+            in
+            case resolved.node of
+                Just node ->
+                    if node.kind == File then
+                        select node.id { located | folder = Tree.ancestors node.id tree |> List.reverse |> List.head |> Maybe.map .id }
+
+                    else
+                        ( { located | folder = Just node.id, selected = Nothing }, Cmd.none )
+
+                Nothing ->
+                    ( { located | folder = Nothing, selected = Nothing }, Cmd.none )
+
+
+{-| The page's address for a node in what's open (`Nothing`: the top).
+-}
+addressOf : Viewer -> Maybe String -> String
+addressOf viewer node =
+    let
+        trail =
+            node |> Maybe.map (\id -> Location.steps id viewer.share.tree) |> Maybe.withDefault []
+    in
+    case viewer.source of
+        FromLink ->
+            Location.shareUrl viewer.link trail
+
+        FromHome ->
+            Location.homeUrl trail
+
+
+{-| An address from its path on (what signing in comes back to).
+-}
+fromPath : Url -> String
+fromPath url =
+    url.path
+        ++ (Maybe.map ((++) "?") url.query |> Maybe.withDefault "")
+        ++ (Maybe.map ((++) "#") url.fragment |> Maybe.withDefault "")
+
+
+{-| A page of this site to go back to: a path on this origin, and not signing in again.
+-}
+ownPage : String -> Maybe String
+ownPage address =
+    if String.startsWith "/" address && not (String.startsWith "//" address) && not (String.contains "\\" address) && not (String.startsWith "/oauth/" address) then
+        Just address
+
+    else
+        Nothing
 
 
 orElse : Maybe a -> Maybe a -> Maybe a
@@ -333,6 +422,10 @@ update msg model =
             if String.startsWith "/file/" url.path then
                 ( model, Nav.load (Url.toString url) )
 
+            else if url == model.url then
+                -- Already here: not another step in the history.
+                ( model, Cmd.none )
+
             else
                 ( model, Nav.pushUrl model.key (Url.toString url) )
 
@@ -350,8 +443,14 @@ update msg model =
                 (\form ->
                     case Link.parse form.input of
                         Just link ->
-                            -- Through the address bar, so the page's address is the share's.
-                            ( form, Nav.pushUrl model.key (Link.webUrl model.origin link) )
+                            -- Through the address bar, so the page's address is the share's (where
+                            -- in it, too, for one of this client's own addresses).
+                            ( form
+                            , Nav.pushUrl model.key
+                                (Location.shareUrl (Link.webUrl model.origin link)
+                                    (Url.fromString (String.trim form.input) |> Maybe.map Location.fromUrl |> Maybe.withDefault [])
+                                )
+                            )
 
                         Nothing ->
                             ( { form | problem = Just "That isn't a link to a share." }, Cmd.none )
@@ -368,7 +467,10 @@ update msg model =
                         ( form, Cmd.none )
 
                     else
-                        ( { form | signingIn = True, signInProblem = Nothing }, send (SignIn { input = form.handle }) )
+                        -- Back here once signed in: a pasted address into your drive still goes there.
+                        ( { form | signingIn = True, signInProblem = Nothing }
+                        , send (SignIn { input = form.handle, returnTo = fromPath model.url })
+                        )
                 )
                 model
 
@@ -382,20 +484,6 @@ update msg model =
 
                 Err _ ->
                     ( model, Cmd.none )
-
-        OpenFolder folder ->
-            mapViewer (\v -> ( { v | folder = folder, selected = Nothing }, Cmd.none )) model
-
-        Select node ->
-            case node.kind of
-                File ->
-                    mapViewer (select node.id) model
-
-                _ ->
-                    mapViewer (\v -> ( { v | folder = Just node.id, selected = Nothing }, Cmd.none )) model
-
-        CloseFile ->
-            mapViewer (\v -> ( { v | selected = Nothing }, Cmd.none )) model
 
         GotZone zone ->
             ( { model | zone = zone }, Cmd.none )
@@ -553,18 +641,13 @@ fromTheWorker fromWorkerMessage model =
                         , share = share
                         , folder = Nothing
                         , selected = Nothing
+                        , notFound = Nothing
                         , files = Dict.empty
                         , requests = Dict.empty
                         , markdown = Dict.empty
                         }
                 in
-                -- A shared file is shown as the file.
-                case ( share.isFile, Tree.children Nothing share.tree ) of
-                    ( True, [ file ] ) ->
-                        Tuple.mapFirst (\v -> { model | page = Viewing v }) (select file.id viewer)
-
-                    _ ->
-                        ( { model | page = Viewing viewer }, Cmd.none )
+                goTo viewer model
 
         ( ShareFailed { request, title, detail }, Opening opening ) ->
             if request /= opening.request then
@@ -573,13 +656,13 @@ fromTheWorker fromWorkerMessage model =
             else
                 ( { model | page = Failed { title = title, detail = detail } }, Cmd.none )
 
-        ( SignedIn account, _ ) ->
+        ( SignedIn { account, returnTo }, _ ) ->
             let
                 signedIn =
                     { model | account = In account }
             in
             if model.url.path == "/oauth/callback" then
-                ( signedIn, Nav.replaceUrl model.key "/" )
+                ( signedIn, Nav.replaceUrl model.key (returnTo |> Maybe.andThen ownPage |> Maybe.withDefault "/") )
 
             else
                 route model.url signedIn
@@ -650,7 +733,22 @@ view model =
     { title =
         case model.page of
             Viewing viewer ->
-                viewer.share.name ++ " · ATDrive"
+                -- Where you are, then the share: what the history lists.
+                (orElse viewer.folder viewer.selected
+                    |> Maybe.andThen (\id -> Tree.get id viewer.share.tree)
+                    |> Maybe.andThen
+                        (\node ->
+                            if viewer.share.isFile then
+                                Nothing
+
+                            else
+                                Just node
+                        )
+                    |> Maybe.map (\node -> node.name ++ " · ")
+                    |> Maybe.withDefault ""
+                )
+                    ++ viewer.share.name
+                    ++ " · ATDrive"
 
             _ ->
                 "ATDrive"
@@ -891,6 +989,13 @@ viewShare model viewer =
               else
                 text ""
             ]
+        , case viewer.notFound of
+            Just missing ->
+                p [ class "problem note", Attr.attribute "role" "alert" ]
+                    [ text (missing ++ " isn't here (moved, renamed or deleted?): this is as far as it goes.") ]
+
+            Nothing ->
+                text ""
         , if viewer.source == FromHome && viewer.folder == Nothing && not (List.isEmpty model.pending) then
             pendingShares model
 
@@ -1026,7 +1131,7 @@ path viewer =
                         span [ class "crumb", Attr.attribute "aria-current" "page" ] [ text name ]
 
                     else
-                        span [ class "crumb" ] [ button [ class "link", onClick (OpenFolder folder) ] [ text name ] ]
+                        span [ class "crumb" ] [ a [ href (addressOf viewer folder) ] [ text name ] ]
                 )
                 crumbs
             )
@@ -1129,7 +1234,7 @@ row model viewer node =
                 ]
             )
         ]
-        [ button [ class "row", onClick (Select node) ]
+        [ a [ class "row", href (addressOf viewer (Just node.id)) ]
             [ span [ class ("icon " ++ iconClass node) ] []
             , span [ class "name" ] [ text node.name ]
             , span [ class "size muted" ]
@@ -1207,7 +1312,7 @@ fileView model viewer node =
                 text ""
 
               else
-                button [ class "link close", onClick CloseFile, Attr.attribute "aria-label" "Close" ] [ text "×" ]
+                a [ class "close", href (addressOf viewer viewer.folder), Attr.attribute "aria-label" "Close" ] [ text "×" ]
             ]
         , p [ class "muted" ]
             [ text

@@ -25,7 +25,7 @@ type ToWorker
     | UnlockHome { request : Int, how : Unlocking }
     | PrepareFile { request : Int, file : String, from : Source }
     | Restore
-    | SignIn { input : String }
+    | SignIn { input : String, returnTo : String }
     | CompleteSignIn { params : String }
     | SignOut
 
@@ -35,7 +35,7 @@ type FromWorker
     | ShareFailed { request : Int, title : String, detail : String }
     | FileReady { request : Int, file : String, url : String, downloadUrl : String }
     | FileFailed { request : Int, file : String, message : String }
-    | SignedIn Account
+    | SignedIn { account : Account, returnTo : Maybe String }
     | SignedOut
     | GoSignIn { url : String }
     | SignInFailed { message : String }
@@ -142,8 +142,8 @@ encodeToWorker toWorker =
         Restore ->
             Encode.object [ ( "type", Encode.string "restore" ) ]
 
-        SignIn { input } ->
-            Encode.object [ ( "type", Encode.string "signIn" ), ( "input", Encode.string input ) ]
+        SignIn { input, returnTo } ->
+            Encode.object [ ( "type", Encode.string "signIn" ), ( "input", Encode.string input ), ( "returnTo", Encode.string returnTo ) ]
 
         CompleteSignIn { params } ->
             Encode.object [ ( "type", Encode.string "completeSignIn" ), ( "params", Encode.string params ) ]
@@ -206,7 +206,9 @@ toWorkerDecoder =
                         Decode.succeed Restore
 
                     "signIn" ->
-                        Decode.map (\i -> SignIn { input = i }) (Decode.field "input" Decode.string)
+                        Decode.map2 (\i r -> SignIn { input = i, returnTo = r })
+                            (Decode.field "input" Decode.string)
+                            (Decode.field "returnTo" Decode.string)
 
                     "completeSignIn" ->
                         Decode.map (\pr -> CompleteSignIn { params = pr }) (Decode.field "params" Decode.string)
@@ -258,11 +260,12 @@ encodeFromWorker fromWorker =
                 , ( "message", Encode.string message )
                 ]
 
-        SignedIn account ->
+        SignedIn { account, returnTo } ->
             Encode.object
                 [ ( "type", Encode.string "signedIn" )
                 , ( "did", Encode.string account.did )
                 , ( "handle", Codec.encodeNullable Encode.string account.handle )
+                , ( "returnTo", Codec.encodeNullable Encode.string returnTo )
                 ]
 
         SignedOut ->
@@ -333,10 +336,12 @@ fromWorkerDecoder =
                             (Decode.field "message" Decode.string)
 
                     "signedIn" ->
-                        Decode.map2 Account
-                            (Decode.field "did" Decode.string)
-                            (Codec.optionalField "handle" Decode.string)
-                            |> Decode.map SignedIn
+                        Decode.map2 (\account returnTo -> SignedIn { account = account, returnTo = returnTo })
+                            (Decode.map2 Account
+                                (Decode.field "did" Decode.string)
+                                (Codec.optionalField "handle" Decode.string)
+                            )
+                            (Codec.optionalField "returnTo" Decode.string)
 
                     "signedOut" ->
                         Decode.succeed SignedOut

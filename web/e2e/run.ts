@@ -206,7 +206,7 @@ try {
     )
   const same = (a: number[], b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i])
   const downloadUrl = async (p: Page, name: string) => {
-    await p.getByRole('button', { name }).click()
+    await p.getByRole('link', { name }).click()
     // This file's link: the previous file's may still be on screen until Elm renders again.
     const a = p.locator(`a[download="${name}"]`)
     await a.waitFor({ timeout: 20_000 })
@@ -226,7 +226,7 @@ try {
   })
 
   await check('its folders open, and a file downloads byte for byte', async () => {
-    await page.getByRole('button', { name: 'Trip' }).click()
+    await page.getByRole('link', { name: 'Trip' }).click()
     const url = await downloadUrl(page, 'notes.txt')
     const r = await get(page, url)
     expect(r.status === 200, `status ${r.status}`)
@@ -270,8 +270,40 @@ try {
     await page.emulateMedia({ colorScheme: null })
   })
 
+  await check('where you are is in the address, and Back and Forward go there', async () => {
+    const path = (url: URL) => url.hash.match(/&path=([^&]*)/)?.[1]
+    // Opened before: Trip, then notes.txt in it.
+    expect(path(new URL(page.url())) === '/Trip/notes.txt', `the address has the file (${page.url()})`)
+    expect(new URL(page.url()).hash.includes('at='), 'and still the share')
+    await page.goBack()
+    await page.waitForURL((url) => path(url) === '/Trip', { timeout: 10_000 })
+    await page.locator('iframe[title="notes.txt"]').waitFor({ state: 'detached', timeout: 10_000 })
+    await page.goBack()
+    await page.waitForURL((url) => path(url) === undefined, { timeout: 10_000 })
+    await page.getByRole('link', { name: 'Trip' }).waitFor({ timeout: 10_000 })
+    await page.goForward()
+    await page.goForward()
+    await page.waitForURL((url) => path(url) === '/Trip/notes.txt', { timeout: 10_000 })
+    await page.frameLocator('iframe[title="notes.txt"]').getByText('Packing list').waitFor({ timeout: 10_000 })
+    expect((await page.title()).startsWith('notes.txt · Holiday photos'), `the title says where (${await page.title()})`)
+  })
+
+  await check('a copied address opens where it was, in a new tab', async () => {
+    const copy = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+    try {
+      await copy.goto(page.url())
+      await copy.frameLocator('iframe[title="notes.txt"]').getByText('Packing list').waitFor({ timeout: 20_000 })
+      expect(await copy.getByRole('link', { name: 'Holiday photos' }).isVisible(), 'in Trip, under the share')
+      await copy.goto(`${link(plain.space)}&path=/Trip/gone.txt`)
+      await copy.getByRole('alert').filter({ hasText: "/Trip/gone.txt isn't here" }).waitFor({ timeout: 20_000 })
+      expect(await copy.getByRole('link', { name: 'notes.txt' }).isVisible(), 'as far as it goes: Trip')
+    } finally {
+      await copy.close()
+    }
+  })
+
   await check('a file of several chunks downloads whole, and in ranges', async () => {
-    await page.getByRole('button', { name: 'Holiday photos' }).click()
+    await page.getByRole('link', { name: 'Holiday photos' }).click()
     const url = await downloadUrl(page, 'big.bin')
     const whole = await get(page, url)
     expect(whole.status === 200 && same(whole.bytes, plain.files['big.bin']!), 'the whole file matches')
@@ -381,17 +413,17 @@ try {
   currentPage = signedIn
   signedIn.on('pageerror', (e) => console.log('  page error:', e.message))
   const openFolder = async (name: string) => {
-    await signedIn.getByRole('button', { name: new RegExp(`^${name}( |$)`) }).click()
+    await signedIn.getByRole('link', { name: new RegExp(`^${name}( |$)`) }).click()
     await signedIn.getByRole('heading', { name: new RegExp(`${name}$`) }).waitFor({ timeout: 20_000 })
   }
   const home$ = async () => {
-    await signedIn.getByRole('button', { name: 'My drive' }).click()
+    await signedIn.getByRole('link', { name: 'My drive' }).click()
     await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
   }
 
-  /** Signs in through the PDS's own pages (its password, then authorizing this app). */
-  const signIn = async (p: Page, handle: string) => {
-    await p.goto(`${origin}/`)
+  /** Signs in through the PDS's own pages (its password, then authorizing this app), from `at`. */
+  const signIn = async (p: Page, handle: string, at = '/') => {
+    await p.goto(`${origin}${at}`)
     await p.getByLabel('Handle').fill(handle)
     await p.getByRole('button', { name: 'Sign in' }).click()
     await p.locator('input[name=password]').waitFor({ timeout: 20_000 })
@@ -403,11 +435,14 @@ try {
     await p.getByRole('button', { name: 'Authorize' }).click()
   }
 
-  await check('signing in goes through the PDS and lands on your drive', async () => {
-    await signIn(signedIn, 'alice.test')
-    await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+  await check('signing in goes through the PDS and lands on your drive, where its address said', async () => {
+    await signIn(signedIn, 'alice.test', '/#/Docs')
+    await signedIn.getByRole('heading', { name: /^My drive.*Docs$/ }).waitFor({ timeout: 30_000 })
     expect(await signedIn.getByText('@alice.test').isVisible(), 'the account is shown')
-    expect(new URL(signedIn.url()).pathname === '/', `back at / (${signedIn.url()})`)
+    const at = new URL(signedIn.url())
+    expect(at.pathname === '/' && at.hash === '#/Docs', `back at /#/Docs (${signedIn.url()})`)
+    await home$()
+    await signedIn.waitForURL((url) => url.pathname === '/' && url.hash === '', { timeout: 10_000 })
     await signedIn.screenshot({ path: join(out, 'my-drive.png') })
   })
 
@@ -464,9 +499,12 @@ try {
     await home$()
   })
 
-  await check('a reload stays signed in', async () => {
+  await check('a reload stays signed in, and where it was', async () => {
+    await openFolder('Docs')
+    await signedIn.waitForURL((url) => url.hash === '#/Docs', { timeout: 10_000 })
     await signedIn.reload()
-    await signedIn.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
+    await signedIn.getByRole('heading', { name: /^My drive.*Docs$/ }).waitFor({ timeout: 30_000 })
+    await home$()
   })
 
   await check('signing out forgets the session and everything with it', async () => {
@@ -543,7 +581,7 @@ try {
   })
 
   await check('its own encrypted share, mounted with its keys, decrypts', async () => {
-    await daves.getByRole('button', { name: /^Plans( |$)/ }).click()
+    await daves.getByRole('link', { name: /^Plans( |$)/ }).click()
     await daves.getByRole('heading', { name: /Plans$/ }).waitFor({ timeout: 20_000 })
     const r = await get(daves, await downloadUrl(daves, 'garden.txt'))
     expect(same(r.bytes, plans.files['garden.txt']!), 'garden.txt decrypts')

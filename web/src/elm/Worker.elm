@@ -59,6 +59,7 @@ type Msg
     | Prepared { request : Int, file : String } (ConcurrentTask.Response Never Files.RegisterResult)
     | Account (ConcurrentTask.Response Auth.Error (Maybe Protocol.Account))
     | SignInStarted (ConcurrentTask.Response Auth.Error String)
+    | SignInCompleted (ConcurrentTask.Response Auth.Error ( Maybe Protocol.Account, Maybe String ))
     | SignOutDone (ConcurrentTask.Response Never ())
     | PendingFound (ConcurrentTask.Response Never (List Inbox.Pending))
     | OnProgress ( ConcurrentTask.Pool Msg, Cmd Msg )
@@ -196,9 +197,23 @@ update msg model =
         Account response ->
             case response of
                 ConcurrentTask.Success (Just account) ->
-                    ( { model | account = Just account.did }, reply (SignedIn account) )
+                    ( { model | account = Just account.did }, reply (SignedIn { account = account, returnTo = Nothing }) )
 
                 ConcurrentTask.Success Nothing ->
+                    ( { model | account = Nothing, home = Nothing }, reply SignedOut )
+
+                ConcurrentTask.Error error ->
+                    ( model, reply (SignInFailed { message = authMessage error }) )
+
+                ConcurrentTask.UnexpectedError error ->
+                    ( model, reply (SignInFailed { message = unexpected error }) )
+
+        SignInCompleted response ->
+            case response of
+                ConcurrentTask.Success ( Just account, returnTo ) ->
+                    ( { model | account = Just account.did }, reply (SignedIn { account = account, returnTo = returnTo }) )
+
+                ConcurrentTask.Success ( Nothing, _ ) ->
                     ( { model | account = Nothing, home = Nothing }, reply SignedOut )
 
                 ConcurrentTask.Error error ->
@@ -293,11 +308,20 @@ fromThePage toWorker model =
         Restore ->
             attempt Account (Auth.restore {} |> withHandle) model
 
-        SignIn { input } ->
-            attempt SignInStarted (Auth.signIn { input = input } |> ConcurrentTask.map .url) model
+        SignIn { input, returnTo } ->
+            attempt SignInStarted (Auth.signIn { input = input, returnTo = returnTo } |> ConcurrentTask.map .url) model
 
         CompleteSignIn { params } ->
-            attempt Account (Auth.callback { params = params } |> ConcurrentTask.map Just |> withHandle) model
+            attempt SignInCompleted
+                (Auth.callback { params = params }
+                    |> ConcurrentTask.andThen
+                        (\done ->
+                            ConcurrentTask.succeed (Just done.account)
+                                |> withHandle
+                                |> ConcurrentTask.map (\account -> ( account, done.returnTo ))
+                        )
+                )
+                model
 
         SignOut ->
             attempt SignOutDone (Auth.signOut {}) model
