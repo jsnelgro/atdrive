@@ -53,6 +53,28 @@ public struct LocalConfig: Sendable, Equatable {
     /// which every ignore file in the drive can override.
     public var ignorePatterns: [String] = IgnoreSettings.defaultPatterns
 
+    /// Where the web client is: links to shares are its pages (`ShareLinkAddress.url(webHost:)`).
+    /// A host (`my.atdrive.app`, or `drive.example.com:8443`), or an origin, for a web client run
+    /// locally (`http://127.0.0.1:5173`). Empty: links are `atdrive://` ones, which only ATDrive
+    /// opens, and nothing depends on a web client.
+    public var webHost = ShareLinkAddress.defaultWebHost
+
+    /// Whether `value` can be `webHost`: a host (letters, digits, `.` and `-`) with a port or
+    /// not, or an `https://` or `http://` origin (no path).
+    public static func isWebHost(_ value: String) -> Bool {
+        var host = Substring(value)
+        for scheme in ["https://", "http://"] where host.hasPrefix(scheme) { host = host.dropFirst(scheme.count) }
+        if let colon = host.lastIndex(of: ":") {
+            let port = host[host.index(after: colon)...]
+            guard !port.isEmpty, port.count <= 5, port.allSatisfy(\.isASCII), port.allSatisfy(\.isNumber) else {
+                return false
+            }
+            host = host[..<colon]
+        }
+        return !host.isEmpty && !host.hasPrefix(".") && !host.hasPrefix("-")
+            && host.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }
+    }
+
     /// What decides which files are left alone (`IgnoreRules`).
     public var ignore: IgnoreSettings {
         IgnoreSettings(respectGitignore: ignoreRespectGitignore, patterns: ignorePatterns)
@@ -170,6 +192,20 @@ public struct LocalConfig: Sendable, Equatable {
                 return nil
             },
             value: { .strings($0.ignorePatterns) }),
+        Setting(
+            key: "web.host",
+            help:
+                "Where ATDrive on the web is: links to your shares are its pages (https://<host>/open#…). A host, or an origin such as http://127.0.0.1:5173 for a web client run locally. Empty (\"\"): links are atdrive:// ones, which only ATDrive opens.",
+            read: { config, value in
+                guard case .string(let host) = value else { return "must be text, in quotes" }
+                guard host.isEmpty || LocalConfig.isWebHost(host) else {
+                    return
+                        "must be a host (my.atdrive.app), an origin (https://drive.example.com) with no path, or \"\" for atdrive:// links"
+                }
+                config.webHost = host
+                return nil
+            },
+            value: { .string($0.webHost) }),
     ]
 
     struct Setting: Sendable {

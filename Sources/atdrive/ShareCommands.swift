@@ -44,7 +44,7 @@ struct Share: AsyncParsableCommand {
         guard !people.isEmpty else {
             let address = try await joined.turnLinkOn(mount)
             print("✓ Anyone with this link can see \(path):")
-            print("  \(address)")
+            print("  \(address.shown)")
             if address.key != nil { print("  (the part after # is its key: keep the link whole)") }
             return
         }
@@ -68,7 +68,7 @@ struct Share: AsyncParsableCommand {
             Output.warn("couldn't tell \(await Handles.name(failure.did)) about it: \(failure.reason)")
         }
         print("  Its link, if they'd rather open it that way:")
-        print("  \(ShareLinkAddress(space: mount.record.mount!.space))")
+        print("  \(ShareLinkAddress(space: mount.record.mount!.space).shown)")
     }
 }
 
@@ -181,7 +181,7 @@ struct Shares: AsyncParsableCommand {
                     print("    \(await Handles.name(member.did))\(note)")
                 }
                 if share.hasLink, let link = try await joined.link(of: share.mount) {
-                    print("    anyone with the link: \(link)")
+                    print("    anyone with the link: \(link.shown)")
                 }
             }
         }
@@ -205,7 +205,7 @@ struct Accept: AsyncParsableCommand {
             atdrive accept 1 3                      accept those (numbered as `atdrive accept` lists them)
             atdrive accept photos                   accept it by name
             atdrive accept --all                    accept everything waiting for you
-            atdrive accept 'atdrive://open?at=…'    from a link someone sent you
+            atdrive accept 'https://my.atdrive.app/open#at=…'    from a link someone sent you
 
             It's added at the top of your drive, read-only, under its owner's name for it, and kept up to date. You can move it anywhere in your drive. `atdrive rm` takes it out of your drive again (it stays shared with you). To download a copy instead: `atdrive get <link>`.
             """)
@@ -303,7 +303,7 @@ struct OpenShare: AsyncParsableCommand {
         commandName: "open-share", abstract: "Put something shared with you into your drive, from its link.",
         shouldDisplay: false)
 
-    @Argument(help: "An atdrive:// link (or an at:// address).")
+    @Argument(help: "A link to a share (or its at:// address).")
     var link: String
 
     func run() async throws {
@@ -314,7 +314,7 @@ struct OpenShare: AsyncParsableCommand {
 /// Shares waiting for this account, for the commands.
 enum Pending {
     /// A link (or an `at://` address), rather than a number or name from the list.
-    static func isLink(_ text: String) -> Bool { text.contains("://") }
+    static func isLink(_ text: String) -> Bool { text.contains("://") || ShareLinkAddress.looksLikeLink(text) }
 
     /// `1. photos/  from @alice.bsky.social, Nov 20`, and why it can't be opened, if it can't.
     static func describe(_ share: PendingShare, number: Int? = nil) async -> String {
@@ -438,4 +438,10 @@ struct Verify: AsyncParsableCommand {
         try await joined.markVerified(did, key: theirs)
         print("✓ \(name) is verified.")
     }
+}
+
+extension ShareLinkAddress {
+    /// The link to show: on the web host config.toml names (`web.host`), or the default one if
+    /// it can't be read.
+    var shown: String { url(webHost: (try? ConfigFile.standard().load())?.webHost ?? Self.defaultWebHost) }
 }

@@ -249,8 +249,12 @@ Its owner's drive mounts it where the folder was.
   member) for its name: an invite carries nothing else, so an encrypted share's name stays sealed.
 - **`declined`** (home drive; key: the first 16 bytes of SHA-256 of the share's address, hex):
   `space`, `declinedAt`: an invite said no to. Sealed on an encrypted drive.
-- **Links:** `atdrive://open?at=<the address, percent-encoded>`, plus `#<link key, base64url>` for
-  an encrypted share's public link.
+- **Links:** `https://<web host>/open#at=<the address, percent-encoded>`, plus
+  `&key=<link key, base64url>` for an encrypted share's public link: the web client's page, on
+  `my.atdrive.app` unless the sharer's `web.host` names another. Both stay in the fragment, so the
+  host never sees them. Readers take the page on any host (ignoring other parameters, such as
+  `path`), the older `atdrive://open?at=<the address, percent-encoded>[#<link key>]`, and a bare
+  address with `#<link key>` or not.
 - **Verification code:** `code("atdrive sharing key verification v2", [both DIDs, sorted], [their
   sharing keys, in the same order], 40)` (see *Pairing and verification codes*): the same on both
   sides. 40 digits, because both keys come from PDSes and neither side is fixed: a collision takes

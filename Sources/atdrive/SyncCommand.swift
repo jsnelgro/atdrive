@@ -443,6 +443,8 @@ enum Service {
 
 /// Opens `atdrive://` links on a Linux desktop: a desktop entry for `x-scheme-handler/atdrive`
 /// that runs `atdrive accept <link>`, made the default handler. Installed with the sync service.
+/// Links are web pages now (`https://…/open#…`), which open in the browser; the page's **Open in
+/// ATDrive app** and links from before, or made with `web.host = ""`, come here.
 enum LinkHandler {
     static let name = "atdrive-open.desktop"
 

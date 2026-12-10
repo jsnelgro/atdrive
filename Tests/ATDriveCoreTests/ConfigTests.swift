@@ -32,7 +32,7 @@ import Testing
         #expect(
             loaded.entries.map(\.key) == [
                 "sync.interval", "sync.folder", "spaces.enabled", "spaces.folder", "spaces.include", "spaces.exclude",
-                "spaces.spotlight", "ignore.respect_gitignore", "ignore.patterns",
+                "spaces.spotlight", "ignore.respect_gitignore", "ignore.patterns", "web.host",
             ])
         #expect(loaded.entries.allSatisfy { !$0.isSet })
     }
@@ -105,6 +105,23 @@ import Testing
         // The defaults survive being written out (backslashes and all).
         try file.update { $0.ignorePatterns = IgnoreSettings.defaultPatterns + ["*.log"] }
         #expect(try file.load().ignorePatterns == IgnoreSettings.defaultPatterns + ["*.log"])
+    }
+
+    @Test func webHost() throws {
+        #expect(LocalConfig().webHost == "my.atdrive.app")
+        #expect(try configFile("[web]\nhost = \"drive.example.com\"\n").load().webHost == "drive.example.com")
+        #expect(try configFile("[web]\nhost = \"http://127.0.0.1:5173\"\n").load().webHost == "http://127.0.0.1:5173")
+        for good in ["atdrive.app", "drive.example.com:8443", "https://drive.example.com", "localhost"] {
+            #expect(LocalConfig.isWebHost(good), "\(good)")
+        }
+        for bad in [
+            "", "atdrive.app/open", "https://", "https://a.b/", "a b", "atdrive.app:", "atdrive.app:x", "-a", "ftp://a",
+        ] {
+            #expect(!LocalConfig.isWebHost(bad), "\(bad)")
+        }
+        #expect(throws: ConfigError.self) { try configFile("[web]\nhost = \"atdrive.app/open\"\n").load() }
+        // None: links are atdrive:// ones.
+        #expect(try configFile("[web]\nhost = \"\"\n").load().webHost == "")
     }
 
     @Test func theSyncedFolder() throws {
