@@ -4,7 +4,7 @@
 // @ts-expect-error: compiled by vite-plugin-elm
 import { Elm } from '../elm/Main.elm'
 import { definePdfView } from './elements/pdfView.ts'
-import type { PortMessage } from './fileProtocol.ts'
+import type { PortMessage, ReconnectMessage } from './fileProtocol.ts'
 import Worker from './worker.ts?worker'
 
 type Ports = {
@@ -69,4 +69,10 @@ if ('serviceWorker' in navigator) {
     if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
   })
   if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
+  // The browser stopped the service worker while it was idle, and the one serving a file now
+  // doesn't have this tab's port.
+  navigator.serviceWorker.addEventListener('message', (event: MessageEvent<ReconnectMessage>) => {
+    if (event.data?.type === 'atdrive-reconnect' && navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
+  })
+  navigator.serviceWorker.startMessages()
 }

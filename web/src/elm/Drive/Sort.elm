@@ -1,7 +1,8 @@
 module Drive.Sort exposing (Sort, Key(..), default, sort, toggle)
 
-{-| The order a folder's contents are listed in. Folders always come first, as in Finder; a value
-a node doesn't have (a folder's size, a date an older record lacks) sorts last either way.
+{-| The order a folder's contents are listed in. Folders always come first, and numbers in names
+sort by value, as in Finder; a value a node doesn't have (a folder's size, a date an older record
+lacks) sorts last either way.
 
 @docs Sort, Key, default, sort, toggle
 
@@ -48,7 +49,7 @@ sort { key, ascending } nodes =
         decorate node =
             { node = node
             , isFile = node.kind == File
-            , name = String.toLower node.name
+            , name = naturalKey node.name
             , value =
                 case key of
                     Name ->
@@ -74,7 +75,13 @@ sort { key, ascending } nodes =
         byName a b =
             case compare a.name b.name of
                 EQ ->
-                    compare a.node.id b.node.id
+                    -- "file 7" and "file 07", "Notes" and "notes": still always the same way.
+                    case compare a.node.name b.node.name of
+                        EQ ->
+                            compare a.node.id b.node.id
+
+                        order ->
+                            order
 
                 order ->
                     order
@@ -122,6 +129,48 @@ sort { key, ascending } nodes =
                     within a b
     in
     nodes |> List.map decorate |> List.sortWith folderFirst |> List.map .node
+
+
+{-| A name as it sorts: without case, and the numbers in it by their value, as Finder has them
+("file 2" before "file 10"). Each run of digits is its length (as one character) and then its
+digits, leading zeros left out.
+-}
+naturalKey : String -> String
+naturalKey name =
+    let
+        -- `run`: the digits read since the last character that isn't one, last first.
+        number run out =
+            case run of
+                [] ->
+                    out
+
+                _ ->
+                    let
+                        digits =
+                            dropZeros (List.reverse run)
+                    in
+                    List.reverse digits ++ Char.fromCode (0x30 + List.length digits) :: out
+
+        dropZeros digits =
+            case digits of
+                '0' :: rest ->
+                    dropZeros rest
+
+                _ ->
+                    digits
+
+        step c ( out, run ) =
+            if Char.isDigit c then
+                ( out, c :: run )
+
+            else
+                ( c :: number run out, [] )
+    in
+    String.toLower name
+        |> String.foldl step ( [], [] )
+        |> (\( out, run ) -> number run out)
+        |> List.reverse
+        |> String.fromList
 
 
 flip : Order -> Order

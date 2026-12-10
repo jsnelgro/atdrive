@@ -25,7 +25,15 @@ let enabled = false
 /** Caching on (signed in, the database open) or off (signed out). */
 export function enableCache(on: boolean) {
   enabled = on
+  recent.clear()
 }
+
+/** The last chunks read, in memory (least recently read first), and those being read: a video
+ * or a PDF asks for a file a range at a time, and ranges near each other, often at once, share a
+ * chunk (1 MiB on average). Without this, each fetched it again: signed out (no cache), and
+ * signed in until the first was cached. */
+const recent = new Map<string, Promise<Uint8Array>>()
+const RECENT_CHUNKS = 8
 
 /** A chunk's plaintext size: an encrypted chunk carries a 16-byte tag (docs/FORMAT.md, "Chunks"). */
 export const plainSize = (chunk: Chunk) => (chunk.id ? chunk.size - 16 : chunk.size)
@@ -72,8 +80,27 @@ async function cached(chunk: Chunk): Promise<Uint8Array | undefined> {
   }
 }
 
-/** A chunk's plaintext: from the cache, or fetched, checked and cached. */
-export async function getChunk(sessionId: string, repo: string, chunk: Chunk): Promise<Uint8Array> {
+/** A chunk's plaintext: from memory, the cache, or fetched, checked and cached. */
+export function getChunk(sessionId: string, repo: string, chunk: Chunk): Promise<Uint8Array> {
+  const key = `${sessionId} ${repo} ${chunk.cid} ${chunk.id ?? ''}`
+  let plain = recent.get(key)
+  if (plain) recent.delete(key)
+  else {
+    plain = readChunk(sessionId, repo, chunk)
+    // A chunk that failed is tried again next time.
+    plain.catch(() => {
+      if (recent.get(key) === plain) recent.delete(key)
+    })
+  }
+  recent.set(key, plain)
+  for (const old of recent.keys()) {
+    if (recent.size <= RECENT_CHUNKS) break
+    recent.delete(old)
+  }
+  return plain
+}
+
+async function readChunk(sessionId: string, repo: string, chunk: Chunk): Promise<Uint8Array> {
   const hit = await cached(chunk)
   if (hit) return hit
   const bytes = await fetchChunk(sessionId, repo, chunk)

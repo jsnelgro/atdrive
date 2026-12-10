@@ -38,7 +38,8 @@ body { margin: 0; }
 .wordmark { font-weight: 700; letter-spacing: -0.02em; color: var(--ink); text-decoration: none; font-size: 1.15rem; }
 main { flex: 1; }
 .foot { color: var(--muted); font-size: 0.75rem; padding: 24px 0; font-variant-numeric: tabular-nums; opacity: 0.8; }
-h1 { font-size: 1.5rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+/* A long name without spaces wraps rather than widening the page (a phone scrolled sideways). */
+h1 { font-size: 1.5rem; margin: 0 0 4px; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 h2 { font-size: 1.1rem; margin: 0; word-break: break-word; }
 .muted { color: var(--muted); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
@@ -60,6 +61,7 @@ button.link { border: none; background: none; padding: 0; color: var(--accent); 
 @keyframes spin { to { transform: rotate(360deg); } }
 .share-head { margin: 4px 0 14px; }
 .path h1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 0 0 4px; }
+.path .crumb { min-width: 0; }
 .path .crumb + .crumb::before { content: '/'; color: var(--muted); font-weight: 400; margin-right: 6px; }
 .path a { color: var(--accent); text-decoration: none; }
 .path a:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -70,7 +72,12 @@ a.subtle:hover { color: var(--ink); }
 .badge.encrypted { border-color: var(--accent); color: var(--accent); }
 .panes { display: grid; grid-template-columns: 1fr; gap: 16px; }
 .panes.with-file { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
-@media (max-width: 800px) { .panes.with-file { grid-template-columns: 1fr; } }
+@media (max-width: 800px) {
+  .panes.with-file { grid-template-columns: 1fr; }
+  /* One column: a file open is shown in place of the list (below it, it'd be out of sight).
+     Its × and Back go back to the list. */
+  .share.showing-file .search, .share.showing-file .pending, .share.showing-file .listing { display: none; }
+}
 .listing { padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); align-self: start; }
 .listing ul { list-style: none; margin: 0; padding: 0; }
 .row, .list-head { width: 100%; display: grid; grid-template-columns: 22px minmax(0, 1fr) 5.5em 7.5em 7.5em; gap: 12px; align-items: center; text-align: left; padding: 9px 10px; }
@@ -109,6 +116,8 @@ a.subtle:hover { color: var(--ink); }
 .search-box input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.85rem; }
 .filter { font: inherit; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--muted); }
+/* iOS zooms the page in on a field smaller than 16px when it's tapped (and leaves it zoomed). */
+@media (pointer: coarse) { select.filter { font-size: 16px; } }
 /* Left, though the size filter is `.size` too. */
 select.filter { text-align: left; }
 .filter.on { border-color: var(--accent); color: var(--accent); }
@@ -168,6 +177,13 @@ select.filter { text-align: left; }
 .pending a.name { color: var(--ink); text-decoration: none; font-weight: 500; }
 .pending a.name:hover { text-decoration: underline; }
 .pending .date { text-align: right; font-size: 0.85rem; }
+@media (max-width: 640px) {
+  /* Who shared it under its name, and no date: in a row, a handle left the name no room. */
+  .pending li { grid-template-columns: 22px minmax(0, 1fr); row-gap: 0; }
+  .pending li .icon { grid-row: span 2; }
+  .pending li > span.muted:not(.date) { grid-column: 2; font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pending .date { display: none; }
+}
 .lock { max-width: 640px; margin: 8vh auto 0; display: flex; flex-direction: column; gap: 14px; }
 .lock h1 { margin: 0; font-size: 1.3rem; }
 .lock .field { display: flex; flex-direction: column; gap: 4px; }

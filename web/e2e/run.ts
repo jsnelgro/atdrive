@@ -471,6 +471,18 @@ try {
     expect(r.status === 200 && r.bytes.length === 0, `status ${r.status}, ${r.bytes.length} bytes`)
   })
 
+  await check('files still open after the browser stops its idle service worker', async () => {
+    // It does that within a minute of nothing to do (sooner on a phone), and the one it starts
+    // for the next file has none of the pages' ports: it asks them again.
+    const url = await downloadUrl(page, 'readme.md')
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('ServiceWorker.enable')
+    await cdp.send('ServiceWorker.stopAllWorkers')
+    await cdp.detach()
+    const r = await get(page, url)
+    expect(r.status === 200 && same(r.bytes, plain.files['readme.md']!), `status ${r.status}`)
+  })
+
   await check(`a folder of ${bigCount} files lists, scrolls and searches quickly, drawing only what's in view`, async () => {
     const started = Date.now()
     await page.goto(link(big.space))
@@ -481,7 +493,8 @@ try {
     expect(drawn < 100, `${drawn} rows drawn`)
     await page.getByRole('link', { name: 'file 0.txt' }).focus()
     await page.keyboard.press('End')
-    const last = Array.from({ length: bigCount }, (_, i) => `file ${i}.txt`).sort().at(-1)!
+    // Numbers in names sort by value, as in Finder.
+    const last = `file ${bigCount - 1}.txt`
     await focusOn(page, last)
     const typed = Date.now()
     const wanted = String(Math.floor(bigCount * 0.86))
@@ -490,6 +503,28 @@ try {
     const searched = Date.now() - typed
     console.log(`  (${bigCount} files: opened in ${opened} ms, searched in ${searched} ms)`)
     await page.screenshot({ path: join(out, 'big-folder.png') })
+  })
+
+  await check('on a phone, a file opens in place of the list, and closing it goes back to where the list was', async () => {
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    try {
+      await phone.goto(origin)
+      await phone.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
+      await phone.goto(link(big.space))
+      await phone.getByRole('link', { name: 'file 0.txt' }).waitFor({ timeout: 60_000 })
+      await phone.locator('#rows').evaluate((rows) => (rows.scrollTop = 4000))
+      const name = 'file 105.txt'
+      await phone.getByRole('link', { name: new RegExp(`^${name}`) }).tap()
+      await phone.locator('.file-head').getByText(name, { exact: true }).waitFor({ timeout: 20_000 })
+      // Under the list, it would be out of sight.
+      expect(!(await phone.locator('.listing').isVisible()), 'the list is hidden while the file is open')
+      await phone.getByRole('link', { name: 'Close' }).tap()
+      await phone.getByRole('link', { name: new RegExp(`^${name}`) }).waitFor({ timeout: 10_000 })
+      const top = await phone.locator('#rows').evaluate((rows) => rows.scrollTop)
+      expect(Math.abs(top - 4000) < 2, `the list is scrolled where it was (${top})`)
+    } finally {
+      await phone.close()
+    }
   })
 
   await check('an encrypted share opens with its link key, its names decrypted', async () => {
