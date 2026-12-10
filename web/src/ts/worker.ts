@@ -10,7 +10,7 @@ import { cryptoHandlers } from './services/crypto.ts'
 import { deviceHandlers } from './services/device.ts'
 import { filesHandlers, servePort } from './services/files.ts'
 import { identityHandlers } from './services/identity.ts'
-import { spaceHandlers } from './services/space.ts'
+import { reportReading, spaceHandlers } from './services/space.ts'
 import { storeHandlers } from './services/store.ts'
 import { start as startStore } from './store/db.ts'
 
@@ -44,9 +44,11 @@ ConcurrentTask.register({
 app.ports.toPage.subscribe((value) => self.postMessage({ type: 'elm', value }))
 
 // What happens on its own, for Worker.elm: this tab now owns the local database (and syncs),
-// another tab's news, a sync asked for, chunks cached, the network back.
+// another tab's news, a sync asked for, chunks cached, the network back, how far reading a whole
+// repo has got.
 startStore((event) => app.ports.fromServices.send(event))
 self.addEventListener('online', () => app.ports.fromServices.send({ type: 'online' }))
+reportReading((event) => app.ports.fromServices.send(event))
 
 self.onmessage = (event: MessageEvent<{ type: string; value?: unknown; port?: MessagePort }>) => {
   if (event.data.type === 'elm') app.ports.fromPage.send(event.data.value)

@@ -1036,6 +1036,16 @@ kept offline, because a browser gives a site a limited, evictable share of the d
 - **An outbox table exists from the start,** empty until changing files (#106), so that needs no
   migration.
 - **Reloading offline** needs the page itself kept: the release cache (#105).
+- **The first open of a large drive** reads its whole repo (`getRepo`, about 19 MB for 50,000
+  files): it's read as it downloads, each record hashed into the set hash once (`SetHash`, a
+  BLAKE3 specialized to set-hash elements, several times faster than the reference's), with
+  "Reading your drive · N items" shown meanwhile. The drive is shown before it's saved; saving
+  (and indexing the names) then goes in parts, so a search isn't held up, and a space whose save
+  was cut short isn't kept and is read again. Sealed records are opened in one call to the crypto
+  service. 50,000 files, end to end on the reference PDS: signing in to the drive on screen went
+  from about 23 s to about 6 s (2 s of it the PDS's own sign-in pages); opening it again takes
+  about 3.5 s. The reference PDS doesn't compress `getRepo` (`application/vnd.dasl.star` isn't in
+  its compression filter), which a slow network feels most.
 
 ### Search, filters and previews
 

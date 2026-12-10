@@ -12,6 +12,23 @@
       "properties": { "keyID": { "type": "string" }, "sealed": { "type": "string" } }
     },
     "UnsealError": { "enum": ["unknownKey", "authenticationFailed", "malformed"] },
+    "Sealed": {
+      "description": "A sealed record to open: the keyring to open it with, its `sealed` field, and where it is.",
+      "properties": {
+        "keyring": { "type": "string" },
+        "sealed": { "ref": "SealedValue" },
+        "collection": { "type": "string" },
+        "rkey": { "type": "string" }
+      }
+    },
+    "Unsealed": {
+      "description": "A sealed record opened (its sealed fields as JSON), or why it wasn't.",
+      "discriminator": "kind",
+      "mapping": {
+        "opened": { "properties": { "value": { "type": "json" } } },
+        "failed": { "properties": { "error": { "ref": "UnsealError" } } }
+      }
+    },
     "KeyError": { "enum": ["wrongKey", "invalidKey"] },
     "Wrapped": {
       "description": "A keyring wrapped for a device (`device.keyring`): the sender's public key, HPKE's encapsulated key and the ciphertext, each base64.",
@@ -58,6 +75,16 @@
       },
       "returns": { "properties": { "value": { "type": "json" } } },
       "errors": { "ref": "UnsealError" }
+    },
+    "unsealMany": {
+      "description": "`unseal`, for many records of `space` at once, each opened or failed: a drive's records are read in one call rather than one call each, which for tens of thousands of them took seconds.",
+      "args": {
+        "properties": {
+          "space": { "type": "string" },
+          "records": { "elements": { "ref": "Sealed" } }
+        }
+      },
+      "returns": { "elements": { "ref": "Unsealed" } }
     },
     "forget": {
       "description": "Drops a keyring.",

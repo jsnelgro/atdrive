@@ -28,7 +28,7 @@ import Location
 import MarkdownView
 import Mime
 import Process
-import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
+import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, Progress, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
 import Set exposing (Set)
 import Task
 import Time
@@ -82,6 +82,7 @@ type alias Model =
     , url : Url
     , pending : List Pending
     , sync : Maybe SyncState
+    , reading : Maybe Progress
     , offline : Maybe OfflineState
     , pins : Set String
     , available : Set String
@@ -364,6 +365,7 @@ init flags url key =
         , url = url
         , pending = []
         , sync = Nothing
+        , reading = Nothing
         , offline = Nothing
         , pins = Set.empty
         , available = Set.empty
@@ -1170,7 +1172,7 @@ fromTheWorker fromWorkerMessage model =
                 ( model, Cmd.none )
 
             else
-                goTo (newViewer opening.source opening.link share) model
+                goTo (newViewer opening.source opening.link share) { model | reading = Nothing }
 
         ( ShareFailed { request, title, detail }, Opening opening ) ->
             if request /= opening.request then
@@ -1193,7 +1195,7 @@ fromTheWorker fromWorkerMessage model =
         ( SignedOut, _ ) ->
             let
                 signedOut =
-                    { model | account = Out, pending = [], sync = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty }
+                    { model | account = Out, pending = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty }
             in
             case model.page of
                 Viewing viewer ->
@@ -1248,6 +1250,16 @@ fromTheWorker fromWorkerMessage model =
 
         ( Syncing state, _ ) ->
             ( { model | sync = Just state }, Cmd.none )
+
+        ( Reading progress, Opening { source } ) ->
+            if source == FromHome then
+                ( { model | reading = Just progress }, Cmd.none )
+
+            else
+                ( model, Cmd.none )
+
+        ( Reading _, _ ) ->
+            ( model, Cmd.none )
 
         ( Offline state, _ ) ->
             let
@@ -1853,6 +1865,52 @@ spinner =
         [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] [] ]
 
 
+{-| Your drive, read for the first time: how far it's got (a large one takes a while on a slow
+network).
+-}
+readingDrive : Progress -> Html msg
+readingDrive progress =
+    section [ class "card status", Attr.attribute "aria-live" "polite", Attr.attribute "aria-label" "Loading" ]
+        [ div [ class "spinner", Attr.attribute "aria-hidden" "true" ] []
+        , p [ class "reading" ]
+            [ text "Reading your drive"
+            , span [ class "muted" ]
+                [ text
+                    (" · "
+                        ++ formatCount progress.items
+                        ++ (if progress.items == 1 then
+                                " item"
+
+                            else
+                                " items"
+                           )
+                        ++ " · "
+                        ++ formatSize progress.bytes
+                    )
+                ]
+            ]
+        ]
+
+
+{-| A count with its thousands apart: 12,345.
+-}
+formatCount : Int -> String
+formatCount n =
+    let
+        go digits =
+            if String.length digits <= 3 then
+                digits
+
+            else
+                go (String.dropRight 3 digits) ++ "," ++ String.right 3 digits
+    in
+    if n < 0 then
+        "-" ++ go (String.fromInt (negate n))
+
+    else
+        go (String.fromInt n)
+
+
 page : Model -> Html Msg
 page model =
     case model.page of
@@ -1891,8 +1949,13 @@ page model =
                 , linkForm home
                 ]
 
-        Opening _ ->
-            spinner
+        Opening { source } ->
+            case ( source, model.reading ) of
+                ( FromHome, Just progress ) ->
+                    readingDrive progress
+
+                _ ->
+                    spinner
 
         Failed { title, detail } ->
             section [ class "card failed", Attr.attribute "role" "alert" ]

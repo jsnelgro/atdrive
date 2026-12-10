@@ -77,6 +77,8 @@ export default defineConfig({
   // Every route is the one page (an SPA): `/open#…` included.
   appType: 'spa',
   build: {
+    // The code's own names in CPU profiles (`E2E_PROFILE=1`, e2e/profile.ts).
+    minify: process.env.E2E_PROFILE ? false : undefined,
     target: 'es2022',
     rollupOptions: {
       input: { main: 'index.html', sw: 'src/ts/sw.ts' },
