@@ -520,7 +520,13 @@ goTo viewer model =
                         scrollTo i refreshed False
 
                     Nothing ->
-                        ( refreshed, Cmd.none )
+                        if viewer.selected /= Nothing then
+                            -- A file closed: on a narrow screen the list was hidden while it
+                            -- was open, and comes back scrolled to the top unless it's told.
+                            ( refreshed, setScroll refreshed.scroll.top )
+
+                        else
+                            ( refreshed, Cmd.none )
     in
     ( { afterSearch | page = Viewing placed }
     , Cmd.batch
@@ -2091,7 +2097,12 @@ viewShare model viewer =
         selected =
             viewer.selected |> Maybe.andThen (\id -> Tree.get id share.tree)
     in
-    section [ class "share" ]
+    section
+        [ class "share"
+        , -- On a narrow screen, a file open is shown in place of the list (the style sheet):
+          -- under it, it would be out of sight.
+          Attr.classList [ ( "showing-file", selected /= Nothing && not share.isFile ) ]
+        ]
         [ div [ class "share-head" ]
             [ if share.isFile then
                 text ""
@@ -2212,7 +2223,7 @@ menuEntries model viewer node =
                 []
 
             else
-                case Offline.keptBy (pinsOf model) viewer.share.tree node.id of
+                case Offline.keptBy model.pins viewer.share.tree node.id of
                     Just by ->
                         if by == node.id then
                             [ Act "Stop keeping offline" (KeepOffline node.id False) ]
@@ -2760,7 +2771,7 @@ row model viewer index node =
 
                   else
                     ""
-                , if viewer.source == FromHome && isOffline model && node.kind == File && not (Set.member node.id (availableOf model)) then
+                , if notHere model viewer node then
                     -- Offline, and not here: it won't open.
                     "unavailable"
 
@@ -2870,9 +2881,8 @@ fileView model viewer node =
         kind =
             Mime.preview (Mime.fromName node.name)
 
-        -- Offline, a file this browser doesn't keep can't be shown.
         unavailable =
-            viewer.source == FromHome && isOffline model && not (Set.member node.id (availableOf model))
+            notHere model viewer node
     in
     div [ class "file card" ]
         [ div [ class "file-head" ]
@@ -2963,7 +2973,7 @@ driveInfo model viewer =
                 text ""
         , case viewer.folder of
             Just id ->
-                case Offline.keptBy (pinsOf model) viewer.share.tree id of
+                case Offline.keptBy model.pins viewer.share.tree id of
                     Just _ ->
                         span [ class "kept-note" ] [ text "Kept offline" ]
 
@@ -2982,10 +2992,10 @@ offlineMarks model viewer node =
     if viewer.source /= FromHome then
         []
 
-    else if Set.member node.id (pinsOf model) then
+    else if Set.member node.id model.pins then
         [ span [ class "mark kept", Attr.title "Kept offline", Attr.attribute "aria-label" "Kept offline" ] [] ]
 
-    else if node.kind == File && Set.member node.id (availableOf model) then
+    else if node.kind == File && Set.member node.id model.available then
         [ span [ class "mark available", Attr.title "Available offline", Attr.attribute "aria-label" "Available offline" ] [] ]
 
     else
@@ -3032,21 +3042,18 @@ storage model =
             text ""
 
 
-pinsOf : Model -> Set String
-pinsOf =
-    .pins
-
-
-availableOf : Model -> Set String
-availableOf =
-    .available
-
-
 {-| The last sync couldn't reach the server: what's shown is what's kept here.
 -}
 isOffline : Model -> Bool
 isOffline model =
     model.sync |> Maybe.andThen .unreachable |> (/=) Nothing
+
+
+{-| A file in your drive that can't be shown: offline, and not kept in this browser.
+-}
+notHere : Model -> Viewer -> Node -> Bool
+notHere model viewer node =
+    viewer.source == FromHome && node.kind == File && isOffline model && not (Set.member node.id model.available)
 
 
 {-| A text file: Markdown rendered (or as source), code highlighted, anything else as it is.
@@ -3192,6 +3199,7 @@ formatSize bytes =
             in
             String.fromFloat rounded ++ " " ++ unit
     in
+    -- Each unit up to what rounds to 1000 of it (999,999 bytes is 1 MB, not 1000 KB).
     if bytes < 1000 then
         String.fromInt bytes
             ++ (if bytes == 1 then
@@ -3201,10 +3209,10 @@ formatSize bytes =
                     " bytes"
                )
 
-    else if bytes < 1000000 then
+    else if bytes < 999500 then
         f (toFloat bytes / 1000) "KB"
 
-    else if bytes < 1000000000 then
+    else if bytes < 999500000 then
         f (toFloat bytes / 1000000) "MB"
 
     else

@@ -41,6 +41,13 @@ suite =
                 Sort.sort (Sort.toggle Sort.Modified Sort.default) nodes
                     |> names
                     |> Expect.equal [ "Docs", "a.txt", "b.txt", "c.txt" ]
+        , test "numbers in names by their value, as Finder has them" <|
+            \_ ->
+                [ "file 10.txt", "file 9.txt", "File 2.txt", "file 007.txt", "file 7.txt", "file.txt", "file 1a.txt" ]
+                    |> List.map (\name -> node name File Nothing Nothing)
+                    |> Sort.sort Sort.default
+                    |> names
+                    |> Expect.equal [ "file 1a.txt", "File 2.txt", "file 007.txt", "file 7.txt", "file 9.txt", "file 10.txt", "file.txt" ]
         , test "the same column again turns it around" <|
             \_ -> Sort.toggle Sort.Name Sort.default |> Expect.equal { key = Sort.Name, ascending = False }
         ]
