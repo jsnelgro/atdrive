@@ -16,8 +16,17 @@ const plans = new Map<string, Plan>()
 /** This tab's worker, as file URLs name it. */
 const tab = randomId()
 
+/** Resolves once a service worker has this worker's port (`servePort`). On a first visit the page
+ * loads before its service worker is installed (which fetches and checks the whole release), and
+ * a `/file/…` URL asked for until then goes to the host, not here: so a URL is handed out only
+ * once one can be served, or after `portWait` anyway. */
+let gotPort = () => {}
+const portArrived = new Promise<void>((resolve) => (gotPort = resolve))
+const portWait = 15_000
+
 export const filesHandlers: Pick<Handlers, 'files:register'> = {
-  'files:register': (args) => {
+  'files:register': async (args) => {
+    await Promise.race([portArrived, new Promise((r) => setTimeout(r, portWait))])
     const token = randomId()
     const starts: number[] = []
     let offset = 0
@@ -155,4 +164,5 @@ export function servePort(port: MessagePort) {
     }
   }
   post({ type: 'hello', tab })
+  gotPort()
 }

@@ -1,0 +1,31 @@
+# On a v<version> tag: the web client's release (scripts/build-web-release.sh), attached to the
+# tag with its release.json and checksums. Everything here is in scripts/: see "Releasing" in the
+# README. GitHub's release workflow builds the same files; the build is reproducible, so the two
+# should publish the same checksums.
+#
+# Builds in the node:22 container (Docker in the VM): npm's prebuilt tools (the bundler, Elm)
+# expect a usual Linux, which NixOS isn't. Uploading needs the RELEASE_HANDLE and
+# RELEASE_APP_PASSWORD secrets (see scripts/publish-tangled.sh).
+when:
+  - event: ["push"]
+    tag: ["v*"]
+
+engine: microvm
+image: nixos
+
+virtualisation:
+  docker: true
+
+dependencies:
+  - git
+  - curl
+  - jq
+  - unstable#atproto-goat
+
+steps:
+  - name: Tag matches Sources/ATDriveCore/Version.swift
+    command: scripts/version.sh --check "$TANGLED_REF_NAME"
+  - name: Build
+    command: docker run --rm -v "$PWD:/src" -w /src node:22 scripts/build-web-release.sh
+  - name: Attach to the tag
+    command: scripts/publish-tangled.sh dist/atdrive-web-*.tar.gz dist/atdrive-web-*.tar.gz.sha256 dist/atdrive-web-*.release.json dist/atdrive-web-*.release.json.sha256

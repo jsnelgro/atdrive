@@ -27,8 +27,8 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   (the SDK must match it exactly); installs the SDK.
   Linux-only code must build against musl as well as glibc (`#if canImport(Musl)`).
 - Releases: a `v<version>` tag runs `.github/workflows/release.yml` and
-  `.tangled/workflows/release-linux-*.yml` (the Linux files; `scripts/publish-tangled.sh` attaches
-  them to the Tangled tag); `scripts/release-mac.sh` (on the maintainer's Mac) builds the Mac
+  `.tangled/workflows/release-*.yml` (the Linux files, and the web client's from
+  `scripts/build-web-release.sh`; `scripts/publish-tangled.sh` attaches them to the Tangled tag); `scripts/release-mac.sh` (on the maintainer's Mac) builds the Mac
   files to upload by hand. The repo is pushed to GitHub and Tangled: keep the release logic in
   `scripts/` and the workflows thin. See "Releasing" in the README.
 - `flake.nix` (Linux): `nix develop` for a shell with Swift 6.4 from nixpkgs; `nix build .#atdrive`.
@@ -161,6 +161,12 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   into the ignored `web/generated/`, with the `Handlers` type the services must satisfy). Keys
   stay in the crypto service as non-extractable CryptoKeys. A format change lands in both
   clients: `Tests/vectors/crypto_vectors.py --json` writes the vectors both test against.
+  Hosting (#105, `docs/SELF-HOSTING.md`): the build is a release (`web/vite/hosting.ts` writes
+  `release.json`, every file's SHA-256, and must stay reproducible: no clock, no absolute paths);
+  the service worker serves the installed release until the person accepts an update
+  (`src/ts/release/`). Keep `sw.js` free of anything per release (version, file list), so it
+  changes only when its code does. The CSP (`src/ts/csp.ts`) allows no other origin, no inline
+  script, no eval: a new need goes there, with why.
 
 ## Conventions
 

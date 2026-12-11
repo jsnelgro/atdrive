@@ -29,6 +29,7 @@ import MarkdownView
 import Mime
 import Process
 import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, Progress, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
+import Release
 import Set exposing (Set)
 import Task
 import Time
@@ -46,6 +47,17 @@ port toWorker : Decode.Value -> Cmd msg
 port fromWorker : (Decode.Value -> msg) -> Sub msg
 
 
+{-| From the service worker: which release is installed, and whether another is waiting
+(`Release`).
+-}
+port releaseStatus : (Decode.Value -> msg) -> Sub msg
+
+
+{-| To the service worker: check for an update now, or install the one offered (`Release`).
+-}
+port toServiceWorker : Decode.Value -> Cmd msg
+
+
 {-| The window got focus (src/ts/main.ts): a moment to sync.
 -}
 port windowFocused : (Decode.Value -> msg) -> Sub msg
@@ -55,11 +67,12 @@ port windowFocused : (Decode.Value -> msg) -> Sub msg
 -- MODEL
 
 
-{-| When this copy of the page was built (RFC 3339), and from which commit (`+` if it had
-uncommitted changes), for the footer.
+{-| Which version this copy of the page is, when it was built (RFC 3339), and from which commit
+(`+` if it had uncommitted changes), for the footer.
 -}
 type alias Flags =
     { origin : String
+    , version : String
     , built : String
     , commit : String
     }
@@ -70,6 +83,7 @@ type alias Model =
     , origin : String
     , built : String
     , commit : String
+    , release : Release.Model
     , zone : Time.Zone
     , now : Int
     , page : Page
@@ -292,6 +306,7 @@ type Msg
     | Unlock Unlocking
     | TypedRecoveryKey String
     | CheckApproval
+    | ReleaseMsg Release.Msg
     | VisibilityChanged Browser.Events.Visibility
     | Poll
     | KeepOffline String Bool
@@ -312,7 +327,8 @@ main =
 subscriptions : Model -> Sub Msg
 subscriptions model =
     Sub.batch
-        [ pageSubscriptions model
+        [ releaseStatus (ReleaseMsg << Release.Got)
+        , pageSubscriptions model
         , Browser.Events.onVisibilityChange VisibilityChanged
         , Time.every 20000 Tick
         , windowFocused (\_ -> Poll)
@@ -353,6 +369,7 @@ init flags url key =
         , origin = flags.origin
         , built = flags.built
         , commit = flags.commit
+        , release = Release.init flags.version
         , zone = Time.utc
         , now = 0
         , page = Starting
@@ -734,6 +751,10 @@ update msg model =
 
                 Err _ ->
                     ( model, Cmd.none )
+
+        ReleaseMsg releaseMsg ->
+            Release.update toServiceWorker releaseMsg model.release
+                |> Tuple.mapFirst (\release -> { model | release = release })
 
         GotZone zone ->
             ( { model | zone = zone }, Cmd.none )
@@ -1828,15 +1849,18 @@ view model =
                 [ a [ class "wordmark", href "/" ] [ text "ATDrive" ]
                 , accountArea model
                 ]
+            , Release.banner ReleaseMsg model.release
             , main_ [] [ page model ]
             , footer [ class "foot" ]
-                [ text
-                    ("Built "
-                        ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
-                        ++ " · "
-                        ++ model.commit
-                    )
-                ]
+                (Release.footerText ReleaseMsg model.release
+                    ++ [ text
+                            (" · built "
+                                ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
+                                ++ " from "
+                                ++ model.commit
+                            )
+                       ]
+                )
             ]
         ]
     }

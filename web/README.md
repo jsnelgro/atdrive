@@ -31,10 +31,18 @@ signing in comes back to the address you started from.
 **Signing in** uses atproto OAuth, from the worker (`src/ts/services/auth.ts`; the client's
 metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, which needs nothing
 published (and the page moves itself to 127.0.0.1, where sign-in sends you back). On a real host,
-build with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build`: that writes
-`dist/client-metadata.json`, whose URL is the client ID. Serve `dist/` with every unknown path
-falling back to `index.html` (`/open`, `/oauth/callback`). my.atdrive.app, and a Preview of
-each pull request, are on Cloudflare: `../docs/CLOUDFLARE.md`.
+`client-metadata.json` (its URL is the client ID) is the one file that differs per host: build
+with `ATDRIVE_WEB_ORIGIN=https://your.host npm run build` to write it, or fill in
+`dist/client-metadata.template.json` with `hosting/configure.sh` as a release does.
+
+**Hosting** it: [docs/SELF-HOSTING.md](../docs/SELF-HOSTING.md); my.atdrive.app, and a Preview
+of each pull request, are on Cloudflare: [docs/CLOUDFLARE.md](../docs/CLOUDFLARE.md). `npm
+run build` makes a release: `dist/release.json` lists every file's SHA-256, and its own SHA-256
+is the release's fingerprint (`vite/hosting.ts`). The build is reproducible, puts the CSP
+(`src/ts/csp.ts`) in `index.html`, and writes `_headers`. The service worker installs a release
+and serves it until the person accepts an update (`src/ts/release/serviceWorker.ts`, the banner
+in `src/elm/Release.elm`); not on the dev server, where everything comes from Vite.
+`../scripts/build-web-release.sh` packs the release as published.
 
 **Links to shares** are this page, `/open#at=…[&key=…]`: the CLI and the Mac app make them on
 `my.atdrive.app` unless `web.host` in config.toml names another host. To have them open the Mac
@@ -99,7 +107,8 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
   owns it, and calls to it from the others).
 - `src/ts/worker.ts`, `main.ts`, `sw.ts` — wiring: the worker, the page, and the service worker
   that serves `/file/…` URLs from the worker (protocol in `fileProtocol.ts`), so previews and
-  downloads stream and never sit in memory.
+  downloads stream and never sit in memory, and everything else from the installed release
+  (`release/`).
 - `src/ts/elements/` — custom elements Elm puts in the page: `<pdf-view src>` (pdf.js, imported
   when first needed, reading by range from those URLs; its decoders' WebAssembly is served from
   `/pdfjs/`, by a plugin in `vite.config.ts`).
@@ -133,6 +142,10 @@ shared folder (5,000); `E2E_BIG_HOME=<n>` adds a drive of that many files and ti
 (`e2e/profile.ts`), unminified.
 
 ## Safety
+
+- The page runs only its own release's code: a CSP with no inline script, no eval and no other
+  origin, Trusted Types (`src/ts/trustedTypes.ts`), and updates only when the person accepts
+  them (*Hosting*, above).
 
 - A link's key is only ever in a fragment: no server sees it.
 - Files are served from this origin, so nothing that could run is shown inline: HTML, SVG and

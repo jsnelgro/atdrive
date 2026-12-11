@@ -1093,13 +1093,37 @@ Built (#104).
 ### Trust and updates
 
 A hosted page can read whatever it holds keys for, and its host can change it (FORMAT.md, *A web
-client*). So (#105):
+client*). So (#105; how to host it: docs/SELF-HOSTING.md):
 
-- **Releases are immutable,** content-hashed and published with their hashes.
+- **Releases are immutable,** content-hashed and published with their hashes. The build writes
+  `release.json` (`web/vite/hosting.ts`): every file and its SHA-256. Its own SHA-256 is the
+  release's *fingerprint*, which names every byte of it. The build is reproducible (the commit's
+  time, not the clock; files sorted), so anyone can rebuild a tag and compare.
+  `scripts/build-web-release.sh` packs it; both forges' release workflows publish it, with
+  `release.json` and checksums.
 - **The service worker keeps the installed version** until the user accepts an update, so a host
-  can't swap the code under someone already using it. The first load still trusts the host:
-  people who'd rather not host it themselves.
-- **No third-party origins** and a strict CSP.
+  can't swap the code under someone already using it (`web/src/ts/release/serviceWorker.ts`).
+  The first visit installs what the host serves, checked against its `release.json`, into Cache
+  Storage; from then on the page and its code come only from there. A newer release is
+  downloaded and checked the same way, then offered with its fingerprint (`Release.elm`); "Not
+  now" keeps the old one. The first load still trusts the host: people who'd rather not host it
+  themselves.
+  - **The limit:** browsers replace a service worker whose `sw.js` changed, at least daily, and
+    the old one can't refuse, so a host that changed `sw.js` could change everything. `sw.js`
+    holds nothing per release, so it's byte for byte the same unless its code changes, and its
+    hash is in every `release.json` for anyone watching. WAICT (a browser-enforced, publicly
+    logged manifest of a site's hashes; Firefox Nightly behind a setting, late 2026) would close
+    it; `release.json` is that kind of manifest.
+- **No third-party origins** and a strict CSP (`web/src/ts/csp.ts`): only the page's own
+  scripts (no inline script, no eval; wasm allowed for #103's SQLite), `connect-src 'self' https:`
+  (PDSes are anywhere), Trusted Types (the one policy lets only this origin's script URLs
+  through). In the page's `<meta>`, so it holds on any host; as a header too (`_headers`, and
+  the service worker's responses) with `frame-ancestors 'none'`.
+- **Self-hosting is one folder.** The release is the same for every host; only
+  `client-metadata.json` (the OAuth client ID is its URL) differs, and `configure.sh` writes it
+  from a template in the release, after checking every file against `release.json`.
+- **Installable:** a web app manifest and icons, so it can be added to a home screen (which also
+  keeps Safari from clearing its storage).
 
 ### Issues, in order
 

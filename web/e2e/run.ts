@@ -5,7 +5,8 @@
 // `CHROME=/path/to/chrome` if it isn't found).
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TestNetworkNoAppView } from '@atproto/dev-env'
@@ -215,7 +216,15 @@ try {
     headless: true,
     args: process.env.E2E_PROFILE ? [`--remote-debugging-port=${profilePort}`] : [],
   })
-  const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  const refused: string[] = []
+  const newPage = async (options: Parameters<typeof browser.newPage>[0]) => {
+    const p = await browser.newPage(options)
+    p.on('console', (m) => {
+      if (/Content Security Policy|Trusted ?Type/i.test(m.text())) refused.push(m.text())
+    })
+    return p
+  }
+  const page = await newPage({ viewport: { width: 1200, height: 800 } })
   currentPage = page
   page.on('pageerror', (e) => console.log('  page error:', e.message))
   const link = (space: string, key?: string) => `${origin}/open#at=${encodeURIComponent(space)}${key ? `&key=${key}` : ''}`
@@ -337,7 +346,7 @@ try {
   })
 
   await check('a copied address opens where it was, in a new tab', async () => {
-    const copy = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+    const copy = await newPage({ viewport: { width: 1200, height: 800 } })
     try {
       await copy.goto(page.url())
       await copy.locator('.preview.source').getByText('Packing list').waitFor({ timeout: 20_000 })
@@ -506,7 +515,7 @@ try {
   })
 
   await check('on a phone, a file opens in place of the list, and closing it goes back to where the list was', async () => {
-    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    const phone = await newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
     try {
       await phone.goto(origin)
       await phone.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
@@ -585,7 +594,7 @@ try {
 
   // MARK: Signed in
 
-  const signedIn = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  const signedIn = await newPage({ viewport: { width: 1200, height: 800 } })
   currentPage = signedIn
   signedIn.on('pageerror', (e) => console.log('  page error:', e.message))
   const openFolder = async (name: string) => {
@@ -1105,7 +1114,7 @@ try {
 
   // MARK: An encrypted drive
 
-  const daves = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  const daves = await newPage({ viewport: { width: 1200, height: 800 } })
   currentPage = daves
   daves.on('pageerror', (e) => console.log('  page error:', e.message))
   /** The browser's own device record: the one that isn't the laptop's or the recovery record. */
@@ -1179,7 +1188,7 @@ try {
   })
 
   await check('the recovery key enrolls another browser, as the Mac does', async () => {
-    const other = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+    const other = await newPage({ viewport: { width: 1200, height: 800 } })
     currentPage = other
     await signIn(other, 'dave.test')
     await other.getByRole('heading', { name: 'Your drive is encrypted' }).waitFor({ timeout: 30_000 })
@@ -1207,6 +1216,73 @@ try {
     await daves.getByLabel('Handle').waitFor({ timeout: 20_000 })
     const databases = await daves.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))
     expect(!databases.includes('atdrive-device'), `databases left: ${databases.join(', ')}`)
+  })
+
+  // Trust and updates (#105): the page runs the release it installed until the person accepts
+  // another, whatever the host serves.
+  const dist = join(web, 'dist')
+  const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
+  const grouped = (fingerprint: string) => fingerprint.slice(0, 32).replace(/(.{4})(?=.)/g, '$1 ')
+  const original = { release: readFileSync(join(dist, 'release.json')), index: readFileSync(join(dist, 'index.html'), 'utf8') }
+  /** The host deploys another release: index.html changed, listed in a new release.json. */
+  const deploy = (version: string, { list = true } = {}) => {
+    const release = JSON.parse(original.release.toString()) as { version: string; files: Record<string, string> }
+    const index = original.index.replace('<title>ATDrive</title>', `<title>ATDrive</title><!-- ${version} -->`)
+    writeFileSync(join(dist, 'index.html'), index)
+    release.version = version
+    // Unlisted: release.json says index.html is still the old one, so it doesn't check out.
+    if (list) release.files['/index.html'] = sha256(index)
+    const bytes = JSON.stringify(release, null, 2) + '\n'
+    writeFileSync(join(dist, 'release.json'), bytes)
+    return sha256(bytes)
+  }
+  const updates = await newPage({ viewport: { width: 1200, height: 800 } })
+  currentPage = updates
+  const runs = (p: Page, version: string) => p.evaluate((v) => document.documentElement.innerHTML.includes(`<!-- ${v} -->`), version)
+
+  try {
+    await check('the page comes from the installed release, which the footer names by fingerprint', async () => {
+      await updates.goto(`${origin}/`)
+      await updates.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
+      const foot = updates.locator('footer')
+      await foot.getByText(grouped(sha256(original.release))).waitFor({ timeout: 10_000 })
+      deploy('9.0.0')
+      await updates.reload()
+      await foot.getByText(grouped(sha256(original.release))).waitFor({ timeout: 10_000 })
+      expect(!(await runs(updates, '9.0.0')), 'the host\'s new index.html is not what runs')
+    })
+
+    await check('a release whose files don\'t match its release.json is not offered', async () => {
+      deploy('9.0.1', { list: false })
+      await updates.getByRole('button', { name: 'Check for updates' }).click()
+      await updates.locator('footer').getByText('Up to date').waitFor({ timeout: 20_000 })
+      expect(!(await updates.getByRole('region', { name: 'Update' }).isVisible()), 'no update offered')
+    })
+
+    await check('an update waits for consent, then runs', async () => {
+      const fingerprint = deploy('9.0.0')
+      await updates.reload()
+      await updates.getByRole('button', { name: 'Check for updates' }).click()
+      const banner = updates.getByRole('region', { name: 'Update' })
+      await banner.getByText('ATDrive 9.0.0 is available').waitFor({ timeout: 20_000 })
+      expect(await banner.getByText(grouped(fingerprint)).isVisible(), 'the banner shows its fingerprint')
+      await updates.screenshot({ path: join(out, 'update.png') })
+      // Put off: the footer keeps it, and a reload still runs the installed release (and asks again).
+      await banner.getByRole('button', { name: 'Not now' }).click()
+      await updates.locator('footer').getByRole('button', { name: 'update' }).waitFor({ timeout: 5_000 })
+      await updates.reload()
+      expect(!(await runs(updates, '9.0.0')), 'put off, it still runs the installed release')
+      await banner.getByRole('button', { name: 'Update' }).click()
+      await updates.locator('footer').getByText(grouped(fingerprint)).waitFor({ timeout: 20_000 })
+      expect(await runs(updates, '9.0.0'), 'after the yes, it runs the new release')
+    })
+  } finally {
+    writeFileSync(join(dist, 'release.json'), original.release)
+    writeFileSync(join(dist, 'index.html'), original.index)
+  }
+
+  await check('the CSP refused nothing', async () => {
+    expect(refused.length === 0, refused.join('\n'))
   })
 
   await browser.close()

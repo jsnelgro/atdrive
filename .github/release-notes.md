@@ -20,4 +20,6 @@ atdrive login alice.example.com
 
 **Mac (the command line only):** `atdrive-__VERSION__-macos-arm64.tar.gz`. Unpack it as above. If macOS says it can't check it for malware: `xattr -d com.apple.quarantine ~/.local/bin/atdrive`.
 
-**Checking a download:** every file has its checksum next to it (`<file>.sha256`). `shasum -a 256 -c <file>.sha256` (`sha256sum -c` on Linux) says OK if they match. The Linux files also have a build attestation: `gh attestation verify <file> -R __REPO__`.
+**The web client, on your own host:** `atdrive-web-__VERSION__.tar.gz` is the whole site, for any static host. Unpack it, run `./configure.sh https://<your host>`, and upload `site/`. See [Hosting ATDrive's web client](https://github.com/__REPO__/blob/main/docs/SELF-HOSTING.md). The checksum of `atdrive-web-__VERSION__.release.json` (in its `.sha256`) is this release's fingerprint: the page shows it in its footer, and before an update.
+
+**Checking a download:** every file has its checksum next to it (`<file>.sha256`). `shasum -a 256 -c <file>.sha256` (`sha256sum -c` on Linux) says OK if they match. The Linux and web files also have a build attestation: `gh attestation verify <file> -R __REPO__`.
