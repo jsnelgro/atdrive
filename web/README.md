@@ -26,7 +26,7 @@ address opens the same folder or file: `/#/Photos/beach.jpg` in your drive,
 percent-encoded, and always in the fragment, like the link key: names are private too, and a
 fragment never reaches a server. A name two items in one folder share is followed by `;<ID>`.
 Folders and files are links (`<a href>`), so they open in a new tab and copy like any link;
-signing in comes back to the address you started from.
+signing in (at the top right, on any page) comes back to the address you started from. Signed in, the top right shows your avatar and display name, from your `app.bsky.actor.profile` on your own PDS (`identity:profile`: the avatar is fetched from the PDS, not a CDN, checked against its CID, and shown as a `data:` URL; only JPEG, PNG or WebP).
 
 **Signing in** uses atproto OAuth, from the worker (`src/ts/services/auth.ts`; the client's
 metadata is `src/ts/oauthMetadata.ts`). On localhost it's a loopback client, which needs nothing

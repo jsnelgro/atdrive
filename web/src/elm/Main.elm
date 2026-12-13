@@ -28,7 +28,7 @@ import Location
 import MarkdownView
 import Mime
 import Process
-import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, Progress, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
+import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, Profile, Progress, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
 import Release
 import Set exposing (Set)
 import Task
@@ -101,7 +101,27 @@ type alias Model =
     , pins : Set String
     , available : Set String
     , visible : Bool
+    , signIn : SignInForm
+    , panel : Maybe Panel
+    , profile : Maybe Profile
     }
+
+
+{-| Signing in, from the page's top right: the handle typed, why it didn't work, and whether
+it's under way.
+-}
+type alias SignInForm =
+    { handle : String
+    , problem : Maybe String
+    , busy : Bool
+    }
+
+
+{-| What's open from the page's top right: signing in, or the account's menu.
+-}
+type Panel
+    = SignInPanel
+    | AccountPanel
 
 
 type AccountState
@@ -132,20 +152,22 @@ type alias LockScreen =
     }
 
 
-{-| The start page, signed out: signing in, or opening a link.
+{-| The start page, signed out: opening a link (signing in is at the top right).
 -}
 type alias HomeForm =
     { input : String
     , problem : Maybe String
-    , handle : String
-    , signInProblem : Maybe String
-    , signingIn : Bool
     }
 
 
 emptyForm : HomeForm
 emptyForm =
-    { input = "", problem = Nothing, handle = "", signInProblem = Nothing, signingIn = False }
+    { input = "", problem = Nothing }
+
+
+emptySignIn : SignInForm
+emptySignIn =
+    { handle = "", problem = Nothing, busy = False }
 
 
 {-| A share or your drive, open. `link`: a share's own address (`Link.webUrl`, without a path).
@@ -282,6 +304,8 @@ type Msg
     | TypedHandle String
     | SubmittedSignIn
     | SignOutClicked
+    | TogglePanel Panel
+    | ClosePanel
     | FromWorker Decode.Value
     | GotZone Time.Zone
     | SortBy Sort.Key
@@ -387,6 +411,9 @@ init flags url key =
         , pins = Set.empty
         , available = Set.empty
         , visible = True
+        , signIn = emptySignIn
+        , panel = Nothing
+        , profile = Nothing
         }
         |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here, Task.perform Tick Time.now ])
 
@@ -700,7 +727,7 @@ update msg model =
             ( model, Nav.load url )
 
         UrlChanged url ->
-            route url model
+            route url { model | panel = Nothing }
 
         Typed input ->
             mapForm (\form -> ( { form | input = input, problem = Nothing }, Cmd.none )) model
@@ -725,24 +752,54 @@ update msg model =
                 model
 
         TypedHandle handle ->
-            mapForm (\form -> ( { form | handle = handle, signInProblem = Nothing }, Cmd.none )) model
+            let
+                form =
+                    model.signIn
+            in
+            ( { model | signIn = { form | handle = handle, problem = Nothing } }, Cmd.none )
 
         SubmittedSignIn ->
-            mapForm
-                (\form ->
-                    if String.isEmpty (String.trim form.handle) then
-                        ( form, Cmd.none )
+            let
+                form =
+                    model.signIn
+            in
+            if String.isEmpty (String.trim form.handle) || form.busy then
+                ( model, Cmd.none )
 
-                    else
-                        -- Back here once signed in: a pasted address into your drive still goes there.
-                        ( { form | signingIn = True, signInProblem = Nothing }
-                        , send (SignIn { input = form.handle, returnTo = fromPath model.url })
-                        )
+            else
+                -- Back here once signed in: a pasted address into your drive, or a share's
+                -- page, still goes there.
+                ( { model | signIn = { form | busy = True, problem = Nothing } }
+                , send (SignIn { input = form.handle, returnTo = fromPath model.url })
                 )
-                model
 
         SignOutClicked ->
-            ( model, send SignOut )
+            ( { model | panel = Nothing }, send SignOut )
+
+        TogglePanel which ->
+            if model.panel == Just which then
+                ( { model | panel = Nothing }, focusPanelButton which )
+
+            else
+                ( { model | panel = Just which }
+                , Browser.Dom.focus
+                    (case which of
+                        SignInPanel ->
+                            "handle"
+
+                        AccountPanel ->
+                            "sign-out"
+                    )
+                    |> Task.attempt (\_ -> NoOp)
+                )
+
+        ClosePanel ->
+            case model.panel of
+                Just which ->
+                    ( { model | panel = Nothing }, focusPanelButton which )
+
+                Nothing ->
+                    ( model, Cmd.none )
 
         FromWorker value ->
             case Decode.decodeValue Protocol.fromWorkerDecoder value of
@@ -1211,7 +1268,12 @@ fromTheWorker fromWorkerMessage model =
         ( SignedIn { account, returnTo }, _ ) ->
             let
                 signedIn =
-                    { model | account = In account }
+                    { model
+                        | account = In account
+                        , signIn = emptySignIn
+                        , panel = Nothing
+                        , profile = model.profile |> Maybe.andThen (keepIf (\p -> p.did == account.did))
+                    }
             in
             if model.url.path == "/oauth/callback" then
                 ( signedIn, Nav.replaceUrl model.key (returnTo |> Maybe.andThen ownPage |> Maybe.withDefault "/") )
@@ -1222,7 +1284,7 @@ fromTheWorker fromWorkerMessage model =
         ( SignedOut, _ ) ->
             let
                 signedOut =
-                    { model | account = Out, pending = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty }
+                    { model | account = Out, profile = Nothing, panel = Nothing, pending = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty }
             in
             case model.page of
                 Viewing viewer ->
@@ -1234,6 +1296,18 @@ fromTheWorker fromWorkerMessage model =
 
                 _ ->
                     route model.url signedOut
+
+        ( GotProfile profile, _ ) ->
+            case model.account of
+                In account ->
+                    if account.did == profile.did then
+                        ( { model | profile = Just profile }, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
 
         ( PendingShares shares, _ ) ->
             ( { model | pending = shares }, Cmd.none )
@@ -1321,11 +1395,16 @@ fromTheWorker fromWorkerMessage model =
         ( SignInFailed { message }, SigningIn ) ->
             ( { model | page = Failed { title = "Couldn't sign in", detail = message } }, Cmd.none )
 
-        ( SignInFailed { message }, Home form ) ->
-            ( { model | page = Home { form | signInProblem = Just message, signingIn = False } }, Cmd.none )
-
         ( SignInFailed _, Starting ) ->
             route model.url { model | account = Out }
+
+        ( SignInFailed { message }, _ ) ->
+            if model.signIn.busy then
+                -- Signing in from the top right: why, there.
+                ( { model | signIn = { handle = model.signIn.handle, problem = Just message, busy = False }, panel = Just SignInPanel }, Cmd.none )
+
+            else
+                ( model, Cmd.none )
 
         ( FileReady { file, url, downloadUrl }, Viewing _ ) ->
             mapViewer
@@ -1846,47 +1925,217 @@ view model =
     , body =
         [ div [ class "app" ]
             [ header [ class "top" ]
-                [ a [ class "wordmark", href "/" ] [ text "ATDrive" ]
-                , accountArea model
+                [ div [ class "bar" ]
+                    [ a [ class "wordmark", href "/" ] [ span [ class "logo", Attr.attribute "aria-hidden" "true" ] [], text "ATDrive" ]
+                    , accountArea model
+                    ]
                 ]
-            , Release.banner ReleaseMsg model.release
-            , main_ [] [ page model ]
-            , footer [ class "foot" ]
-                (Release.footerText ReleaseMsg model.release
-                    ++ [ text
-                            (" · built "
-                                ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
-                                ++ " from "
-                                ++ model.commit
-                            )
-                       ]
-                )
+            , div [ class "body" ]
+                [ Release.banner ReleaseMsg model.release
+                , main_ [] [ page model ]
+                , footer [ class "foot" ]
+                    (Release.footerText ReleaseMsg model.release
+                        ++ [ text
+                                (" · built "
+                                    ++ (Timestamp.parse model.built |> Maybe.map (Timestamp.formatDateTime model.zone) |> Maybe.withDefault model.built)
+                                    ++ " from "
+                                    ++ model.commit
+                                )
+                           ]
+                    )
+                ]
             ]
         ]
     }
 
 
-{-| Who's signed in, and signing out; or a way to sign in.
+{-| The page's top right: who's signed in (their avatar, which opens a menu with signing out);
+or signing in, which opens where it is.
 -}
 accountArea : Model -> Html Msg
 accountArea model =
+    let
+        isOpen which =
+            model.panel == Just which
+    in
     case model.account of
         In account ->
+            let
+                shown =
+                    model.profile |> Maybe.andThen (keepIf (\p -> p.did == account.did))
+
+                handle =
+                    Maybe.map ((++) "@") account.handle
+
+                name =
+                    shown |> Maybe.andThen .name |> orElse handle |> Maybe.withDefault account.did
+            in
             div [ class "account" ]
-                [ span [ class "who", Attr.title account.did ] [ text (Maybe.map ((++) "@") account.handle |> Maybe.withDefault account.did) ]
-                , button [ class "link", onClick SignOutClicked ] [ text "Sign out" ]
+                [ button
+                    [ class "avatar-button"
+                    , Attr.id "account-button"
+                    , onClick (TogglePanel AccountPanel)
+                    , Attr.attribute "aria-label" "Account"
+                    , Attr.attribute "aria-haspopup" "dialog"
+                    , Attr.attribute "aria-expanded" (boolText (isOpen AccountPanel))
+                    , Attr.title name
+                    ]
+                    [ avatar shown name ]
+                , if isOpen AccountPanel then
+                    panelView "Account"
+                        [ div [ class "who" ]
+                            [ avatar shown name
+                            , div [ class "names" ]
+                                [ span [ class "name" ] [ text name ]
+                                , span [ class "muted", Attr.title account.did ]
+                                    [ text
+                                        (if Just name == handle then
+                                            account.did
+
+                                         else
+                                            Maybe.withDefault account.did handle
+                                        )
+                                    ]
+                                ]
+                            ]
+                        , button [ class "panel-item", Attr.id "sign-out", onClick SignOutClicked ] [ text "Sign out" ]
+                        ]
+
+                  else
+                    text ""
                 ]
 
         Out ->
-            case model.page of
-                Home _ ->
-                    text ""
+            div [ class "account" ]
+                [ button
+                    [ class "primary compact"
+                    , Attr.id "sign-in-button"
+                    , onClick (TogglePanel SignInPanel)
+                    , Attr.attribute "aria-haspopup" "dialog"
+                    , Attr.attribute "aria-expanded" (boolText (isOpen SignInPanel))
+                    ]
+                    [ text "Sign in" ]
+                , if isOpen SignInPanel then
+                    signInPanel model.signIn
 
-                _ ->
-                    a [ class "account subtle", href "/" ] [ text "Sign in" ]
+                  else
+                    text ""
+                ]
 
         Checking ->
-            text ""
+            -- Holds the place, so the bar doesn't move once it's known.
+            div [ class "account checking", Attr.attribute "aria-hidden" "true" ] []
+
+
+{-| A panel that opens from the top right, over the page: a click outside it, or Escape, closes
+it.
+-}
+panelView : String -> List (Html Msg) -> Html Msg
+panelView label content =
+    div []
+        [ div [ class "panel-backdrop", onClick ClosePanel ] []
+        , div
+            [ class "panel"
+            , Attr.attribute "role" "dialog"
+            , Attr.attribute "aria-label" label
+            , Html.Events.on "keydown"
+                (Decode.field "key" Decode.string
+                    |> Decode.andThen
+                        (\key ->
+                            if key == "Escape" then
+                                Decode.succeed ClosePanel
+
+                            else
+                                Decode.fail key
+                        )
+                )
+            ]
+            content
+        ]
+
+
+signInPanel : SignInForm -> Html Msg
+signInPanel form_ =
+    panelView "Sign in"
+        [ form [ onSubmit SubmittedSignIn, class "stack" ]
+            [ label [ Attr.for "handle" ] [ text "Handle" ]
+            , input
+                [ Attr.id "handle"
+                , Attr.value form_.handle
+                , onInput TypedHandle
+                , Attr.placeholder "you.bsky.social"
+                , Attr.attribute "autocomplete" "username"
+                , Attr.attribute "autocapitalize" "none"
+                , Attr.spellcheck False
+                ]
+                []
+            , button [ Attr.type_ "submit", class "primary", Attr.disabled form_.busy ]
+                [ text
+                    (if form_.busy then
+                        "Continuing…"
+
+                     else
+                        "Continue"
+                    )
+                ]
+            ]
+        , case form_.problem of
+            Just problem ->
+                p [ class "problem", Attr.attribute "role" "alert" ] [ text problem ]
+
+            Nothing ->
+                text ""
+        ]
+
+
+{-| The account's picture: its avatar, or the first letter of its name.
+-}
+avatar : Maybe Profile -> String -> Html msg
+avatar shown name =
+    case shown |> Maybe.andThen .avatar of
+        Just url ->
+            span [ class "avatar" ] [ img [ Attr.src url, Attr.alt "" ] [] ]
+
+        Nothing ->
+            span [ class "avatar initial", Attr.attribute "aria-hidden" "true" ]
+                [ text
+                    (name
+                        |> (\n ->
+                                if String.startsWith "@" n then
+                                    String.dropLeft 1 n
+
+                                else if String.startsWith "did:" n then
+                                    "?"
+
+                                else
+                                    n
+                           )
+                        |> String.left 1
+                        |> String.toUpper
+                    )
+                ]
+
+
+focusPanelButton : Panel -> Cmd Msg
+focusPanelButton which =
+    Browser.Dom.focus
+        (case which of
+            SignInPanel ->
+                "sign-in-button"
+
+            AccountPanel ->
+                "account-button"
+        )
+        |> Task.attempt (\_ -> NoOp)
+
+
+keepIf : (a -> Bool) -> a -> Maybe a
+keepIf good a =
+    if good a then
+        Just a
+
+    else
+        Nothing
 
 
 spinner : Html msg
@@ -1951,33 +2200,7 @@ page model =
             spinner
 
         Home home ->
-            div [ class "home" ]
-                [ section [ class "card" ]
-                    [ h1 [] [ text "Sign in" ]
-                    , form [ onSubmit SubmittedSignIn, class "paste" ]
-                        [ label [ Attr.for "handle", class "visually-hidden" ] [ text "Handle" ]
-                        , input
-                            [ Attr.id "handle"
-                            , Attr.value home.handle
-                            , onInput TypedHandle
-                            , Attr.placeholder "you.bsky.social"
-                            , Attr.autofocus True
-                            , Attr.attribute "autocomplete" "username"
-                            , Attr.attribute "autocapitalize" "none"
-                            , Attr.spellcheck False
-                            ]
-                            []
-                        , button [ Attr.type_ "submit", class "primary", Attr.disabled home.signingIn ] [ text "Sign in" ]
-                        ]
-                    , case home.signInProblem of
-                        Just problem ->
-                            p [ class "problem", Attr.attribute "role" "alert" ] [ text problem ]
-
-                        Nothing ->
-                            text ""
-                    ]
-                , linkForm home
-                ]
+            linkForm home
 
         Opening { source } ->
             case ( source, model.reading ) of
@@ -2085,10 +2308,14 @@ codeField name code =
     div [ class "field" ] [ span [ class "label" ] [ text name ], span [ class "code" ] [ text code ] ]
 
 
+{-| The start page, signed out: a link to open, the one thing to do here (signing in is at the
+top right, as everywhere). The page says what to do by its shape, not in sentences.
+-}
 linkForm : HomeForm -> Html Msg
 linkForm home =
-    section [ class "card" ]
-        [ h2 [] [ text "Open a shared link" ]
+    section [ class "landing" ]
+        [ div [ class "landing-mark", Attr.attribute "aria-hidden" "true" ] [ span [ class "logo" ] [] ]
+        , h1 [] [ text "Open a shared link" ]
         , form [ onSubmit Submitted, class "paste" ]
             [ label [ Attr.for "link", class "visually-hidden" ] [ text "Link" ]
             , input
@@ -2433,6 +2660,10 @@ searchBar model viewer =
                     ((if count == 1 then
                         "1 found"
 
+                      else if Maybe.map .more viewer.found == Just True then
+                        -- Only the best matches by name were asked for: there are more.
+                        String.fromInt count ++ "+ found"
+
                       else
                         String.fromInt count ++ " found"
                      )
@@ -2441,12 +2672,6 @@ searchBar model viewer =
 
                             else
                                 " in " ++ here
-                           )
-                        ++ (if Maybe.map .more viewer.found == Just True then
-                                " (the best " ++ String.fromInt searchLimit ++ " matches by name: type more to narrow it down)"
-
-                            else
-                                ""
                            )
                     )
                 , if viewer.folder == Nothing then
@@ -2880,15 +3105,31 @@ iconClass node =
             "shared"
 
         File ->
-            case Mime.preview (Mime.fromName node.name) of
-                Mime.Image ->
+            let
+                mimeType =
+                    Mime.fromName node.name
+            in
+            case ( Mime.preview mimeType, Mime.category mimeType ) of
+                ( _, Mime.ImageFile ) ->
                     "image"
 
-                Mime.Video ->
+                ( _, Mime.VideoFile ) ->
                     "video"
 
-                Mime.Audio ->
+                ( _, Mime.AudioFile ) ->
                     "audio"
+
+                ( Mime.Pdf, _ ) ->
+                    "pdf"
+
+                ( _, Mime.ArchiveFile ) ->
+                    "archive"
+
+                ( Mime.Text, _ ) ->
+                    "text"
+
+                ( _, Mime.DocumentFile ) ->
+                    "text"
 
                 _ ->
                     "file"
@@ -2928,7 +3169,7 @@ fileView model viewer node =
                 ]
             ]
         , if unavailable then
-            p [ class "problem" ] [ text "Not available offline: it opens once you're online." ]
+            p [ class "problem" ] [ text "Not available offline" ]
 
           else
             text ""
@@ -3096,7 +3337,7 @@ textPreview model viewer node =
             case node.size of
                 Just size ->
                     if size > textLimit then
-                        p [ class "muted note" ] [ text ("Showing the first " ++ formatSize textLimit ++ " of " ++ formatSize size ++ ". Download it for the rest.") ]
+                        p [ class "muted note" ] [ text ("Showing the first " ++ formatSize textLimit ++ " of " ++ formatSize size) ]
 
                     else
                         text ""
@@ -3201,7 +3442,12 @@ preview model viewer node kind url =
             textPreview model viewer node
 
         Mime.NoPreview ->
-            p [ class "muted no-preview" ] [ text "There's no preview for this kind of file." ]
+            -- What it is, by its icon and its kind; the Download button is under it.
+            div [ class "preview none" ]
+                [ span [ class ("icon " ++ iconClass node), Attr.attribute "aria-hidden" "true" ] []
+                , span [ class "muted" ]
+                    [ text (String.join " · " (List.filterMap identity [ Mime.describe node.name, Maybe.map formatSize node.size ])) ]
+                ]
 
 
 

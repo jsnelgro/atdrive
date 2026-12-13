@@ -33,6 +33,29 @@ export async function createAccount(pds: Pds, handle: string): Promise<Account> 
   return call(pds, 'com.atproto.server.createAccount', { handle, email: `${handle}@example.com`, password: 'password' })
 }
 
+/** Gives an account a profile (`app.bsky.actor.profile`, as Bluesky writes it): a display name,
+ * and an avatar uploaded as a blob. */
+export async function setProfile(pds: Pds, account: Account, profile: { displayName: string; avatar: Uint8Array; type: string }) {
+  const upload = await fetch(`${pds.url}/xrpc/com.atproto.repo.uploadBlob`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${account.accessJwt}`, 'content-type': profile.type },
+    body: profile.avatar,
+  })
+  if (!upload.ok) throw new Error(`uploadBlob: ${upload.status} ${await upload.text()}`)
+  const blob = ((await upload.json()) as { blob: unknown }).blob
+  await call(
+    pds,
+    'com.atproto.repo.putRecord',
+    {
+      repo: account.did,
+      collection: 'app.bsky.actor.profile',
+      rkey: 'self',
+      record: { $type: 'app.bsky.actor.profile', displayName: profile.displayName, avatar: blob },
+    },
+    account.accessJwt,
+  )
+}
+
 const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64').replace(/=+$/, '')
 const b64url = (bytes: Uint8Array) => b64(bytes).replace(/\+/g, '-').replace(/\//g, '_')
 const bytes$ = (bytes: Uint8Array) => ({ $bytes: b64(bytes) })
