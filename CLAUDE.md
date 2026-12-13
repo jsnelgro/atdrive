@@ -102,7 +102,8 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
     (`SpaceData` reads it, `SpaceTree` lays it out as files, by app, space and record type).
     `SpacesFolder` (in `Mounts.swift`) puts it in the joined drive as a read-only folder
     (`#spaces/…` node IDs), so the CLI, sync and the Mac show it like any folder. Off unless
-    `spaces.enabled`; `spaces.include`/`exclude` in config.toml say which spaces.
+    `spaces.enabled`; `spaces.include`/`exclude` in config.toml say which spaces. The web
+    client's is `web/src/elm/Drive/Spaces.elm` (same layout and IDs): change the two together.
   - `StoredRecords.swift`: the **only** place records become stored values and back. A record is
     plain or sealed and says which; `Drive.mode` (from the settings record) picks the form for
     writes. `DriveKeys.swift`: opening a drive, keys, devices. `Encryption.swift`: turning

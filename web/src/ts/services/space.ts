@@ -52,6 +52,10 @@ export type Session =
       delegated: boolean
       credential?: { token: string; keypair: P256Keypair; expires: number }
       renewing?: Promise<void>
+      /** Where reads go, if not to the host: a writer's own PDS, where their repo is (`via`). */
+      reader?: string
+      /** Whose credential this uses (`via`): it's asked for, and renewed, there. */
+      base?: CredentialSession
     })
   | (Common & { kind: 'own' })
 
@@ -77,6 +81,14 @@ export function wire(space: string): string {
   const m = /^at:\/\/([^/]+)\/space\/([^/]+)\/([^/]+)$/.exec(space)
   if (!m) throw new Error(`not a space address: ${space}`)
   return `at:space/${m[1]}/${m[2]}/${m[3]}`
+}
+
+/** `at:space/<did>/<type>/<key>` (as the PDS writes it) or `at://…` → `at://<did>/space/<type>/<key>`;
+ * `undefined` if it's neither. */
+export function local(space: string): string | undefined {
+  const wireForm = /^at:space\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(space)
+  if (wireForm) return `at://${wireForm[1]}/space/${wireForm[2]}/${wireForm[3]}`
+  return /^at:\/\/[^/]+\/space\/[^/]+\/[^/]+$/.test(space) ? space : undefined
 }
 
 /** When a credential (a JWT) expires: its `exp`, or 10 minutes from now if it doesn't say. */
@@ -147,7 +159,8 @@ async function authorize(s: CredentialSession): Promise<void> {
   s.credential = { token: credential, keypair, expires: expiry(credential) }
 }
 
-async function credential(s: CredentialSession, renew: boolean) {
+async function credential(via: CredentialSession, renew: boolean) {
+  const s = via.base ?? via
   if (!renew && s.credential && s.credential.expires - Date.now() > 30_000) return s.credential
   s.renewing ??= authorize(s).finally(() => {
     s.renewing = undefined
@@ -177,7 +190,7 @@ export async function signed(
       keypair,
     })
     try {
-      return await xrpc(host ?? s.host, method, { ...call, headers: { ...call.headers, ...headers } })
+      return await xrpc(host ?? s.reader ?? s.host, method, { ...call, headers: { ...call.headers, ...headers } })
     } catch (e) {
       if (renew || !isCredentialRefused(e)) throw e
     }
@@ -276,6 +289,9 @@ export const spaceHandlers: Pick<
   | 'space:changes'
   | 'space:listWriters'
   | 'space:listRecords'
+  | 'space:via'
+  | 'space:listSpaces'
+  | 'space:typeTitle'
   | 'space:disconnect'
 > = {
   'space:connect': async ({ space, pds, delegated }) => {
@@ -308,6 +324,47 @@ export const spaceHandlers: Pick<
     const id = randomId()
     sessions.set(id, s)
     return { session: id }
+  },
+
+  'space:via': ({ session: id, pds }) => {
+    const s = session(id)
+    const via: Session = s.kind === 'credential' ? { ...s, credential: undefined, renewing: undefined, reader: pds, base: s.base ?? s } : s
+    const made = randomId()
+    sessions.set(made, via)
+    return { session: made }
+  },
+
+  'space:listSpaces': async () => {
+    try {
+      const spaces: { space: string; repoRev?: string }[] = []
+      let cursor: string | undefined
+      do {
+        const page = (await (
+          await ownCall('com.atproto.space.listSpaces', { params: { limit: '100', ...(cursor ? { cursor } : {}) } })
+        ).json()) as { spaces: { space: string; repoRev?: string }[]; cursor?: string }
+        for (const listed of page.spaces) {
+          const at = local(listed.space)
+          if (at) spaces.push({ space: at, ...(listed.repoRev ? { repoRev: listed.repoRev } : {}) })
+        }
+        cursor = page.spaces.length ? page.cursor : undefined
+      } while (cursor)
+      return { spaces }
+    } catch (e) {
+      return { error: spaceError(e) }
+    }
+  },
+
+  'space:typeTitle': async ({ nsid }) => {
+    try {
+      const response = await ownCall('com.atproto.lexicon.resolveLexicon', { params: { nsid } })
+      const { schema } = (await response.json()) as { schema?: { defs?: { main?: { type?: string; title?: unknown } } } }
+      const main = schema?.defs?.main
+      return main?.type === 'space' && typeof main.title === 'string' && main.title.trim() ? { title: main.title.trim() } : {}
+    } catch (e) {
+      // Not a lexicon anyone published (or no such method): it has no title.
+      if (e instanceof XrpcError && e.status !== 401 && (e.status < 500 || e.status === 501)) return {}
+      return { error: spaceError(e) }
+    }
   },
 
   'space:confirm': async ({ session: id }) => {

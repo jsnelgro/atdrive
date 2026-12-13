@@ -10,7 +10,7 @@ import type { ToServiceWorker, ToWorker } from '../fileProtocol.ts'
 import { randomId, toHex } from '../util/bytes.ts'
 import { getChunk, plainSize } from './cache.ts'
 
-type Plan = FilesRegisterArgs & { starts: number[] }
+type Plan = FilesRegisterArgs & { starts: number[]; bytes?: Uint8Array }
 
 const plans = new Map<string, Plan>()
 /** This tab's worker, as file URLs name it. */
@@ -34,7 +34,9 @@ export const filesHandlers: Pick<Handlers, 'files:register'> = {
       starts.push(offset)
       offset += plainSize(chunk)
     }
-    plans.set(token, { ...args, starts })
+    // A file held here as text (a record, as JSON): its bytes, and their length.
+    const bytes = args.text === undefined ? undefined : new TextEncoder().encode(args.text)
+    plans.set(token, { ...args, starts, ...(bytes ? { bytes, size: bytes.length } : {}) })
     const url = `/file/${tab}.${token}/${encodeURIComponent(args.name)}`
     return { url, downloadUrl: `${url}?download=1` }
   },
@@ -90,6 +92,10 @@ export function parseRange(header: string | null, size: number): { start: number
 
 /** The bytes of `plan` from `start` to `end` (inclusive), chunk by chunk, one fetched ahead. */
 async function* stream(plan: Plan, start: number, end: number): AsyncGenerator<Uint8Array> {
+  if (plan.bytes) {
+    yield plan.bytes.slice(start, end + 1)
+    return
+  }
   const whole = start === 0 && end === plan.size - 1 && plan.sha256 !== undefined
   const hash = whole ? sha256.create() : undefined
   const wanted = plan.chunks.map((_, i) => i).filter((i) => {

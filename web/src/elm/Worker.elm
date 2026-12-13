@@ -25,16 +25,19 @@ import Drive.Inbox as Inbox
 import Drive.Offline as Offline
 import Drive.Search as Search
 import Drive.Share as Share exposing (Share)
+import Drive.Spaces as Spaces
 import Drive.Sync as Sync
 import Drive.Tree as Tree
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Link
+import Mime
 import Protocol exposing (FromWorker(..), ToWorker(..))
 import Service.Auth as Auth
 import Service.Cache as Cache
 import Service.Files as Files
 import Service.Identity as Identity
+import Service.Space as Space
 import Service.Store as Store
 import Set exposing (Set)
 import Task
@@ -88,6 +91,9 @@ type alias Model =
   - `waiting`: the page's requests for the drive, answered once it's built.
   - `unsaved`: what syncs took in, saved once the drive they built is shown (`saveSynced`);
     `unannounced`: the other tabs are told it changed once it's saved.
+  - `spacesOn`: the Spaces folder is shown (a setting of this browser's, kept with the drive);
+    `spaces`: what's in it, as last read (`Drive.Spaces`), kept too; `spaceSessions`: how its
+    spaces are read, made as they're needed.
 
 -}
 type alias Drive =
@@ -114,6 +120,10 @@ type alias Drive =
     , askedPending : Bool
     , unsaved : List Sync.Save
     , unannounced : Bool
+    , spacesOn : Bool
+    , spaces : Maybe Spaces.Snapshot
+    , spaceSessions : Spaces.Sessions
+    , readingSpaces : Bool
     }
 
 
@@ -159,6 +169,10 @@ newDrive did =
     , askedPending = False
     , unsaved = []
     , unannounced = False
+    , spacesOn = False
+    , spaces = Nothing
+    , spaceSessions = Dict.empty
+    , readingSpaces = False
     }
 
 
@@ -168,6 +182,15 @@ type alias Loaded =
     , kept : List Sync.Kept
     , pins : List String
     , me : Maybe Identity.ResolveDidResult
+    , spaces : KeptSpaces
+    }
+
+
+{-| The Spaces folder's setting, and what's in it, as kept.
+-}
+type alias KeptSpaces =
+    { on : Bool
+    , snapshot : Maybe Spaces.Snapshot
     }
 
 
@@ -197,7 +220,7 @@ type Msg
     | SignOutDone (ConcurrentTask.Response Never ())
     | PendingFound (ConcurrentTask.Response Never (List Inbox.Pending))
     | DriveLoaded String (ConcurrentTask.Response Never Loaded)
-    | Reloaded String (ConcurrentTask.Response Never ( List Sync.Kept, List String ))
+    | Reloaded String (ConcurrentTask.Response Never { kept : List Sync.Kept, pins : List String, spaces : KeptSpaces })
     | HomeBuilt String (ConcurrentTask.Response Home.Problem Home)
     | SyncAt Bool Time.Posix
     | Synced String (ConcurrentTask.Response Never (List SpaceSynced))
@@ -207,6 +230,8 @@ type Msg
     | Fetched String String (ConcurrentTask.Response Never ( Maybe Sync.Target, Result Cache.Error () ))
     | Searched Int Int String (ConcurrentTask.Response Store.Error (List String))
     | Saved String Bool (ConcurrentTask.Response Never ())
+    | SpacesRead String (ConcurrentTask.Response Never ( Spaces.Snapshot, Spaces.Sessions ))
+    | PreparedSpaceFile { request : Int, file : String } (ConcurrentTask.Response Never ( List ( String, String ), Result String Files.RegisterResult ))
     | Done (ConcurrentTask.Response Never ())
     | OnProgress ( ConcurrentTask.Pool Msg, Cmd Msg )
 
@@ -277,6 +302,7 @@ update msg model =
                                     , isFile = share.isFile
                                     , tree = share.tree
                                     , held = Dict.empty
+                                    , partial = Dict.empty
                                     , owners = Dict.empty
                                     }
                                 }
@@ -394,31 +420,61 @@ update msg model =
                                 , me = loaded.me
                                 , kept = loaded.kept |> List.map (\k -> ( k.space, k )) |> Dict.fromList
                                 , pins = Set.fromList loaded.pins
+                                , spacesOn = loaded.spaces.on
+                                , spaces = loaded.spaces.snapshot
                             }
 
                         withLeader =
                             { model | leader = model.leader || loaded.leader }
                     in
-                    if Dict.member (Home.homeSpace did) loadedDrive.kept then
+                    (if Dict.member (Home.homeSpace did) loadedDrive.kept then
                         -- What's kept opens at once; then it's brought up to date.
                         build loadedDrive withLeader |> andThen (askSync False)
 
-                    else
+                     else
                         -- Nothing kept yet: the first sync brings it.
                         requestSync True ( loadedDrive, withLeader )
+                    )
+                        |> andAlso (reply (SpacesShown { on = loaded.spaces.on }))
 
         DriveLoaded _ _ ->
             ( model, Cmd.none )
 
-        Reloaded did (ConcurrentTask.Success ( kept, pins )) ->
+        Reloaded did (ConcurrentTask.Success reloaded) ->
             forDrive did model <|
                 \drive ->
+                    let
+                        turnedOn =
+                            reloaded.spaces.on && not drive.spacesOn
+                    in
                     build
                         { drive
-                            | kept = kept |> List.map (\k -> ( k.space, k )) |> Dict.fromList
-                            , pins = Set.fromList pins
+                            | kept = reloaded.kept |> List.map (\k -> ( k.space, k )) |> Dict.fromList
+                            , pins = Set.fromList reloaded.pins
+                            , spacesOn = reloaded.spaces.on
+                            , spaces =
+                                -- What this tab read itself, if it reads them.
+                                if syncs model drive && reloaded.spaces.on then
+                                    orElse reloaded.spaces.snapshot drive.spaces
+
+                                else
+                                    reloaded.spaces.snapshot
                         }
                         model
+                        |> andAlso
+                            (if reloaded.spaces.on /= drive.spacesOn then
+                                reply (SpacesShown { on = reloaded.spaces.on })
+
+                             else
+                                Cmd.none
+                            )
+                        |> andThen
+                            (if turnedOn then
+                                askSync True
+
+                             else
+                                \m -> ( m, Cmd.none )
+                            )
 
         Reloaded _ _ ->
             ( model, Cmd.none )
@@ -431,6 +487,7 @@ update msg model =
                 Just drive ->
                     if syncs model drive then
                         startSync force (Time.posixToMillis now) drive model
+                            |> andThen (readSpaces force (Time.posixToMillis now))
 
                     else
                         ( model, Cmd.none )
@@ -511,6 +568,51 @@ update msg model =
 
             else
                 ( model, Cmd.none )
+
+        SpacesRead did (ConcurrentTask.Success ( snapshot, sessions )) ->
+            forDrive did model <|
+                \drive ->
+                    if not drive.spacesOn then
+                        -- Turned off meanwhile.
+                        ( { model | drive = Just { drive | readingSpaces = False } }, Cmd.none )
+
+                    else
+                        let
+                            changed =
+                                Maybe.map spacesFingerprint drive.spaces /= Just (spacesFingerprint snapshot)
+
+                            updated =
+                                { drive | spaces = Just snapshot, spaceSessions = sessions, readingSpaces = False }
+                        in
+                        (if changed then
+                            build updated model
+
+                         else
+                            ( { model | drive = Just updated }, Cmd.none )
+                        )
+                            |> andThen (keepSpaces updated changed)
+
+        SpacesRead did _ ->
+            forDrive did model <| \drive -> ( { model | drive = Just { drive | readingSpaces = False } }, Cmd.none )
+
+        PreparedSpaceFile { request, file } response ->
+            case response of
+                ConcurrentTask.Success ( sessions, result ) ->
+                    mapDrive (\d -> ( { d | spaceSessions = Dict.union (Dict.fromList sessions) d.spaceSessions }, Cmd.none )) model
+                        |> andAlso
+                            (case result of
+                                Ok registered ->
+                                    reply (FileReady { request = request, file = file, url = registered.url, downloadUrl = registered.downloadUrl })
+
+                                Err why ->
+                                    reply (FileFailed { request = request, file = file, message = why })
+                            )
+
+                ConcurrentTask.Error impossible ->
+                    Basics.never impossible
+
+                ConcurrentTask.UnexpectedError error ->
+                    ( model, reply (FileFailed { request = request, file = file, message = unexpected error }) )
 
         Done _ ->
             ( model, Cmd.none )
@@ -617,6 +719,64 @@ fromThePage toWorker model =
         SyncNow { force } ->
             askSync force model
 
+        ShowSpaces { on } ->
+            case model.drive of
+                Just drive ->
+                    let
+                        updated =
+                            { drive
+                                | spacesOn = on
+                                , spaces =
+                                    if on then
+                                        drive.spaces
+
+                                    else
+                                        Nothing
+                                , spaceSessions = Dict.empty
+                            }
+                    in
+                    build updated model
+                        |> andAlso (reply (SpacesShown { on = on }))
+                        |> andThen
+                            (attempt Done
+                                ((if drive.stored then
+                                    Store.put { key = spacesOnKey, value = Encode.bool on }
+                                        |> ConcurrentTask.andThen
+                                            (\_ ->
+                                                if on then
+                                                    ConcurrentTask.succeed ()
+
+                                                else
+                                                    Store.put { key = spacesKey, value = Encode.null }
+                                            )
+                                        |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed ())
+                                        |> ConcurrentTask.andThen (\_ -> Store.announce { event = Encode.object [ ( "type", Encode.string "changed" ) ] })
+
+                                  else
+                                    ConcurrentTask.succeed ()
+                                 )
+                                    -- Read now: here, or by the tab that syncs (once it's heard).
+                                    |> ConcurrentTask.andThen
+                                        (\_ ->
+                                            if on && not (syncs model drive) then
+                                                Store.wantSync { account = drive.did }
+
+                                            else
+                                                ConcurrentTask.succeed ()
+                                        )
+                                )
+                            )
+                        |> andThen
+                            (if on && syncs model drive then
+                                \m -> ( m, Task.perform (SyncAt True) Time.now )
+
+                             else
+                                \m -> ( m, Cmd.none )
+                            )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
         KeepOffline { id, on } ->
             case model.drive of
                 Just drive ->
@@ -685,8 +845,44 @@ fromThePage toWorker model =
                 Protocol.FromHome ->
                     case model.drive |> Maybe.andThen (\d -> homeOf d |> Maybe.map (Tuple.pair d)) of
                         Just ( drive, home ) ->
-                            case Tree.get file home.tree of
-                                Just node ->
+                            case ( Tree.get file home.tree, Dict.get file home.spaceFiles ) of
+                                ( Just node, Just (Spaces.Record json) ) ->
+                                    attempt (PreparedSpaceFile { request = request, file = file })
+                                        (Files.register
+                                            { session = ""
+                                            , repo = ""
+                                            , name = node.name
+                                            , mimeType = Mime.fromName node.name
+                                            , size = Maybe.withDefault 0 node.size
+                                            , chunks = []
+                                            , sha256 = Nothing
+                                            , text = Just json
+                                            }
+                                            |> ConcurrentTask.map (\r -> ( [], Ok r ))
+                                        )
+                                        model
+
+                                ( Just node, Just (Spaces.Blob { space, repo }) ) ->
+                                    attempt (PreparedSpaceFile { request = request, file = file })
+                                        (spaceReader drive space repo
+                                            |> ConcurrentTask.andThen
+                                                (\reader ->
+                                                    case reader of
+                                                        Nothing ->
+                                                            ConcurrentTask.succeed ( [], Err "Its owner's server isn't known here yet: open it once you're online." )
+
+                                                        Just ( session, sessions ) ->
+                                                            case Download.plan { session = session, repo = repo } node of
+                                                                Ok plan ->
+                                                                    Files.register plan |> ConcurrentTask.map (\r -> ( sessions, Ok r ))
+
+                                                                Err why ->
+                                                                    ConcurrentTask.succeed ( sessions, Err why )
+                                                )
+                                        )
+                                        model
+
+                                ( Just node, Nothing ) ->
                                     let
                                         source =
                                             Home.source home file
@@ -701,7 +897,7 @@ fromThePage toWorker model =
                                         )
                                         model
 
-                                Nothing ->
+                                ( Nothing, _ ) ->
                                     ( model, reply (FileFailed { request = request, file = file, message = "That file isn't here." }) )
 
                         Nothing ->
@@ -858,9 +1054,151 @@ load did model =
                             ConcurrentTask.succeed []
                         )
                         (Sync.resolve did |> ConcurrentTask.map Just |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing))
+                        |> ConcurrentTask.andThen (\loaded -> keptSpaces stored |> ConcurrentTask.map loaded)
                 )
         )
         { model | drive = Just (newDrive did) }
+
+
+{-| The Spaces folder's setting and what's in it, as kept (off, without a database).
+-}
+keptSpaces : Bool -> ConcurrentTask x KeptSpaces
+keptSpaces stored =
+    if stored then
+        ConcurrentTask.map2 KeptSpaces
+            (Store.get { key = spacesOnKey }
+                |> ConcurrentTask.map (Maybe.andThen (Decode.decodeValue Decode.bool >> Result.toMaybe) >> Maybe.withDefault False)
+                |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed False)
+            )
+            (Store.get { key = spacesKey }
+                |> ConcurrentTask.map (Maybe.andThen (Decode.decodeValue Spaces.decoder >> Result.toMaybe))
+                |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing)
+            )
+
+    else
+        ConcurrentTask.succeed { on = False, snapshot = Nothing }
+
+
+spacesOnKey : String
+spacesOnKey =
+    "spaces:on"
+
+
+spacesKey : String
+spacesKey =
+    "spaces:snapshot"
+
+
+{-| Reads the Spaces folder again (in the tab that syncs, while it's on): at most every minute,
+unless `force`d, or it was never read.
+-}
+readSpaces : Bool -> Int -> Model -> ( Model, Cmd Msg )
+readSpaces force now model =
+    case model.drive of
+        Just drive ->
+            let
+                due =
+                    case drive.spaces of
+                        Just snapshot ->
+                            force || now - snapshot.readAt >= 60000
+
+                        Nothing ->
+                            True
+            in
+            if drive.spacesOn && not drive.readingSpaces && due && syncs model drive then
+                attempt (SpacesRead drive.did)
+                    (Spaces.update { did = drive.did } drive.spaceSessions drive.spaces)
+                    { model | drive = Just { drive | readingSpaces = True } }
+
+            else
+                ( model, Cmd.none )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+{-| Keeps what the Spaces folder holds, and tells the other tabs if it changed.
+-}
+keepSpaces : Drive -> Bool -> Model -> ( Model, Cmd Msg )
+keepSpaces drive changed model =
+    case ( drive.stored, drive.spaces ) of
+        ( True, Just snapshot ) ->
+            attempt Done
+                (Store.put { key = spacesKey, value = Spaces.encode snapshot }
+                    |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed ())
+                    |> ConcurrentTask.andThen
+                        (\_ ->
+                            if changed then
+                                Store.announce { event = Encode.object [ ( "type", Encode.string "changed" ) ] }
+
+                            else
+                                ConcurrentTask.succeed ()
+                        )
+                )
+                model
+
+        _ ->
+            ( model, Cmd.none )
+
+
+{-| What the Spaces folder shows changes when this does: each repo's revision, and each space's
+problem, the handles and titles.
+-}
+spacesFingerprint : Spaces.Snapshot -> List String
+spacesFingerprint snapshot =
+    Maybe.withDefault "" snapshot.problem
+        :: (Dict.toList snapshot.handles |> List.map (\( k, v ) -> k ++ "=" ++ v))
+        ++ (Dict.toList snapshot.titles |> List.map (\( k, v ) -> k ++ ":" ++ v))
+        ++ (Dict.values snapshot.spaces
+                |> List.concatMap
+                    (\space ->
+                        (space.uri ++ "!" ++ Maybe.withDefault "" space.problem)
+                            :: (Dict.values space.repos |> List.map (\k -> space.uri ++ " " ++ k.repo ++ " " ++ k.rev))
+                    )
+           )
+
+
+{-| A session reading `repo`'s blobs in a space of the Spaces folder, and the sessions made for it
+(to keep): your own through your PDS; anyone else's at their own PDS, with a credential from the
+space's host.
+-}
+spaceReader : Drive -> String -> String -> ConcurrentTask x (Maybe ( String, List ( String, String ) ))
+spaceReader drive space repo =
+    let
+        key =
+            space ++ " " ++ repo
+    in
+    case Dict.get key drive.spaceSessions of
+        Just session ->
+            ConcurrentTask.succeed (Just ( session, [] ))
+
+        Nothing ->
+            (if repo == drive.did then
+                Space.openOwn { space = space }
+                    |> ConcurrentTask.map (\own -> ( own.session, [ ( key, own.session ) ] ))
+                    |> ConcurrentTask.mapError (\_ -> ())
+
+             else
+                (case Dict.get space drive.spaceSessions of
+                    Just base ->
+                        ConcurrentTask.succeed ( base, [] )
+
+                    Nothing ->
+                        Sync.resolve (Home.ownerOf space)
+                            |> ConcurrentTask.mapError (\_ -> ())
+                            |> ConcurrentTask.andThen (\them -> Space.prepare { space = space, pds = them.pds, delegated = True })
+                            |> ConcurrentTask.map (\prepared -> ( prepared.session, [ ( space, prepared.session ) ] ))
+                )
+                    |> ConcurrentTask.andThen
+                        (\( base, made ) ->
+                            Sync.resolve repo
+                                |> ConcurrentTask.mapError (\_ -> ())
+                                |> ConcurrentTask.andThen (\them -> Space.via { session = base, pds = them.pds })
+                                |> ConcurrentTask.map (\via -> ( via.session, ( key, via.session ) :: made ))
+                        )
+            )
+                |> ConcurrentTask.map Just
+                |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing)
 
 
 {-| Reads again what the tab that syncs kept (it said something changed).
@@ -871,9 +1209,10 @@ reload model =
         Just drive ->
             if drive.stored then
                 attempt (Reloaded drive.did)
-                    (ConcurrentTask.map2 Tuple.pair
+                    (ConcurrentTask.map3 (\kept pins spaces -> { kept = kept, pins = pins, spaces = spaces })
                         (Store.spaces {} |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed (Dict.values drive.kept)))
                         (Store.pins {} |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed (Set.toList drive.pins)))
+                        (keptSpaces True)
                     )
                     model
 
@@ -903,7 +1242,19 @@ build drive model =
 
     else
         attempt (HomeBuilt drive.did)
-            (Home.build { did = drive.did, me = drive.me, kept = drive.kept, held = drive.held })
+            (Home.build
+                { did = drive.did
+                , me = drive.me
+                , kept = drive.kept
+                , held = drive.held
+                , spaces =
+                    if drive.spacesOn then
+                        drive.spaces
+
+                    else
+                        Nothing
+                }
+            )
             { model | drive = Just { drive | building = True, rebuild = False } }
 
 
@@ -1030,6 +1381,7 @@ homeView home =
     , isFile = False
     , tree = home.tree
     , held = home.held
+    , partial = home.partial
     , owners = Dict.map (\_ source -> source.repo) home.mounts
     }
 

@@ -104,6 +104,7 @@ lexicons and the test vectors with the Swift code, not code.
     space listed, what does a Bulletin space look like, the scope string, `allowedApps`;
     whether the PDS answers `resolveLexicon`), and the folder on a real Mac: the "can't be read"
     badge and Spotlight's handling of it included.
+  - **On the web** (#125, see *Web client → The Spaces folder*): a switch in the account panel.
   - **Later:** spaces shared with you found without their address (#56); public repo data as a
     view of its own, with record type filters (#57).
 - [x] **Ignore files** (#71, see *Folder sync* below): `.atdriveignore` files, `.gitignore` files
@@ -1061,6 +1062,28 @@ kept offline, because a browser gives a site a limited, evictable share of the d
   from about 23 s to about 6 s (2 s of it the PDS's own sign-in pages); opening it again takes
   about 3.5 s. The reference PDS doesn't compress `getRepo` (`application/vnd.dasl.star` isn't in
   its compression filter), which a slow network feels most.
+
+### The Spaces folder
+
+Built (#125): the Spaces folder (#28, *Spaces* below) in the web client, as `SpacesFolder` shows
+it in Finder and the CLI, read-only.
+
+- **A setting of this browser's,** a switch in the account panel, kept in the local database with
+  the drive (so signing out forgets it). Not a record: the web client writes no records but its
+  device's, and the native apps keep theirs in config.toml.
+- **Read by the tab that syncs** (`Drive/Spaces.elm`), at most every minute: `listSpaces` on your
+  PDS, then each repo as a drive's is kept (`Drive/Sync.elm`: verified, followed by its change
+  feed, read again only when its revision moved). Your own repo through your PDS; everyone
+  else's with a credential from the space's host, at their own PDS (`space:via`). What was read
+  is kept in the database, so it opens offline and in the other tabs.
+- **Files:** a record is served as its JSON from the worker (`files:register` with `text`); a
+  blob is a one-chunk file, fetched, checked against its CID and cached like a drive's chunk.
+  Neither is kept offline on purpose: "Keep offline" isn't offered there.
+- **What can't be read says why:** a space nothing of which can be read is held, like a mount; one
+  that keeps only others' records from this account (`allowedApps`, say) shows yours, and says
+  why the rest isn't shown.
+- **Not yet:** spaces shared with you that you never wrote to (`spaces.include` in config.toml;
+  #56 would find them).
 
 ### Search, filters and previews
 
