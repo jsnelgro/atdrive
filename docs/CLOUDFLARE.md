@@ -60,6 +60,21 @@ Then every push to a pull request deploys its Preview. For a pull request stacke
 (its base isn't `main`), one with merge conflicts (GitHub doesn't run its workflows), or one that
 hasn't been pushed since this was set up, comment `/preview` on it. To deploy production now: **Actions** → **Web deploy** → **Run workflow**.
 
+## atdrive.app, the product page
+
+A second Worker, `atdrive-site`, serves the product page at the zone's apex: the files in
+`site/public` as they are (one page, no script, its CSP in `_headers`), with no build.
+
+- `site/wrangler.toml`: the Worker, with the custom domain `atdrive.app`.
+- `scripts/deploy-site.sh`: `preview <name>`, `delete <name>`, `production`, `check <url>`.
+- `.github/workflows/site-deploy.yml`: production on each push to `main` that changes the site
+  (or **Actions** → **Site deploy** → **Run workflow**), and a Preview
+  (`pr-<number>-atdrive-site.<subdomain>.workers.dev`) of each pull request that changes it.
+
+It uses the same secrets and zone as the web client. If atdrive.app already has a DNS record at
+its apex (an `A`, `AAAA` or `CNAME` for `atdrive.app` itself), delete it first: Cloudflare won't
+put a custom domain over one.
+
 ## Notes
 
 - **No COOP/COEP needed.** The offline database is SQLite's `opfs-sahpool` VFS, which works

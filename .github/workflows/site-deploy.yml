@@ -1,0 +1,119 @@
+# atdrive.app, the product page (site/; docs/CLOUDFLARE.md): deployed when main changes it, or by
+# hand (Actions → Site deploy → Run workflow). A pull request that changes it gets a Preview,
+# pr-<number>-atdrive-site.<subdomain>.workers.dev, posted as a comment and deleted on close.
+#
+# The site has no build, so there's no build job to keep the token away from: a Preview is
+# deployed with the pull request's own files. Only pull requests from this repository get one
+# (their authors can push here already), never forks.
+#
+# Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, as web-deploy.yml does; without them it
+# skips, with a note. Keep this thin: the deploy is scripts/deploy-site.sh.
+name: Site deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "scripts/deploy-site.sh", ".github/workflows/site-deploy.yml"]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths: ["site/**", "scripts/deploy-site.sh", ".github/workflows/site-deploy.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-deploy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PR: ${{ github.event.pull_request.number }}
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+jobs:
+  production:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: site
+      url: https://atdrive.app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Deploy
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            echo "::notice::Not deployed: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (docs/CLOUDFLARE.md)."
+            exit 0
+          fi
+          scripts/deploy-site.sh production
+          scripts/deploy-site.sh check https://atdrive.app
+
+  preview:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            echo "::notice::No Preview: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (docs/CLOUDFLARE.md)."
+            exit 0
+          fi
+          scripts/deploy-site.sh preview "pr-$PR" | tee "$RUNNER_TEMP/preview.log"
+          url=$(tail -n 1 "$RUNNER_TEMP/preview.log")
+          [[ "$url" == https://* ]] || { echo "::error::No Preview URL"; exit 1; }
+          echo "Preview: $url" >> "$GITHUB_STEP_SUMMARY"
+          scripts/deploy-site.sh check "$url"
+          # One comment per pull request, updated on each deploy.
+          marker='<!-- atdrive-site-preview -->'
+          body="$marker
+          **Product page preview:** $url
+
+          Built from $SHA. Each push updates it; it's deleted when this closes."
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+          if [[ -n "$id" ]]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" > /dev/null
+          fi
+
+  delete:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Delete the Preview
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            echo "::notice::No Cloudflare credentials: nothing to delete."
+          else
+            scripts/deploy-site.sh delete "pr-$PR" || echo "::warning::Couldn't delete the Preview pr-$PR (it may never have been deployed)."
+          fi

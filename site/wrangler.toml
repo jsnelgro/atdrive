@@ -1,0 +1,19 @@
+# atdrive.app, ATDrive's product page, on Cloudflare (docs/CLOUDFLARE.md). The web client is
+# separate (web/wrangler.toml, my.atdrive.app). Deploy with scripts/deploy-site.sh.
+#
+# Static files only: no script, no build. `public/_headers` sets the CSP.
+name = "atdrive-site"
+compatibility_date = "2026-12-01"
+
+# Production: atdrive.app (the zone is in the same Cloudflare account as my.atdrive.app; wrangler
+# adds the DNS record and certificate), and atdrive-site.<subdomain>.workers.dev.
+routes = [{ pattern = "atdrive.app", custom_domain = true }]
+workers_dev = true
+# Previews (`wrangler preview --name pr-123`) at pr-123-atdrive-site.<subdomain>.workers.dev.
+preview_urls = true
+
+# Wrangler wants the block for Previews, though the site has nothing that differs.
+[previews]
+
+[assets]
+directory = "./public"
