@@ -50,15 +50,20 @@ for file in "$APP_ZIP" "$CLI_TAR"; do
 done
 
 # The release pages, from the remotes: github.com/<owner>/<repo> and tangled.org/<handle>/<repo>
-# (push to both, and both get one).
+# (push to both, and both get one). Every URL each remote pushes to, not only the one it fetches
+# from: the README's setup pushes to Tangled as a second push URL of `origin`.
 pages=()
 for remote in $(git remote); do
-  path=$(git remote get-url "$remote" | sed -E -e 's#^(git@|ssh://git@|https://)##' \
-    -e 's#^([^/:]+)[:/]#\1/#' -e 's#\.git$##' -e 's#/@#/#')
-  case "$path" in
-    github.com/*) pages+=("https://$path/releases/edit/$TAG") ;;
-    tangled.org/* | tangled.sh/*) pages+=("https://$path/tags/$TAG") ;;
-  esac
+  for url in $(git remote get-url --all "$remote"; git remote get-url --push --all "$remote"); do
+    path=$(echo "$url" | sed -E -e 's#^(git@|ssh://git@|https://)##' \
+      -e 's#^([^/:]+)[:/]#\1/#' -e 's#\.git$##' -e 's#/@#/#')
+    case "$path" in
+      github.com/*) page="https://$path/releases/edit/$TAG" ;;
+      tangled.org/* | tangled.sh/*) page="https://$path/tags/$TAG" ;;
+      *) continue ;;
+    esac
+    [[ " ${pages[*]-} " == *" $page "* ]] || pages+=("$page")
+  done
 done
 
 echo
