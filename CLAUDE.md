@@ -47,7 +47,9 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
 - `scripts/deploy-web.sh`: the web client on Cloudflare (`web/wrangler.toml`, docs/CLOUDFLARE.md):
   my.atdrive.app on each release, and a Preview of each pull request (`web-preview.yml`; comment
   `/preview` on one stacked on another). The Worker writes `client-metadata.json` for the host
-  it's asked on, so sign-in works on every Preview's URL.
+  it's asked on, so sign-in works on every Preview's URL. `scripts/deploy-site.sh`: the product
+  page at atdrive.app (`site/`, static files with no build; `site-deploy.yml`, on each push to
+  `main` that changes it).
 - `scripts/build-app.sh` / `scripts/run-app.sh` (macOS): build `build/ATDrive.app` (and install
   and launch it). Signing needs an Apple Development certificate; `ALLOW_ADHOC=1` builds
   without one (it can't add the drive to Finder).
