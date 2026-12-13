@@ -364,6 +364,9 @@ try {
   await check('a file of several chunks downloads whole, and in ranges', async () => {
     await page.getByRole('link', { name: 'Holiday photos' }).click()
     const url = await downloadUrl(page, 'big.bin')
+    // No preview: what it is, by its icon, kind and size, and Download.
+    await page.locator('.preview.none').getByText('BIN file · 300 KB').waitFor({ timeout: 10_000 })
+    await page.screenshot({ path: join(out, 'no-preview.png') })
     const whole = await get(page, url)
     expect(whole.status === 200 && same(whole.bytes, plain.files['big.bin']!), 'the whole file matches')
     const part = await get(page, url, 'bytes=99990-100009')

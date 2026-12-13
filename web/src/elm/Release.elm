@@ -174,23 +174,21 @@ banner toMsg model =
             div [ class "update card", Attr.attribute "role" "region", Attr.attribute "aria-label" "Update" ]
                 [ p []
                     [ strong [] [ text ("ATDrive " ++ next.version ++ " is available") ]
-                    , text
-                        (case installed of
-                            Just current ->
-                                " (you have " ++ current.version ++ ")."
+                    , case installed of
+                        Just current ->
+                            span [ class "muted" ] [ text (" · you have " ++ current.version) ]
 
-                            Nothing ->
-                                "."
-                        )
-                    , text " This page keeps running the version you have until you update, so the site's host can't change it under you."
+                        Nothing ->
+                            text ""
                     ]
-                , p [ class "muted" ]
-                    [ text "Release fingerprint "
+                , -- Its fingerprint, to compare with the published release's (a self-hosted build's
+                  -- differs).
+                  p [ class "muted" ]
+                    [ text "Fingerprint "
                     , span [ class "fingerprint", Attr.title next.fingerprint ] [ text (grouped next.fingerprint) ]
-                    , text ": the same as "
+                    , text " · "
                     , a [ href ("https://github.com/jsnelgro/atdrive/releases/tag/v" ++ next.version), Attr.target "_blank", Attr.rel "noopener noreferrer" ]
-                        [ text "the published release's" ]
-                    , text " if it's ATDrive's own build."
+                        [ text "Published release" ]
                     ]
                 , div [ class "actions" ]
                     [ button [ class "primary", onClick (toMsg (Accept next.fingerprint)), Attr.disabled model.accepting ]

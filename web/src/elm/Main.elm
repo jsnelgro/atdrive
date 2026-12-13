@@ -2057,9 +2057,7 @@ panelView label content =
 signInPanel : SignInForm -> Html Msg
 signInPanel form_ =
     panelView "Sign in"
-        [ h2 [] [ text "Sign in" ]
-        , p [ class "muted hint" ] [ text "Use your Bluesky handle, or any atproto account." ]
-        , form [ onSubmit SubmittedSignIn, class "stack" ]
+        [ form [ onSubmit SubmittedSignIn, class "stack" ]
             [ label [ Attr.for "handle" ] [ text "Handle" ]
             , input
                 [ Attr.id "handle"
@@ -2311,14 +2309,13 @@ codeField name code =
 
 
 {-| The start page, signed out: a link to open, the one thing to do here (signing in is at the
-top right, as everywhere).
+top right, as everywhere). The page says what to do by its shape, not in sentences.
 -}
 linkForm : HomeForm -> Html Msg
 linkForm home =
     section [ class "landing" ]
         [ div [ class "landing-mark", Attr.attribute "aria-hidden" "true" ] [ span [ class "logo" ] [] ]
         , h1 [] [ text "Open a shared link" ]
-        , p [ class "lede muted" ] [ text "Paste a link someone shared with you to see what's in it. No account needed." ]
         , form [ onSubmit Submitted, class "paste" ]
             [ label [ Attr.for "link", class "visually-hidden" ] [ text "Link" ]
             , input
@@ -2339,10 +2336,6 @@ linkForm home =
 
             Nothing ->
                 text ""
-        , p [ class "alt muted" ]
-            [ text "Looking for your own files? "
-            , button [ class "link", onClick (TogglePanel SignInPanel) ] [ text "Sign in to your drive" ]
-            ]
         ]
 
 
@@ -2667,6 +2660,10 @@ searchBar model viewer =
                     ((if count == 1 then
                         "1 found"
 
+                      else if Maybe.map .more viewer.found == Just True then
+                        -- Only the best matches by name were asked for: there are more.
+                        String.fromInt count ++ "+ found"
+
                       else
                         String.fromInt count ++ " found"
                      )
@@ -2675,12 +2672,6 @@ searchBar model viewer =
 
                             else
                                 " in " ++ here
-                           )
-                        ++ (if Maybe.map .more viewer.found == Just True then
-                                " (the best " ++ String.fromInt searchLimit ++ " matches by name: type more to narrow it down)"
-
-                            else
-                                ""
                            )
                     )
                 , if viewer.folder == Nothing then
@@ -3178,7 +3169,7 @@ fileView model viewer node =
                 ]
             ]
         , if unavailable then
-            p [ class "problem" ] [ text "Not available offline: it opens once you're online." ]
+            p [ class "problem" ] [ text "Not available offline" ]
 
           else
             text ""
@@ -3346,7 +3337,7 @@ textPreview model viewer node =
             case node.size of
                 Just size ->
                     if size > textLimit then
-                        p [ class "muted note" ] [ text ("Showing the first " ++ formatSize textLimit ++ " of " ++ formatSize size ++ ". Download it for the rest.") ]
+                        p [ class "muted note" ] [ text ("Showing the first " ++ formatSize textLimit ++ " of " ++ formatSize size) ]
 
                     else
                         text ""
@@ -3451,7 +3442,12 @@ preview model viewer node kind url =
             textPreview model viewer node
 
         Mime.NoPreview ->
-            p [ class "muted no-preview" ] [ text "There's no preview for this kind of file." ]
+            -- What it is, by its icon and its kind; the Download button is under it.
+            div [ class "preview none" ]
+                [ span [ class ("icon " ++ iconClass node), Attr.attribute "aria-hidden" "true" ] []
+                , span [ class "muted" ]
+                    [ text (String.join " · " (List.filterMap identity [ Mime.describe node.name, Maybe.map formatSize node.size ])) ]
+                ]
 
 
 
