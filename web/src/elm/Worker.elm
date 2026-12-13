@@ -193,6 +193,7 @@ type Msg
     | Account (ConcurrentTask.Response Auth.Error (Maybe Protocol.Account))
     | SignInDone (ConcurrentTask.Response Auth.Error { account : Protocol.Account, returnTo : Maybe String })
     | SignInStarted (ConcurrentTask.Response Auth.Error String)
+    | ProfileLoaded String (ConcurrentTask.Response Identity.Error Identity.ProfileResult)
     | SignOutDone (ConcurrentTask.Response Never ())
     | PendingFound (ConcurrentTask.Response Never (List Inbox.Pending))
     | DriveLoaded String (ConcurrentTask.Response Never Loaded)
@@ -335,6 +336,17 @@ update msg model =
 
                 ConcurrentTask.UnexpectedError error ->
                     ( model, reply (SignInFailed { message = unexpected error }) )
+
+        ProfileLoaded did (ConcurrentTask.Success shown) ->
+            if model.account == Just did then
+                ( model, reply (GotProfile { did = did, name = shown.displayName, avatar = shown.avatar }) )
+
+            else
+                ( model, Cmd.none )
+
+        ProfileLoaded _ _ ->
+            -- Offline, say: the page shows the account without it.
+            ( model, Cmd.none )
 
         PendingFound (ConcurrentTask.Success shares) ->
             ( model, reply (PendingShares shares) )
@@ -798,7 +810,7 @@ signedIn account returnTo model =
         replied =
             reply (SignedIn { account = account, returnTo = returnTo })
     in
-    case model.drive of
+    (case model.drive of
         Just drive ->
             if drive.did == account.did then
                 ( { model | account = Just account.did }, replied )
@@ -808,6 +820,16 @@ signedIn account returnTo model =
 
         Nothing ->
             load account.did { model | account = Just account.did } |> andAlso replied
+    )
+        |> andThen (attempt (ProfileLoaded account.did) (profileOf account.did))
+
+
+{-| How the account shows itself: its profile, from its PDS.
+-}
+profileOf : String -> ConcurrentTask Identity.Error Identity.ProfileResult
+profileOf did =
+    Sync.resolve did
+        |> ConcurrentTask.andThen (\identity -> Identity.profile { did = did, pds = identity.pds })
 
 
 {-| Opens what's kept of `did`'s drive: the database (made the account's), every space in it,

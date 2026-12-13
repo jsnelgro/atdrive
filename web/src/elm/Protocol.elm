@@ -1,12 +1,12 @@
 module Protocol exposing
-    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Pending, Unlocking(..), SyncState, Progress, OfflineState
+    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Profile, Pending, Unlocking(..), SyncState, Progress, OfflineState
     , encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
     )
 
 {-| What the page and the worker say to each other. Both Elm programs import this module, so the
 two sides can't disagree about it.
 
-@docs ToWorker, FromWorker, ShareView, Source, Account, Pending, Unlocking, SyncState, Progress, OfflineState
+@docs ToWorker, FromWorker, ShareView, Source, Account, Profile, Pending, Unlocking, SyncState, Progress, OfflineState
 @docs encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
 
 -}
@@ -39,6 +39,7 @@ type FromWorker
     | FileReady { request : Int, file : String, url : String, downloadUrl : String }
     | FileFailed { request : Int, file : String, message : String }
     | SignedIn { account : Account, returnTo : Maybe String }
+    | GotProfile Profile
     | SignedOut
     | GoSignIn { url : String }
     | SignInFailed { message : String }
@@ -122,6 +123,16 @@ type Source
 type alias Account =
     { did : String
     , handle : Maybe String
+    }
+
+
+{-| How the signed-in account shows itself (its `app.bsky.actor.profile`, if it has one): its
+display name, and its avatar as a `data:` URL, checked against its CID.
+-}
+type alias Profile =
+    { did : String
+    , name : Maybe String
+    , avatar : Maybe String
     }
 
 
@@ -337,6 +348,14 @@ encodeFromWorker fromWorker =
                 , ( "returnTo", Codec.encodeNullable Encode.string returnTo )
                 ]
 
+        GotProfile profile ->
+            Encode.object
+                [ ( "type", Encode.string "profile" )
+                , ( "did", Encode.string profile.did )
+                , ( "name", Codec.encodeNullable Encode.string profile.name )
+                , ( "avatar", Codec.encodeNullable Encode.string profile.avatar )
+                ]
+
         SignedOut ->
             Encode.object [ ( "type", Encode.string "signedOut" ) ]
 
@@ -450,6 +469,14 @@ fromWorkerDecoder =
                                 (Codec.optionalField "handle" Decode.string)
                             )
                             (Codec.optionalField "returnTo" Decode.string)
+
+                    "profile" ->
+                        Decode.map GotProfile
+                            (Decode.map3 Profile
+                                (Decode.field "did" Decode.string)
+                                (Codec.optionalField "name" Decode.string)
+                                (Codec.optionalField "avatar" Decode.string)
+                            )
 
                     "signedOut" ->
                         Decode.succeed SignedOut

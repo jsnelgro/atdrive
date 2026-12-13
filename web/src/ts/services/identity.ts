@@ -1,8 +1,11 @@
-// Resolving DIDs: their PDS, handle and #atproto_kem key, from the PLC directory or did:web.
+// Resolving DIDs: their PDS, handle and #atproto_kem key, from the PLC directory or did:web; and
+// an account's profile (its display name and avatar), from its PDS.
 
+import { isCidForBytes, parseCid } from '@atproto/lex-data'
 import type { Handlers } from '../../../generated/ts/services.ts'
 import { config } from '../config.ts'
-import { xrpc } from './xrpc.ts'
+import { toBase64 } from '../util/bytes.ts'
+import { XrpcError, xrpc } from './xrpc.ts'
 
 type DidDocument = {
   id?: string
@@ -21,7 +24,7 @@ function documentUrl(did: string): string | undefined {
 /** Whether `id` (`#atproto_pds`, or the full `did#atproto_pds`) names `fragment`. */
 const named = (id: string, did: string, fragment: string) => id === `#${fragment}` || id === `${did}#${fragment}`
 
-export const identityHandlers: Pick<Handlers, 'identity:resolveDid'> = {
+export const identityHandlers: Pick<Handlers, 'identity:resolveDid' | 'identity:profile'> = {
   'identity:resolveDid': async ({ did }) => {
     const url = documentUrl(did)
     if (!url) return { error: { kind: 'invalid', message: `${did} isn't a DID this can resolve` } }
@@ -64,4 +67,40 @@ export const identityHandlers: Pick<Handlers, 'identity:resolveDid'> = {
       ...(kem ? { kemKey: `did:key:${kem}` } : {}),
     }
   },
+  'identity:profile': async ({ did, pds }) => {
+    let record: ProfileRecord | undefined
+    try {
+      const answer = await xrpc(pds, 'com.atproto.repo.getRecord', {
+        params: { repo: did, collection: 'app.bsky.actor.profile', rkey: 'self' },
+      })
+      record = ((await answer.json()) as { value?: ProfileRecord }).value
+    } catch (e) {
+      // No profile (the PDS answers RecordNotFound): nothing to show, which isn't a problem.
+      if (e instanceof XrpcError && e.status < 500) return {}
+      return { error: { kind: 'network', message: e instanceof Error ? e.message : String(e) } }
+    }
+    const name = typeof record?.displayName === 'string' ? record.displayName.trim() : ''
+    const avatar = await avatarOf(did, pds, record?.avatar).catch(() => undefined)
+    return { ...(name ? { displayName: name } : {}), ...(avatar ? { avatar } : {}) }
+  },
+}
+
+type Blob = { $type?: string; ref?: { $link?: string }; mimeType?: string; size?: number }
+type ProfileRecord = { displayName?: unknown; avatar?: Blob }
+
+/** Image types an avatar may be: shown in an `<img>`, so nothing that could run (no SVG). */
+const avatarTypes = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const avatarLimit = 1_000_000
+
+/** An avatar blob, from the account's own PDS (no CDN: that would tell another host who's
+ * reading), checked against its CID, as a `data:` URL (the CSP's `img-src` takes those). */
+async function avatarOf(did: string, pds: string, blob: Blob | undefined): Promise<string | undefined> {
+  const cid = blob?.ref?.$link
+  const type = blob?.mimeType
+  if (!cid || !type || !avatarTypes.has(type) || (blob.size ?? 0) > avatarLimit) return undefined
+  const answer = await xrpc(pds, 'com.atproto.sync.getBlob', { params: { did, cid } })
+  const bytes = new Uint8Array(await answer.arrayBuffer())
+  if (bytes.length > avatarLimit || !(await isCidForBytes(parseCid(cid), bytes))) return undefined
+  const base64 = toBase64(bytes)
+  return `data:${type};base64,${base64}${'='.repeat((4 - (base64.length % 4)) % 4)}`
 }

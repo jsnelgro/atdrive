@@ -21,6 +21,7 @@ import {
   invite,
   newDevice,
   pairingCode,
+  setProfile,
   unseal,
   writeRecovery,
   writeShare,
@@ -54,6 +55,7 @@ const net = await TestNetworkNoAppView.create({})
 const pds = { url: net.pds.url }
 try {
   const alice = await createAccount(pds, 'alice.test')
+  await setProfile(pds, alice, { displayName: 'Alice', avatar: png(96, [64, 150, 190]), type: 'image/png' })
   const random = (n: number) => Uint8Array.from({ length: n }, (_, i) => (i * 7919 + (i >> 8)) & 0xff)
   const plain = await writeShare(pds, alice, {
     name: 'Holiday photos',
@@ -587,6 +589,13 @@ try {
     await page.goto(`${origin}/`)
     await page.getByLabel('Link').fill(`atdrive://open?at=${encodeURIComponent(encrypted.space)}#${encrypted.linkKey}`)
     await page.screenshot({ path: join(out, 'home.png') })
+    // Signing in opens at the top right, and Escape closes it.
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+    await page.getByLabel('Handle').waitFor({ timeout: 5_000 })
+    expect(await page.getByLabel('Handle').evaluate((e) => e === document.activeElement), 'the handle field has the focus')
+    await page.screenshot({ path: join(out, 'sign-in.png') })
+    await page.keyboard.press('Escape')
+    await page.getByLabel('Handle').waitFor({ state: 'detached', timeout: 5_000 })
     await page.getByRole('button', { name: 'Open' }).click()
     await page.getByRole('heading', { name: 'Tax papers' }).waitFor({ timeout: 20_000 })
     expect(page.url().includes('/open#at='), 'the address is the share\'s page')
@@ -631,11 +640,13 @@ try {
     await p.locator('.markdown').getByRole('heading', { name: 'Plan' }).waitFor({ timeout: 20_000 })
   }
 
-  /** Signs in through the PDS's own pages (its password, then authorizing this app), from `at`. */
+  /** Signs in (at the top right) through the PDS's own pages (its password, then authorizing
+   * this app), from `at`. */
   const signIn = async (p: Page, handle: string, at = '/') => {
     await p.goto(`${origin}${at}`)
+    await p.getByRole('button', { name: 'Sign in', exact: true }).click()
     await p.getByLabel('Handle').fill(handle)
-    await p.getByRole('button', { name: 'Sign in' }).click()
+    await p.getByRole('button', { name: 'Continue' }).click()
     await p.locator('input[name=password]').waitFor({ timeout: 20_000 })
     await p.locator('input[name=password]').fill('password')
     await p.getByRole('button', { name: 'Sign in' }).click()
@@ -648,7 +659,15 @@ try {
   await check('signing in goes through the PDS and lands on your drive, where its address said', async () => {
     await signIn(signedIn, 'alice.test', '/#/Docs')
     await signedIn.getByRole('heading', { name: /^My drive.*Docs$/ }).waitFor({ timeout: 30_000 })
-    expect(await signedIn.getByText('@alice.test').isVisible(), 'the account is shown')
+    // Her avatar at the top right, from her profile on her PDS; it opens who she is, and signing out.
+    await signedIn.locator('#account-button .avatar img').waitFor({ timeout: 20_000 })
+    await signedIn.getByRole('button', { name: 'Account' }).click()
+    const account = signedIn.getByRole('dialog', { name: 'Account' })
+    await account.getByText('Alice', { exact: true }).waitFor({ timeout: 5_000 })
+    expect(await account.getByText('@alice.test').isVisible(), 'the account is shown')
+    await signedIn.screenshot({ path: join(out, 'account.png') })
+    await signedIn.keyboard.press('Escape')
+    await account.waitFor({ state: 'detached', timeout: 5_000 })
     const at = new URL(signedIn.url())
     expect(at.pathname === '/' && at.hash === '#/Docs', `back at /#/Docs (${signedIn.url()})`)
     await home$()
@@ -805,12 +824,13 @@ try {
   })
 
   await check('signing out forgets the session and everything with it', async () => {
+    await signedIn.getByRole('button', { name: 'Account' }).click()
     await signedIn.getByRole('button', { name: 'Sign out' }).click()
-    await signedIn.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    await signedIn.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     const databases = await signedIn.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))
     expect(!databases.includes('atdrive-auth'), `databases left: ${databases.join(', ')}`)
     await signedIn.reload()
-    await signedIn.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    await signedIn.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     expect(!(await signedIn.getByText('@alice.test').isVisible()), 'no account shown')
   })
 
@@ -983,8 +1003,9 @@ try {
 
   await check('signing out empties the cache', async () => {
     const second = offline.pages()[0]!
+    await second.getByRole('button', { name: 'Account' }).click()
     await second.getByRole('button', { name: 'Sign out' }).click()
-    await second.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    await second.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     await until('the cache is emptied', async () => (await cachedChunks(second)) === 0)
   })
   await offline.close()
@@ -1212,8 +1233,9 @@ try {
   })
 
   await check('signing out forgets the device', async () => {
+    await daves.getByRole('button', { name: 'Account' }).click()
     await daves.getByRole('button', { name: 'Sign out' }).click()
-    await daves.getByLabel('Handle').waitFor({ timeout: 20_000 })
+    await daves.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     const databases = await daves.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))
     expect(!databases.includes('atdrive-device'), `databases left: ${databases.join(', ')}`)
   })

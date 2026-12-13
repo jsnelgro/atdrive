@@ -1,6 +1,6 @@
 {
   "service": "identity",
-  "description": "Who a DID is: its PDS, handle and keys, from its DID document (the PLC directory, or did:web).",
+  "description": "Who a DID is: its PDS, handle and keys, from its DID document (the PLC directory, or did:web); and how it shows itself, from its profile.",
   "definitions": {
     "Error": {
       "description": "Why a DID couldn't be resolved.",
@@ -25,6 +25,17 @@
         "optionalProperties": {
           "handle": { "type": "string" },
           "kemKey": { "type": "string" }
+        }
+      },
+      "errors": { "ref": "Error" }
+    },
+    "profile": {
+      "description": "The account's `app.bsky.actor.profile`, from its PDS: its display name, and its avatar, fetched from the PDS, checked against its CID and given as a `data:` URL (JPEG, PNG or WebP, at most 1 MB). Neither if it has no profile.",
+      "args": { "properties": { "did": { "type": "string" }, "pds": { "type": "string" } } },
+      "returns": {
+        "optionalProperties": {
+          "displayName": { "type": "string" },
+          "avatar": { "type": "string" }
         }
       },
       "errors": { "ref": "Error" }
