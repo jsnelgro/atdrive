@@ -53,18 +53,23 @@ header { text-align: center; }
 }
 
 h1 {
-  margin: 0;
+  margin: 0 0 2rem;
   font-size: 2.5rem;
   letter-spacing: -0.02em;
 }
 
-.tagline {
-  margin: 0.25rem 0 2rem;
-  font-size: 1.2rem;
+.intro { font-size: 1.05rem; }
+
+.intro a { color: var(--accent); }
+
+h2 {
+  margin: 0 0 0.5rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--muted);
 }
-
-.intro { font-size: 1.05rem; }
 
 .actions {
   display: flex;
