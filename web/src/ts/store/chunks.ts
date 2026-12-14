@@ -7,11 +7,11 @@
 
 const DIRECTORY = 'chunks'
 
-let directory: Promise<FileSystemDirectoryHandle> | undefined
-function dir(): Promise<FileSystemDirectoryHandle> {
-  directory ??= navigator.storage.getDirectory().then((root) => root.getDirectoryHandle(DIRECTORY, { create: true }))
-  directory.catch(() => (directory = undefined))
-  return directory
+/** The folder, looked up each time rather than kept: a handle outlives its folder. The tab that
+ * owns the database deletes the folder (signing out, or another account signing in), and a worker
+ * still holding a handle to it then wrote into nothing, every chunk, for as long as it ran. */
+async function dir(): Promise<FileSystemDirectoryHandle> {
+  return (await navigator.storage.getDirectory()).getDirectoryHandle(DIRECTORY, { create: true })
 }
 
 /** CIDs are base32 (`bafk…`), but a name from elsewhere is never used as a path. */
@@ -74,7 +74,6 @@ export async function list(): Promise<string[]> {
 
 /** Deletes every chunk file. */
 export async function removeAll(): Promise<void> {
-  directory = undefined
   const root = await navigator.storage.getDirectory()
   await root.removeEntry(DIRECTORY, { recursive: true }).catch(() => {})
 }

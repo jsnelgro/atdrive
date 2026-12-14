@@ -1135,7 +1135,11 @@ try {
     await syncUntil(second, second.getByRole('link', { name: 'second.txt' }))
     await off.getByRole('link', { name: 'second.txt' }).waitFor({ timeout: 30_000 })
     await deleteNode(pds, alice, home.space, added)
-    // When the first tab closes, this one takes over syncing.
+    // When the first tab closes, this one takes over syncing, even in the middle of a sync it
+    // heard of (held here, so it is): that one went with the tab, and isn't waited on.
+    await off.route(`${pds.url}/xrpc/com.atproto.space.listRepoOps**`, () => {})
+    await poke(second)
+    await second.getByText('Syncing…').waitFor({ timeout: 10_000 })
     await off.close()
     await syncUntil(second, second.getByRole('link', { name: 'second.txt' }), 'detached')
     await second.screenshot({ path: join(out, 'second-tab.png') })

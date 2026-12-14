@@ -42,9 +42,10 @@ let limits: Limits = { total: 512 * 1024 * 1024, recent: 256 * 1024 * 1024 }
 
 /** What the owner does, by name: each runs on its database. */
 const handlers = {
-  open: (sql: Sql, a: { account: string }) => {
+  open: async (sql: Sql, a: { account: string }) => {
     const { wiped } = ops.open(sql, a.account)
-    if (wiped) void chunks.removeAll()
+    // Done before `open` is: caching starts once it is, and a chunk cached meanwhile went too.
+    if (wiped) await chunks.removeAll()
   },
   spaces: (sql: Sql) => ops.spaces(sql),
   saveSpace: (sql: Sql, a: Parameters<typeof ops.saveSpace>[1]) => writing(() => ops.saveSpace(sql, a, Date.now(), pause)),
