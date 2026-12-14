@@ -1447,26 +1447,41 @@ fromTheWorker fromWorkerMessage model =
             mapViewer
                 (\v ->
                     ( { v | files = Dict.insert file (Ready { url = url, downloadUrl = downloadUrl }) v.files }
-                    , -- Text is fetched to show (the service worker serves it, from this tab's
-                      -- worker): only its start, so only the chunks that holds are fetched.
-                      case Tree.get file v.share.tree of
-                        Just node ->
-                            if Mime.preview (Mime.fromName node.name) == Mime.Text then
-                                Http.request
-                                    { method = "GET"
-                                    , headers = [ Http.header "Range" ("bytes=0-" ++ String.fromInt (textLimit - 1)) ]
-                                    , url = url
-                                    , body = Http.emptyBody
-                                    , expect = Http.expectString (GotText file)
-                                    , timeout = Nothing
-                                    , tracker = Nothing
-                                    }
+                    , Cmd.batch
+                        [ -- Text is fetched to show (the service worker serves it, from this tab's
+                          -- worker): only its start, so only the chunks that holds are fetched.
+                          case Tree.get file v.share.tree of
+                            Just node ->
+                                if Mime.preview (Mime.fromName node.name) == Mime.Text then
+                                    Http.request
+                                        { method = "GET"
+                                        , headers = [ Http.header "Range" ("bytes=0-" ++ String.fromInt (textLimit - 1)) ]
+                                        , url = url
+                                        , body = Http.emptyBody
+                                        , expect = Http.expectString (GotText file)
+                                        , timeout = Nothing
+                                        , tracker = Nothing
+                                        }
 
-                            else
+                                else
+                                    Cmd.none
+
+                            Nothing ->
                                 Cmd.none
+                        , -- Its menu open meanwhile: "getting it ready…" is now a link, a new
+                          -- element, and the focus went with the old one (to the page, where the
+                          -- menu's keys, Escape and the arrows, don't reach it).
+                          case v.menu of
+                            Just menu ->
+                                if menu.node == file then
+                                    focusMenuItem menu.focus
 
-                        Nothing ->
-                            Cmd.none
+                                else
+                                    Cmd.none
+
+                            Nothing ->
+                                Cmd.none
+                        ]
                     )
                 )
                 model

@@ -946,7 +946,7 @@ fromTheServices value model =
     case Decode.decodeValue (Decode.field "type" Decode.string) value of
         Ok "leader" ->
             -- Another tab closed (or this is the first): this one syncs now.
-            { model | leader = True } |> askSync True
+            { model | leader = True, drive = Maybe.map (takeOverSync model) model.drive } |> askSync True
 
         Ok "syncWanted" ->
             -- Another tab's drive: this tab may not have opened it (its page may be showing a
@@ -1502,6 +1502,23 @@ searchHere request limit query model =
 syncs : Model -> Drive -> Bool
 syncs model drive =
     model.leader || (drive.loaded && not drive.stored)
+
+
+{-| Syncing, taken over from a tab that closed: a sync it said it was running ended with it, and
+would otherwise be waited on forever, every sync here held behind it. One this tab runs itself
+(with no database to share) is still its own.
+-}
+takeOverSync : Model -> Drive -> Drive
+takeOverSync model drive =
+    if syncs model drive then
+        drive
+
+    else
+        let
+            s =
+                drive.sync
+        in
+        { drive | sync = { s | running = False } }
 
 
 {-| Asks for a sync: this tab's, if it syncs (`force`: even if one just ran); otherwise the tab
