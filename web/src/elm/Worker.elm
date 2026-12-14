@@ -79,7 +79,6 @@ type alias Model =
     , share : Maybe Share
     , account : Maybe String
     , readsSpaces : Bool
-    , spacesAsked : Bool
     , drive : Maybe Drive
     , leader : Bool
     }
@@ -248,7 +247,6 @@ main =
                   , share = Nothing
                   , account = Nothing
                   , readsSpaces = False
-                  , spacesAsked = False
                   , drive = Nothing
                   , leader = False
                   }
@@ -348,10 +346,7 @@ update msg model =
         SignInDone response ->
             case response of
                 ConcurrentTask.Success { account, returnTo } ->
-                    -- Only a sign-in that asked for every space gets it (`spacesScope`): that's
-                    -- switching the Spaces folder on, done once the drive is open.
-                    signedIn account returnTo { model | spacesAsked = account.readsSpaces }
-                        |> andThen spacesWhenAsked
+                    signedIn account returnTo model
 
                 ConcurrentTask.Error error ->
                     ( model, reply (SignInFailed { message = authMessage error }) )
@@ -448,7 +443,6 @@ update msg model =
                         requestSync True ( loadedDrive, withLeader )
                     )
                         |> andAlso (reply (SpacesShown { on = spacesOn }))
-                        |> andThen spacesWhenAsked
 
         DriveLoaded _ _ ->
             ( model, Cmd.none )
@@ -711,7 +705,28 @@ fromThePage toWorker model =
             attempt Account (Auth.restore {} |> withHandle) model
 
         SignIn { input, returnTo, spaces } ->
-            attempt SignInStarted (Auth.signIn { input = input, returnTo = returnTo, spaces = spaces } |> ConcurrentTask.map .url) model
+            let
+                -- Signing in again for the Spaces folder: it's switched on first, so it's on
+                -- once back, if the session then reads every space (`readsSpaces`).
+                switchedOn =
+                    case model.drive of
+                        Just drive ->
+                            if spaces && drive.stored then
+                                Store.put { key = spacesOnKey, value = Encode.bool True }
+                                    |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed ())
+
+                            else
+                                ConcurrentTask.succeed ()
+
+                        Nothing ->
+                            ConcurrentTask.succeed ()
+            in
+            attempt SignInStarted
+                (switchedOn
+                    |> ConcurrentTask.andThen (\_ -> Auth.signIn { input = input, returnTo = returnTo, spaces = spaces })
+                    |> ConcurrentTask.map .url
+                )
+                model
 
         CompleteSignIn { params } ->
             attempt SignInDone
@@ -1038,22 +1053,6 @@ signedIn account returnTo model =
             load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces } |> andAlso replied
     )
         |> andThen (attempt (ProfileLoaded account.did) (profileOf account.did))
-
-
-{-| Switches the Spaces folder on after a sign-in that asked for it, once the drive is open.
--}
-spacesWhenAsked : Model -> ( Model, Cmd Msg )
-spacesWhenAsked model =
-    case model.drive of
-        Just drive ->
-            if model.spacesAsked && drive.loaded then
-                fromThePage (ShowSpaces { on = True }) { model | spacesAsked = False }
-
-            else
-                ( model, Cmd.none )
-
-        Nothing ->
-            ( model, Cmd.none )
 
 
 {-| How the account shows itself: its profile, from its PDS.

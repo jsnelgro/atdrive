@@ -419,7 +419,22 @@ init flags url key =
         , profile = Nothing
         , spacesShown = False
         }
-        |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here, Task.perform Tick Time.now ])
+        |> Tuple.mapSecond
+            (\cmd ->
+                Cmd.batch
+                    [ -- Not while signing in: that's who's signed in. Signing in again as the same
+                      -- account (for the Spaces folder) replaces its session, so restoring that
+                      -- one meanwhile would use one that's being revoked.
+                      if url.path == "/oauth/callback" then
+                        Cmd.none
+
+                      else
+                        send Restore
+                    , cmd
+                    , Task.perform GotZone Time.here
+                    , Task.perform Tick Time.now
+                    ]
+            )
 
 
 {-| What an address shows: a link opens its share; the start page is your drive, or signing in;
@@ -1414,7 +1429,8 @@ fromTheWorker fromWorkerMessage model =
             ( model, Nav.load url )
 
         ( SignInFailed { message }, SigningIn ) ->
-            ( { model | page = Failed { title = "Couldn't sign in", detail = message } }, Cmd.none )
+            -- Still signed in, if it was signing in again (to switch the Spaces folder on).
+            ( { model | page = Failed { title = "Couldn't sign in", detail = message } }, send Restore )
 
         ( SignInFailed _, Starting ) ->
             route model.url { model | account = Out }
