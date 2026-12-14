@@ -71,6 +71,14 @@ offline" on a file or folder fetches it now and keeps it. How much the cache may
 and syncs (a Web Lock elects it); the others ask it over a `BroadcastChannel`
 (`src/ts/store/db.ts`). Signing out deletes it all.
 
+**The Spaces folder** (#125; #28 in the native apps): what's in every space you're in, other apps'
+data included, read-only at the top of your drive, while its switch in the account panel is on
+(a setting of this browser's, kept in its database). `Drive/Spaces.elm` reads it (`listSpaces`
+on your PDS, then every repo in each space as `Drive/Sync.elm` keeps a drive's: yours through your
+PDS, everyone else's at their own PDS with a credential from the space's host) and lays it out by
+app, space and record type, as `SpaceTree` does in the Swift client. Records are files of their
+JSON, and the blobs they refer to are beside them.
+
 Build-time settings (`src/ts/config.ts`): `VITE_HANDLE_RESOLVER` (the service that resolves a
 handle at sign-in; `https://bsky.social` unless set; signing in with a DID or a PDS's URL needs
 none), `VITE_PLC_URL`, and `VITE_ALLOW_HTTP` (local tests only).
@@ -85,7 +93,7 @@ No package.elm-lang.org where you are (a sandbox that only reaches GitHub)?
 - `src/elm/` — the logic and the UI, as two programs from one codebase:
   - `Worker.elm`, headless, in a Web Worker: opens a share (`Drive/Share.elm`) or your drive
     (`Drive/Home.elm`: the home space, its mounts joined in as `<mount>/<rkey>`, held when they
-    can't be read; `Drive/Device.elm` and `Drive/Keys.elm` when it's encrypted), finds shares waiting for you (`Drive/Inbox.elm`), reads records
+    can't be read; `Drive/Device.elm` and `Drive/Keys.elm` when it's encrypted), finds shares waiting for you (`Drive/Inbox.elm`), reads the Spaces folder (`Drive/Spaces.elm`), reads records
     as the format says (`Drive/Records.elm`, `Drive/Readable.elm` for FORMAT.md's table), builds
     the tree (`Drive/Tree.elm`), plans downloads (`Drive/Download.elm`), syncs what's kept
     here (`Drive/Sync.elm`) and decides what's kept offline (`Drive/Offline.elm`).

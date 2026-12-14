@@ -10,7 +10,7 @@
   },
   "functions": {
     "register": {
-      "description": "Registers a file to serve from `repo`'s blobs in the session's space. `size` is the file's (plaintext) size, `sha256` its hex digest, checked when the whole file is served. Returns its URL, and the same URL as an attachment (a download).",
+      "description": "Registers a file to serve from `repo`'s blobs in the session's space. `size` is the file's (plaintext) size, `sha256` its hex digest, checked when the whole file is served. Returns its URL, and the same URL as an attachment (a download). With `text` instead of chunks, the file is that text (UTF-8), held here: a record of another app's, as JSON; `size` is its length in bytes.",
       "args": {
         "properties": {
           "session": { "type": "string" },
@@ -20,7 +20,7 @@
           "size": { "type": "int" },
           "chunks": { "elements": { "ref": "Chunk" } }
         },
-        "optionalProperties": { "sha256": { "type": "string" } }
+        "optionalProperties": { "sha256": { "type": "string" }, "text": { "type": "string" } }
       },
       "returns": {
         "properties": { "url": { "type": "string" }, "downloadUrl": { "type": "string" } }

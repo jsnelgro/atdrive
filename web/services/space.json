@@ -109,6 +109,19 @@
           "type": "string"
         }
       }
+    },
+    "Listed": {
+      "description": "A space the account is in (its at:// address), and its own repo's revision there, if it has one.",
+      "properties": {
+        "space": {
+          "type": "string"
+        }
+      },
+      "optionalProperties": {
+        "repoRev": {
+          "type": "string"
+        }
+      }
     }
   },
   "functions": {
@@ -177,6 +190,26 @@
           },
           "delegated": {
             "type": "boolean"
+          }
+        }
+      },
+      "returns": {
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "via": {
+      "description": "A session reading a writer's repo at `pds`, their own PDS (where their records and blobs are), with `session`'s credential from the space's host: everyone else's records in a space (the Spaces folder).",
+      "args": {
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "pds": {
+            "type": "string"
           }
         }
       },
@@ -352,6 +385,42 @@
       },
       "returns": {
         "type": "unit"
+      }
+    },
+    "listSpaces": {
+      "description": "The spaces the signed-in account owns or has written to, any type, any authority (`com.atproto.space.listSpaces` on its own PDS), each with its own repo's revision there if it has one. A space shared with it that it never wrote to isn't among them.",
+      "args": {},
+      "returns": {
+        "properties": {
+          "spaces": {
+            "elements": {
+              "ref": "Listed"
+            }
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
+      }
+    },
+    "typeTitle": {
+      "description": "A space type's (`nsid`) title from its declaration (`\"AtmoBoards Forum\"`), resolved by the account's own PDS (`com.atproto.lexicon.resolveLexicon`); none if it doesn't resolve, isn't a space type, or has no title.",
+      "args": {
+        "properties": {
+          "nsid": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "optionalProperties": {
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "errors": {
+        "ref": "Error"
       }
     }
   }

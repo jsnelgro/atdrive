@@ -1,9 +1,9 @@
-module Timestamp exposing (parse, formatDay, formatDateTime, ago)
+module Timestamp exposing (parse, toIso, formatDay, formatDateTime, ago)
 
 {-| Record times (RFC 3339, as atproto writes them) as instants, and shown in the reader's own
 time zone.
 
-@docs parse, formatDay, formatDateTime, ago
+@docs parse, toIso, formatDay, formatDateTime, ago
 
 -}
 
@@ -129,6 +129,68 @@ daysFromCivil y m d =
             yearOfEra * 365 + yearOfEra // 4 - yearOfEra // 100 + dayOfYear
     in
     era * 146097 + dayOfEra - 719468
+
+
+{-| As atproto writes it, in UTC: `2026-12-08T21:50:03.123Z`.
+-}
+toIso : Posix -> String
+toIso time =
+    let
+        pad n i =
+            String.padLeft n '0' (String.fromInt i)
+
+        month =
+            case Time.toMonth Time.utc time of
+                Jan ->
+                    1
+
+                Feb ->
+                    2
+
+                Mar ->
+                    3
+
+                Apr ->
+                    4
+
+                May ->
+                    5
+
+                Jun ->
+                    6
+
+                Jul ->
+                    7
+
+                Aug ->
+                    8
+
+                Sep ->
+                    9
+
+                Oct ->
+                    10
+
+                Nov ->
+                    11
+
+                Dec ->
+                    12
+    in
+    pad 4 (Time.toYear Time.utc time)
+        ++ "-"
+        ++ pad 2 month
+        ++ "-"
+        ++ pad 2 (Time.toDay Time.utc time)
+        ++ "T"
+        ++ pad 2 (Time.toHour Time.utc time)
+        ++ ":"
+        ++ pad 2 (Time.toMinute Time.utc time)
+        ++ ":"
+        ++ pad 2 (Time.toSecond Time.utc time)
+        ++ "."
+        ++ pad 3 (Time.toMillis Time.utc time)
+        ++ "Z"
 
 
 {-| `Dec 8, 2026`, in `zone`.

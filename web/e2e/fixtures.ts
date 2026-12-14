@@ -517,3 +517,66 @@ export async function invite(pds: Pds, from: Account, to: string, space: string)
     from.accessJwt,
   )
 }
+
+// MARK: Other apps' spaces (the Spaces folder)
+
+/** Another app's space: a memberspace of `type`, its members allowed to write (`allowedApps`:
+ * only those apps may read it). Returns its at:// address. */
+export async function createAppSpace(
+  pds: Pds,
+  owner: Account,
+  opts: { type: string; key: string; members: string[]; allowedApps?: string[] },
+): Promise<string> {
+  await call(
+    pds,
+    'com.atproto.space.createSpace',
+    {
+      spaceType: opts.type,
+      skey: opts.key,
+      policy: {
+        $type: 'com.atproto.memberspace.policy',
+        publicRead: false,
+        publicWrite: false,
+        ...(opts.allowedApps ? { allowedApps: opts.allowedApps } : {}),
+      },
+    },
+    owner.accessJwt,
+  )
+  const wire = `at:space/${owner.did}/${opts.type}/${opts.key}`
+  if (opts.members.length)
+    await call(
+      pds,
+      'com.atproto.memberspace.putMembers',
+      { space: wire, members: opts.members.map((did) => ({ did, read: true, write: true })) },
+      owner.accessJwt,
+    )
+  return `at://${owner.did}/space/${opts.type}/${opts.key}`
+}
+
+/** Uploads a blob, as an app would before referring to it in a record. */
+export async function uploadBlob(pds: Pds, account: Account, bytes: Uint8Array, type: string): Promise<unknown> {
+  const upload = await fetch(`${pds.url}/xrpc/com.atproto.repo.uploadBlob`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${account.accessJwt}`, 'content-type': type },
+    body: bytes,
+  })
+  if (!upload.ok) throw new Error(`uploadBlob: ${upload.status} ${await upload.text()}`)
+  return ((await upload.json()) as { blob: unknown }).blob
+}
+
+/** A record of another app's, in `writer`'s repo in a space. */
+export async function writeAppRecord(pds: Pds, writer: Account, space: string, record: { collection: string; rkey: string; value: Record<string, unknown> }) {
+  await call(
+    pds,
+    'com.atproto.space.createRecord',
+    {
+      space: space.replace(/^at:\/\/([^/]+)\/space\//, 'at:space/$1/'),
+      repo: writer.did,
+      collection: record.collection,
+      rkey: record.rkey,
+      record: { $type: record.collection, ...record.value },
+      validate: false,
+    },
+    writer.accessJwt,
+  )
+}

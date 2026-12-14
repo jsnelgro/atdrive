@@ -29,6 +29,7 @@ import Drive.Keys as Keys
 import Drive.Readable exposing (Keys)
 import Drive.Records as Records
 import Drive.Share as Share
+import Drive.Spaces as Spaces
 import Drive.Sync exposing (Kept)
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
 import Json.Decode as Decode
@@ -47,6 +48,8 @@ type alias Home =
     , held : Dict String String
     , home : Source
     , mounts : Dict String Source
+    , spaceFiles : Dict String Spaces.File
+    , partial : Dict String String
     }
 
 
@@ -80,13 +83,14 @@ ownerOf spaceUri =
 
 {-| What the drive is built from: who you are (what's known of it), each space as kept here
 (by address), and the spaces that are held (and why). No home space kept: the drive is empty
-(it's made by the first upload).
+(it's made by the first upload). `spaces`: the Spaces folder, while it's on and has been read.
 -}
 type alias Parts =
     { did : String
     , me : Maybe Identity.ResolveDidResult
     , kept : Dict String Kept
     , held : Dict String String
+    , spaces : Maybe Spaces.Snapshot
     }
 
 
@@ -112,9 +116,11 @@ build parts =
             , held = Dict.empty
             , home = homeSource
             , mounts = Dict.empty
+            , spaceFiles = Dict.empty
+            , partial = Dict.empty
             }
     in
-    case
+    (case
         Dict.get space parts.kept
             |> Maybe.andThen
                 (\k ->
@@ -124,7 +130,7 @@ build parts =
                     else
                         Just k
                 )
-    of
+     of
         Nothing ->
             ConcurrentTask.succeed empty
 
@@ -145,6 +151,41 @@ build parts =
                             (declinedShares opened.keys space kept.records)
                             (withMounts parts opened.tree)
                     )
+    )
+        |> ConcurrentTask.map (withSpaces parts)
+
+
+{-| The Spaces folder, at the top of the drive: named `Spaces`, or numbered if a folder of yours
+has that name.
+-}
+withSpaces : Parts -> Home -> Home
+withSpaces parts home =
+    case parts.spaces of
+        Just snapshot ->
+            let
+                taken =
+                    Tree.children Nothing home.tree |> List.map .name
+
+                name =
+                    List.range 2 (List.length taken + 2)
+                        |> List.map (\n -> "Spaces (" ++ String.fromInt n ++ ")")
+                        |> (::) "Spaces"
+                        |> List.filter (\n -> not (List.member n taken))
+                        |> List.head
+                        |> Maybe.withDefault "Spaces"
+
+                folder =
+                    Spaces.view { did = parts.did, name = name } snapshot
+            in
+            { home
+                | tree = Tree.fromNodes (Dict.values home.tree.nodes ++ folder.nodes) home.tree.unreadable
+                , held = Dict.union folder.held home.held
+                , spaceFiles = folder.files
+                , partial = folder.partial
+            }
+
+        Nothing ->
+            home
 
 
 {-| The home drive's records, read: plain, or with the keys this browser holds as a device.

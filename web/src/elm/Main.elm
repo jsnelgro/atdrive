@@ -14,6 +14,7 @@ import Drive.Device as Device exposing (Lock(..), Refusal(..))
 import Drive.Offline as Offline
 import Drive.Search as Search exposing (Criteria)
 import Drive.Sort as Sort exposing (Sort)
+import Drive.Spaces as Spaces
 import Drive.Tree as Tree exposing (Kind(..), Node, Tree)
 import Highlight
 import Html exposing (Html, a, button, div, footer, form, h1, h2, header, img, input, label, li, main_, nav, option, p, section, span, text, ul)
@@ -104,6 +105,7 @@ type alias Model =
     , signIn : SignInForm
     , panel : Maybe Panel
     , profile : Maybe Profile
+    , spacesShown : Bool
     }
 
 
@@ -304,6 +306,7 @@ type Msg
     | TypedHandle String
     | SubmittedSignIn
     | SignOutClicked
+    | ToggleSpaces
     | TogglePanel Panel
     | ClosePanel
     | FromWorker Decode.Value
@@ -414,6 +417,7 @@ init flags url key =
         , signIn = emptySignIn
         , panel = Nothing
         , profile = Nothing
+        , spacesShown = False
         }
         |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here, Task.perform Tick Time.now ])
 
@@ -775,6 +779,9 @@ update msg model =
 
         SignOutClicked ->
             ( { model | panel = Nothing }, send SignOut )
+
+        ToggleSpaces ->
+            ( { model | spacesShown = not model.spacesShown }, send (ShowSpaces { on = not model.spacesShown }) )
 
         TogglePanel which ->
             if model.panel == Just which then
@@ -1284,7 +1291,7 @@ fromTheWorker fromWorkerMessage model =
         ( SignedOut, _ ) ->
             let
                 signedOut =
-                    { model | account = Out, profile = Nothing, panel = Nothing, pending = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty }
+                    { model | account = Out, profile = Nothing, panel = Nothing, pending = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty, spacesShown = False }
             in
             case model.page of
                 Viewing viewer ->
@@ -1296,6 +1303,9 @@ fromTheWorker fromWorkerMessage model =
 
                 _ ->
                     route model.url signedOut
+
+        ( SpacesShown { on }, _ ) ->
+            ( { model | spacesShown = on }, Cmd.none )
 
         ( GotProfile profile, _ ) ->
             case model.account of
@@ -1998,6 +2008,14 @@ accountArea model =
                                     ]
                                 ]
                             ]
+                        , button
+                            [ class "panel-item switch-item"
+                            , Attr.id "spaces-switch"
+                            , Attr.attribute "role" "switch"
+                            , Attr.attribute "aria-checked" (boolText model.spacesShown)
+                            , onClick ToggleSpaces
+                            ]
+                            [ span [ class "icon spaces" ] [], span [ class "label" ] [ text "Spaces folder" ], span [ class "switch" ] [] ]
                         , button [ class "panel-item", Attr.id "sign-out", onClick SignOutClicked ] [ text "Sign out" ]
                         ]
 
@@ -2378,6 +2396,13 @@ viewShare model viewer =
 
             Nothing ->
                 text ""
+        , -- A space in the Spaces folder that keeps some of what's in it from you.
+          case ( viewer.folder |> Maybe.andThen (\folder -> Dict.get folder share.partial), Search.isActive viewer.criteria ) of
+            ( Just why, False ) ->
+                p [ class "muted note partial", Attr.attribute "role" "status" ] [ text ("Some of it isn't shown. " ++ why) ]
+
+            _ ->
+                text ""
         , if viewer.source == FromHome && viewer.folder == Nothing && not (Search.isActive viewer.criteria) && not (List.isEmpty model.pending) then
             pendingShares model
 
@@ -2470,7 +2495,7 @@ menuEntries model viewer node =
                 []
 
         offline =
-            if viewer.source /= FromHome || Dict.member node.id viewer.share.held then
+            if viewer.source /= FromHome || Dict.member node.id viewer.share.held || Spaces.contains node.id then
                 []
 
             else
@@ -2782,7 +2807,7 @@ path viewer =
         , -- The folder you're in has a menu too (keeping it offline), in your own drive.
           case viewer.folder |> Maybe.andThen (\id -> Tree.get id viewer.share.tree) of
             Just folder ->
-                if viewer.source == FromHome && not (Dict.member folder.id viewer.share.held) then
+                if viewer.source == FromHome && not (Dict.member folder.id viewer.share.held) && not (Spaces.contains folder.id) then
                     moreButton "menu-for-folder" ("Actions for " ++ folder.name) folder
 
                 else
@@ -3099,7 +3124,11 @@ iconClass : Node -> String
 iconClass node =
     case node.kind of
         Folder ->
-            "folder"
+            if node.id == Spaces.folderId then
+                "spaces"
+
+            else
+                "folder"
 
         Mount ->
             "shared"

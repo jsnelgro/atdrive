@@ -1,6 +1,6 @@
 module Drive.Sync exposing
     ( Kept, Target, Decision(..), Synced(..), Save
-    , decide, space, save, target, resolve
+    , decide, space, save, target, resolve, describe
     )
 
 {-| Keeping a space's records here up to date (`Drive.update` and `MountState` in the Swift
@@ -20,7 +20,7 @@ since.
 Nothing here touches the page: `Worker` decides when, and what to show.
 
 @docs Kept, Target, Decision, Synced, Save
-@docs decide, space, save, target, resolve
+@docs decide, space, save, target, resolve, describe
 
 -}
 
@@ -372,7 +372,7 @@ save writes =
 
 
 failed : Target -> Maybe Kept -> Space.Error -> Synced
-failed t kept error =
+failed _ _ error =
     case error of
         Space.Network { message } ->
             Unreachable message
@@ -380,20 +380,38 @@ failed t kept error =
         Space.Failed { message } ->
             Unreachable message
 
+        Space.Deleted ->
+            Held { why = describe error, forget = True }
+
+        _ ->
+            Held { why = describe error, forget = False }
+
+
+{-| Why a space can't be read, in words: what its host said.
+-}
+describe : Space.Error -> String
+describe error =
+    case error of
+        Space.Network _ ->
+            "It couldn't be reached just now."
+
+        Space.Failed { message } ->
+            "Its server said: " ++ message
+
         Space.NotShared ->
-            Held { why = "It isn't shared with you any more, or it no longer exists.", forget = False }
+            "It isn't shared with you any more, or it no longer exists."
 
         Space.Deleted ->
-            Held { why = "Its owner deleted it.", forget = True }
+            "Its owner deleted it."
 
         Space.Suspended _ ->
-            Held { why = "Its owner's account is suspended or deactivated for now.", forget = False }
+            "Its owner's account is suspended or deactivated for now."
 
         Space.AppNotAllowed ->
-            Held { why = "Its owner allows only other apps to read it.", forget = False }
+            "Its owner allows only other apps to read it."
 
         Space.Unverified { message } ->
-            Held { why = "Its server sent something that doesn't check out (" ++ message ++ ").", forget = False }
+            "Its server sent something that doesn't check out (" ++ message ++ ")."
 
 
 {-| How to read `spaceUri`, a space of `owner`, as `did`: your own through your PDS; someone

@@ -15,6 +15,7 @@ import {
   addFile,
   approve,
   createAccount,
+  createAppSpace,
   deleteNode,
   createInbox,
   deviceRecords,
@@ -23,6 +24,8 @@ import {
   pairingCode,
   setProfile,
   unseal,
+  uploadBlob,
+  writeAppRecord,
   writeRecovery,
   writeShare,
 } from './fixtures.ts'
@@ -179,6 +182,31 @@ try {
   const laptop = newDevice('Laptop')
   await approve(pds, dave, daveHome.space, daveHome.key!, laptop, laptop)
   const recoveryKey = await writeRecovery(pds, dave, daveHome.space, daveHome.key!)
+
+  // Other apps' spaces, for the Spaces folder: alice's board, where bob posted a note with a
+  // picture too; bob's, where alice posted; and carol's, which lets only another app read it.
+  const board = await createAppSpace(pds, alice, { type: 'my.bulletin.board', key: 'home', members: [bob.did] })
+  await writeAppRecord(pds, alice, board, {
+    collection: 'my.bulletin.note',
+    rkey: '3mnotealice22',
+    value: { text: 'Milk', createdAt: '2026-12-01T09:00:00.000Z' },
+  })
+  const picture = png(24, [200, 90, 60])
+  await writeAppRecord(pds, bob, board, {
+    collection: 'my.bulletin.note',
+    rkey: '3mnotebob2222',
+    value: { text: 'Eggs', image: await uploadBlob(pds, bob, picture, 'image/png'), createdAt: '2026-12-02T09:00:00.000Z' },
+  })
+  const kitchen = await createAppSpace(pds, bob, { type: 'my.bulletin.board', key: 'kitchen', members: [alice.did] })
+  await writeAppRecord(pds, alice, kitchen, { collection: 'my.bulletin.note', rkey: '3mnotekitch22', value: { text: 'Fix the tap' } })
+  const attic = await createAppSpace(pds, carol, {
+    type: 'my.bulletin.board',
+    key: 'attic',
+    members: [alice.did],
+    allowedApps: ['https://other.example/client-metadata.json'],
+  })
+  await writeAppRecord(pds, carol, attic, { collection: 'my.bulletin.note', rkey: '3mnoteattic22', value: { text: 'Boxes' } })
+  await writeAppRecord(pds, alice, attic, { collection: 'my.bulletin.note', rkey: '3mnoteattic23', value: { text: 'Lamp' } })
 
   console.log('building the web client against the local PLC directory and PDS…')
   execFileSync('npm', ['run', 'build', '--silent'], {
@@ -824,6 +852,79 @@ try {
     await signedIn.reload()
     await signedIn.getByRole('heading', { name: /^My drive.*Docs$/ }).waitFor({ timeout: 30_000 })
     await home$()
+  })
+
+  /** A row of the list, by its name. */
+  const row$ = (name: string) => signedIn.getByRole('link', { name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`) })
+
+  await check("the Spaces folder, switched on, shows other apps' data, everyone's, read-only", async () => {
+    await signedIn.getByRole('button', { name: 'Account' }).click()
+    const toggle = signedIn.getByRole('switch', { name: 'Spaces folder' })
+    expect((await toggle.getAttribute('aria-checked')) === 'false', 'off to start with')
+    expect(!(await row$('Spaces').isVisible()), 'no Spaces folder while off')
+    await toggle.click()
+    await signedIn.waitForFunction(() => document.querySelector('#spaces-switch')?.getAttribute('aria-checked') === 'true', null, { timeout: 5_000 })
+    await row$('Spaces').waitFor({ timeout: 30_000 })
+    await signedIn.screenshot({ path: join(out, 'spaces-switch.png') })
+    await signedIn.keyboard.press('Escape')
+    await signedIn.screenshot({ path: join(out, 'spaces-in-drive.png') })
+    await openFolder('Spaces')
+    await openFolder('Bulletin')
+    for (const name of ['home', '@bob.test kitchen', '@carol.test attic'])
+      await row$(name).waitFor({ timeout: 10_000 })
+    await signedIn.screenshot({ path: join(out, 'spaces-apps.png') })
+    await openFolder('home')
+    await openFolder('note')
+    for (const name of ['3mnotealice22.json', '@bob.test 3mnotebob2222.json', '@bob.test 3mnotebob2222.blobs'])
+      await row$(name).waitFor({ timeout: 10_000 })
+    // A record is its JSON, as stored; bob's, read at his PDS with a member's credential.
+    const mine = await get(signedIn, await downloadUrl(signedIn, '3mnotealice22.json'))
+    const record = JSON.parse(new TextDecoder().decode(Uint8Array.from(mine.bytes)))
+    expect(record.text === 'Milk' && record.$type === 'my.bulletin.note', `alice's note: ${JSON.stringify(record)}`)
+    const theirs = await get(signedIn, await downloadUrl(signedIn, '@bob.test 3mnotebob2222.json'))
+    expect(new TextDecoder().decode(Uint8Array.from(theirs.bytes)).includes('"Eggs"'), "bob's note")
+    await signedIn.locator('.preview.source').getByText('"Eggs"').waitFor({ timeout: 10_000 })
+    await signedIn.screenshot({ path: join(out, 'spaces-record.png') })
+    // Dark, and on a phone.
+    await signedIn.emulateMedia({ colorScheme: 'dark' })
+    await signedIn.screenshot({ path: join(out, 'spaces-record-dark.png') })
+    await signedIn.setViewportSize({ width: 390, height: 760 })
+    await signedIn.screenshot({ path: join(out, 'spaces-phone.png') })
+    await signedIn.setViewportSize({ width: 1200, height: 800 })
+    await signedIn.emulateMedia({ colorScheme: 'light' })
+    // Its picture, beside it: fetched from bob's PDS, checked against its CID.
+    await openFolder('@bob.test 3mnotebob2222.blobs')
+    const png$ = signedIn.locator('.rows a.row', { hasText: '.png' })
+    const pngName = (await png$.locator('.title').textContent())!.trim()
+    const blob = await get(signedIn, await downloadUrl(signedIn, pngName))
+    expect(same(blob.bytes, picture), 'the picture matches')
+    await signedIn.locator('.preview img').waitFor({ timeout: 10_000 })
+    await signedIn.screenshot({ path: join(out, 'spaces-blob.png') })
+    // Read-only, and not kept offline: its menu opens and downloads, nothing else.
+    await signedIn.locator('#menu-for-file').click()
+    await signedIn.getByRole('menu').locator('a[download]').waitFor({ timeout: 10_000 })
+    const items = await signedIn.getByRole('menu').getByRole('menuitem').allTextContents()
+    expect(items.join() === 'Download', `items: ${items.join(', ')}`)
+    await signedIn.keyboard.press('Escape')
+    await signedIn.locator('.path').getByRole('link', { name: 'Bulletin', exact: true }).click()
+    // A space that keeps others' records from ATDrive (carol's lets only another app in) says
+    // so: what's yours in it is still there.
+    await openFolder('@carol.test attic')
+    await signedIn.getByRole('status').filter({ hasText: 'only other apps' }).waitFor({ timeout: 10_000 })
+    await openFolder('note')
+    await row$('3mnoteattic23.json').waitFor({ timeout: 10_000 })
+    expect(!(await row$('@carol.test 3mnoteattic22.json').isVisible()), "carol's record isn't shown")
+    await signedIn.locator('.path').getByRole('link', { name: '@carol.test attic', exact: true }).click()
+    await signedIn.getByRole('status').filter({ hasText: 'only other apps' }).waitFor({ timeout: 10_000 })
+    await signedIn.screenshot({ path: join(out, 'spaces-refused.png') })
+    await home$()
+  })
+
+  await check('switched off, the Spaces folder goes', async () => {
+    await signedIn.getByRole('button', { name: 'Account' }).click()
+    await signedIn.getByRole('switch', { name: 'Spaces folder' }).click()
+    await signedIn.keyboard.press('Escape')
+    await row$('Spaces').waitFor({ state: 'detached', timeout: 10_000 })
   })
 
   await check('signing out forgets the session and everything with it', async () => {

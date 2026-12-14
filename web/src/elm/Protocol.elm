@@ -31,6 +31,7 @@ type ToWorker
     | SyncNow { force : Bool }
     | KeepOffline { id : String, on : Bool }
     | Search { request : Int, query : String, limit : Int }
+    | ShowSpaces { on : Bool }
 
 
 type FromWorker
@@ -50,6 +51,7 @@ type FromWorker
     | Reading Progress
     | Offline OfflineState
     | Found { request : Int, ids : List String, indexed : Bool }
+    | SpacesShown { on : Bool }
 
 
 {-| How far reading the drive is, the first time (a whole repo, which for a large drive takes a
@@ -137,7 +139,9 @@ type alias Profile =
 
 
 {-| A share (or the account's drive) as the page shows it: the tree without chunk lists, the
-mounts that can't be read, with why, and whose each mount is (mount ID → its owner's DID).
+mounts that can't be read, with why, folders only some of which can be (a space in the Spaces
+folder that keeps others' records from this account), with why, and whose each mount is (mount
+ID → its owner's DID).
 -}
 type alias ShareView =
     { ownerDid : String
@@ -147,6 +151,7 @@ type alias ShareView =
     , isFile : Bool
     , tree : Tree
     , held : Dict.Dict String String
+    , partial : Dict.Dict String String
     , owners : Dict.Dict String String
     }
 
@@ -216,6 +221,9 @@ encodeToWorker toWorker =
 
         Search { request, query, limit } ->
             Encode.object [ ( "type", Encode.string "search" ), ( "request", Encode.int request ), ( "query", Encode.string query ), ( "limit", Encode.int limit ) ]
+
+        ShowSpaces { on } ->
+            Encode.object [ ( "type", Encode.string "showSpaces" ), ( "on", Encode.bool on ) ]
 
 
 toWorkerDecoder : Decoder ToWorker
@@ -295,6 +303,9 @@ toWorkerDecoder =
                             (Decode.field "request" Decode.int)
                             (Decode.field "query" Decode.string)
                             (Decode.field "limit" Decode.int)
+
+                    "showSpaces" ->
+                        Decode.map (\on -> ShowSpaces { on = on }) (Decode.field "on" Decode.bool)
 
                     _ ->
                         Decode.fail ("unknown message " ++ t)
@@ -410,6 +421,9 @@ encodeFromWorker fromWorker =
                 , ( "ids", Encode.list Encode.string ids )
                 , ( "indexed", Encode.bool indexed )
                 ]
+
+        SpacesShown { on } ->
+            Encode.object [ ( "type", Encode.string "spacesShown" ), ( "on", Encode.bool on ) ]
 
         PendingShares shares ->
             Encode.object
@@ -527,6 +541,9 @@ fromWorkerDecoder =
                             (Decode.field "ids" (Decode.list Decode.string))
                             (Decode.field "indexed" Decode.bool)
 
+                    "spacesShown" ->
+                        Decode.map (\on -> SpacesShown { on = on }) (Decode.field "on" Decode.bool)
+
                     "pendingShares" ->
                         Decode.field "shares"
                             (Decode.list
@@ -562,6 +579,7 @@ encodeShare share =
                 share.tree.unreadable
           )
         , ( "held", Encode.dict identity Encode.string share.held )
+        , ( "partial", Encode.dict identity Encode.string share.partial )
         , ( "owners", Encode.dict identity Encode.string share.owners )
         ]
 
@@ -569,7 +587,7 @@ encodeShare share =
 shareDecoder : Decoder ShareView
 shareDecoder =
     Decode.succeed
-        (\did handle name encrypted isFile nodes unreadable held owners ->
+        (\did handle name encrypted isFile nodes unreadable held partial owners ->
             { ownerDid = did
             , ownerHandle = handle
             , name = name
@@ -577,6 +595,7 @@ shareDecoder =
             , isFile = isFile
             , tree = Tree.fromNodes nodes unreadable
             , held = held
+            , partial = partial
             , owners = owners
             }
         )
@@ -596,6 +615,7 @@ shareDecoder =
                 )
             )
         |> Codec.andMap (Decode.field "held" (Decode.dict Decode.string))
+        |> Codec.andMap (Decode.field "partial" (Decode.dict Decode.string))
         |> Codec.andMap (Decode.field "owners" (Decode.dict Decode.string))
 
 

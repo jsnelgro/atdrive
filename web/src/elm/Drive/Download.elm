@@ -51,4 +51,5 @@ plan { session, repo } node =
                 , size = size
                 , chunks = List.map (\c -> { cid = c.cid, size = c.size, id = c.id }) node.chunks
                 , sha256 = node.sha256
+                , text = Nothing
                 }

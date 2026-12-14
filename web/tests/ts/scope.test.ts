@@ -11,3 +11,9 @@ describe('the OAuth scope', () => {
     expect(types.every((t) => t === '*')).toBe(true)
   })
 })
+
+describe('the Spaces folder', () => {
+  it('needs no other sign-in: the scope already reads every space, of any type and authority', () => {
+    expect(scope.split(' ')).toContain('space:*?authority=*&action=read')
+  })
+})
