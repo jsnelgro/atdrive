@@ -40,6 +40,8 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   project has moved or been copied since its last build (`scripts/lib/build-path.sh`): SwiftPM's
   caches record the folder, and a moved one fails with "missing required module 'SwiftShims'".
 - `scripts/format.sh`: formatting (config in `.swift-format`).
+- `scripts/lexicons.sh`: `lint`, `breaking`, `check` and `publish` `lexicons/` as schema records
+  (with goat, installed with Go; `docs/LEXICONS.md`). `lexicons.yml` publishes on merges to `main`.
 - `scripts/test-web.sh`: the web client's checks, as CI runs them (`--e2e` also runs it end to
   end against the reference PDS in Chrome). In `web/`: `npm run dev`, `npm test`, `npm run
   format` (elm-format). No package.elm-lang.org in the sandbox? `python3 web/scripts/elm-offline.py`
@@ -156,7 +158,8 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   tests: several accounts (`addAccount`, `as(did)`), spaces with policies and members,
   credentials, MACs, DID documents and public repos.
 - `lexicons/`: schemas for our NSIDs. Update them together with `Records.swift` (the web client
-  generates its Elm decoders from them).
+  generates its Elm decoders from them). They're published (`docs/LEXICONS.md`): change them only
+  in ways old readers accept (new optional fields, new types); `scripts/lexicons.sh breaking` checks.
 - `web/`: the web client (see `web/README.md`). **Elm decides, TypeScript does effects:** the
   logic is Elm (`src/elm/`: a `Platform.worker` in a Web Worker, and the page), the browser's APIs
   are narrow TypeScript services (`src/ts/services/`) that return results and never decide. Elm
