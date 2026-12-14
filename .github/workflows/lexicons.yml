@@ -37,6 +37,10 @@ jobs:
         run: scripts/lexicons.sh lint
       - name: No breaking changes
         run: scripts/lexicons.sh breaking
+      # For reference: how what's published compares (it differs until the merge publishes it).
+      - name: What's published
+        continue-on-error: true
+        run: scripts/lexicons.sh check
 
   publish:
     if: github.event_name != 'pull_request'

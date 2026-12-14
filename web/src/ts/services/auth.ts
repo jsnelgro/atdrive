@@ -14,7 +14,7 @@ import {
 } from '@atproto/oauth-client-browser'
 import type { Handlers } from '../../../generated/ts/services.ts'
 import { config } from '../config.ts'
-import { clientMetadata } from '../oauthMetadata.ts'
+import { clientMetadata, scopeFor } from '../oauthMetadata.ts'
 import { DB_DIRECTORY } from '../store/db.ts'
 import { forgetDevices, rememberDevices } from './device.ts'
 import { wipeStore } from './store.ts'
@@ -178,10 +178,10 @@ const sessionGone = (e: unknown) =>
   e instanceof AuthMethodUnsatisfiableError ||
   (e instanceof Error && /not signed in/.test(e.message))
 
-const account = async (session: OAuthSession) => ({
-  did: session.did,
-  pds: (await session.getTokenInfo()).aud,
-})
+const account = async (session: OAuthSession) => {
+  const info = await session.getTokenInfo()
+  return { did: session.did, pds: info.aud, scope: info.scope ?? '' }
+}
 
 function authError(e: unknown) {
   const message = e instanceof Error ? e.message : String(e)
@@ -191,12 +191,12 @@ function authError(e: unknown) {
 }
 
 export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'auth:restore' | 'auth:signOut'> = {
-  'auth:signIn': async ({ input, returnTo }) => {
+  'auth:signIn': async ({ input, returnTo, spaces }) => {
     try {
       // `state` is the library's app state: kept with the sign-in's own state in this origin's
       // IndexedDB, never sent (the authorization server gets a random one).
       const url = await oauth().authorize(input.trim().replace(/^@/, ''), {
-        scope: clientMetadata(self.location.origin).scope,
+        scope: scopeFor(spaces),
         state: returnTo,
       })
       return { url: url.href }
@@ -214,6 +214,7 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
       current = session
       const signedInAccount = await account(session)
       await accounts.set('pds', signedInAccount.pds)
+      await accounts.set('scope', signedInAccount.scope)
       return { account: signedInAccount, returnTo: state ?? null }
     } catch (e) {
       return { error: authError(e) }
@@ -226,6 +227,7 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     try {
       const restored = await account(await signedIn())
       await accounts.set('pds', restored.pds)
+      await accounts.set('scope', restored.scope)
       return restored
     } catch (e) {
       if (sessionGone(e)) {
@@ -238,7 +240,8 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
       // opens from what's kept here. The session is restored when it's next used.
       current = undefined
       const pds = await accounts.get('pds').catch(() => undefined)
-      if (pds) return { did, pds }
+      const scope = (await accounts.get('scope').catch(() => undefined)) ?? ''
+      if (pds) return { did, pds, scope }
       return { error: { kind: 'unavailable', message: e instanceof Error ? e.message : String(e) } }
     }
   },

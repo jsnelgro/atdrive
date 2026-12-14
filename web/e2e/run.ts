@@ -6,7 +6,7 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TestNetworkNoAppView } from '@atproto/dev-env'
@@ -22,6 +22,7 @@ import {
   invite,
   newDevice,
   pairingCode,
+  publishLexicons,
   setProfile,
   unseal,
   uploadBlob,
@@ -57,6 +58,19 @@ function expect(condition: boolean, message: string) {
 const net = await TestNetworkNoAppView.create({})
 const pds = { url: net.pds.url }
 try {
+  // ATDrive's lexicons, published as in production, where `_lexicon.atdrive.app` names the
+  // account: here the PDS is told it instead (its `lexiconDidAuthority` setting). Sign-in names
+  // ATDrive's space types, which the PDS looks up for the consent screen.
+  const lexiconsDir = join(here, '../../lexicons/app/atdrive')
+  const publisher = await createAccount(pds, 'lexicons.test')
+  await publishLexicons(
+    pds,
+    publisher,
+    readdirSync(lexiconsDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => JSON.parse(readFileSync(join(lexiconsDir, f), 'utf8'))),
+  )
+  ;(net.pds.ctx.cfg.lexicon as { didAuthority?: string }).didAuthority = publisher.did
   const alice = await createAccount(pds, 'alice.test')
   await setProfile(pds, alice, { displayName: 'Alice', avatar: png(96, [64, 150, 190]), type: 'image/png' })
   const random = (n: number) => Uint8Array.from({ length: n }, (_, i) => (i * 7919 + (i >> 8)) & 0xff)
@@ -681,10 +695,19 @@ try {
     await p.locator('input[name=password]').waitFor({ timeout: 20_000 })
     await p.locator('input[name=password]').fill('password')
     await p.getByRole('button', { name: 'Sign in' }).click()
+    await authorize(p, { sensitive: false, shot: handle === 'alice.test' ? 'consent.png' : undefined })
+  }
+
+  /** Authorizes this app on the PDS's consent screen. Only access it calls sensitive (every
+   * space) asks to be trusted first: sign-in names ATDrive's spaces only, so it shouldn't. */
+  const authorize = async (p: Page, { sensitive, shot }: { sensitive: boolean; shot?: string }) => {
+    const button = p.getByRole('button', { name: 'Authorize' })
+    await button.waitFor({ timeout: 20_000 })
     const trust = p.getByRole('checkbox', { name: /trust this app/ })
-    await trust.waitFor({ timeout: 20_000 })
-    await trust.check()
-    await p.getByRole('button', { name: 'Authorize' }).click()
+    expect((await trust.count()) === (sensitive ? 1 : 0), sensitive ? 'asks to be trusted' : 'asks for nothing sensitive')
+    if (sensitive) await trust.check()
+    if (shot) await p.screenshot({ path: join(out, shot), fullPage: true })
+    await button.click()
   }
 
   await check('signing in goes through the PDS and lands on your drive, where its address said', async () => {
@@ -862,8 +885,21 @@ try {
     const toggle = signedIn.getByRole('switch', { name: 'Spaces folder' })
     expect((await toggle.getAttribute('aria-checked')) === 'false', 'off to start with')
     expect(!(await row$('Spaces').isVisible()), 'no Spaces folder while off')
+    expect(await signedIn.locator('#spaces-note').isVisible(), 'it says switching it on asks for more')
+    // Sign-in asked for ATDrive's spaces only: switching it on asks the PDS for every space.
     await toggle.click()
-    await signedIn.waitForFunction(() => document.querySelector('#spaces-switch')?.getAttribute('aria-checked') === 'true', null, { timeout: 5_000 })
+    // The PDS's pages again: its password (it wasn't asked to remember her), then the consent.
+    const password = signedIn.locator('input[name=password]')
+    await password.or(signedIn.getByRole('button', { name: 'Authorize' })).first().waitFor({ timeout: 20_000 })
+    if (await password.isVisible()) {
+      await password.fill('password')
+      await signedIn.getByRole('button', { name: 'Sign in' }).click()
+    }
+    await authorize(signedIn, { sensitive: true, shot: 'spaces-consent.png' })
+    await signedIn.getByRole('heading', { name: /^My drive/ }).waitFor({ timeout: 30_000 })
+    await signedIn.getByRole('button', { name: 'Account' }).click()
+    await signedIn.waitForFunction(() => document.querySelector('#spaces-switch')?.getAttribute('aria-checked') === 'true', null, { timeout: 10_000 })
+    expect(!(await signedIn.locator('#spaces-note').isVisible()), 'nothing more to ask for')
     await row$('Spaces').waitFor({ timeout: 30_000 })
     await signedIn.screenshot({ path: join(out, 'spaces-switch.png') })
     await signedIn.keyboard.press('Escape')

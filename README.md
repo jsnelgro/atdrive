@@ -708,9 +708,9 @@ Spaces/
 - **Your config file lists your spaces.** If you keep `config.toml` in public dotfiles, anyone
   can see which spaces are in `include` and `exclude`. The addresses aren't secrets, but they
   are yours.
-- **Sign-in:** while ATDrive asks for broad access (its lexicons aren't published yet), this
-  needs nothing more. Once it asks for its own spaces only, turning this on means signing in
-  again, to grant read access to all your spaces.
+- **Sign-in:** ATDrive asks for its own spaces only when you sign in, so turning this on means
+  signing in again, to grant read access to all your spaces (the consent screen warns about
+  that, as it should). The web client asks when you switch it on.
 
 ## Conflicts
 

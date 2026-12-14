@@ -92,9 +92,8 @@ lexicons and the test vectors with the Swift code, not code.
     checked against the reference's vectors. macOS CI builds the app.
   - **Not yet exercised:** against the live alpha PDS (two accounts: `ATDRIVE_LIVE_STATE` and
     `_B`), and the Finder actions, badges, windows and `atdrive://` links on a real Mac.
-  - **Follow-ups:** publish the lexicons (`atdrive dev lexicons publish`, then a DNS TXT record
-    at `_lexicon.atdrive.app`: docs/LEXICONS.md) and set `OAuthLogin.lexiconsPublished`, which
-    narrows the scope to ATDrive's spaces.
+  - **Done since:** the lexicons are published (docs/LEXICONS.md) and
+    `OAuthLogin.lexiconsPublished` is set, which narrows the scope to ATDrive's spaces.
 - [x] **Spaces** (#28, see *Spaces* below): everything in the spaces you're in, not just
   ATDrive's files, as a read-only folder at the top of the drive: in Finder, a synced folder and
   the CLI. Off unless `spaces.enabled` is on in config.toml.
@@ -867,9 +866,8 @@ a link to pass along (`Invites.swift`, `docs/FORMAT.md`).
   other accounts' drive spaces read-only (`authority=*&action=read`), your inbox, invites in
   other accounts' inboxes, and `repo:` the share key.
   Naming the space type needs its lexicon published (the PDS resolves it for the consent
-  screen), so until then the scope uses `space:*`, which the consent screen warns about.
-  `atdrive dev lexicons publish` writes the schema records; then the DNS TXT record, then
-  `OAuthLogin.lexiconsPublished` (docs/LEXICONS.md; `scripts/lexicons.sh` keeps them in sync).
+  screen): they are (docs/LEXICONS.md; `scripts/lexicons.sh` keeps them in sync), and
+  `OAuthLogin.lexiconsPublished` is set. Before, the scope used `space:*`.
 
 ### Later
 
@@ -1209,13 +1207,14 @@ client*). So (#105; how to host it: docs/SELF-HOSTING.md):
   - **Naming a space type in a scope** (`space:app.atdrive.drive?…`) makes the PDS
     resolve that type's lexicon for the consent screen. If the lexicon can't be resolved, the
     sign-in fails with `invalid_scope: Unable to retrieve space declarations`.
-  - **So ATDrive asks for `space:*`** until its lexicons are published:
-    1. `atdrive dev lexicons publish <handle>` writes the `com.atproto.lexicon.schema` records.
-    2. Add the DNS TXT record it prints: `_lexicon.atdrive.app` → `did=<that account's DID>`.
-    3. Set `OAuthLogin.lexiconsPublished`, which switches to `narrowScope`.
+  - **So ATDrive's lexicons are published** (2026-12-14), and the scope names its space types
+    (`OAuthLogin.lexiconsPublished`, `narrowScope`; the web client's in `oauthMetadata.ts`):
+    1. `atdrive dev lexicons publish <handle>` wrote the `com.atproto.lexicon.schema` records.
+    2. The DNS TXT record `_lexicon.atdrive.app` → `did=<that account's DID>`.
     Later changes: `scripts/lexicons.sh publish` (goat; `.github/workflows/lexicons.yml` on each
-    merge to `main`, given an app password).
-    See docs/LEXICONS.md, which also says what this ties to the domain.
+    merge to `main`, given an app password). See docs/LEXICONS.md, which also says what this
+    ties to the domain. The web end-to-end test publishes them on its PDS
+    (`lexiconDidAuthority`).
   - **Public OAuth clients get two-week sessions** on Bluesky's PDS, so you sign in again after
     that.
   - Spaces are **not** end-to-end encrypted.

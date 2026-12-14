@@ -580,3 +580,21 @@ export async function writeAppRecord(pds: Pds, writer: Account, space: string, r
     writer.accessJwt,
   )
 }
+
+/** Publishes the lexicons in `dir` as `com.atproto.lexicon.schema` records in `account`'s repo, as
+ * `atdrive dev lexicons publish` does (docs/LEXICONS.md). */
+export async function publishLexicons(pds: Pds, account: Account, schemas: Record<string, unknown>[]) {
+  for (const schema of schemas)
+    await call(
+      pds,
+      'com.atproto.repo.putRecord',
+      {
+        repo: account.did,
+        collection: 'com.atproto.lexicon.schema',
+        rkey: schema.id,
+        record: { ...schema, $type: 'com.atproto.lexicon.schema' },
+        validate: false,
+      },
+      account.accessJwt,
+    )
+}

@@ -774,14 +774,25 @@ update msg model =
                 -- Back here once signed in: a pasted address into your drive, or a share's
                 -- page, still goes there.
                 ( { model | signIn = { form | busy = True, problem = Nothing } }
-                , send (SignIn { input = form.handle, returnTo = fromPath model.url })
+                , send (SignIn { input = form.handle, returnTo = fromPath model.url, spaces = False })
                 )
 
         SignOutClicked ->
             ( { model | panel = Nothing }, send SignOut )
 
         ToggleSpaces ->
-            ( { model | spacesShown = not model.spacesShown }, send (ShowSpaces { on = not model.spacesShown }) )
+            case model.account of
+                In account ->
+                    if not model.spacesShown && not account.readsSpaces then
+                        -- Reading every space takes a sign-in that asks for it (sign-in asks only
+                        -- for ATDrive's spaces); back here, it's switched on.
+                        ( model, send (SignIn { input = account.did, returnTo = fromPath model.url, spaces = True }) )
+
+                    else
+                        ( { model | spacesShown = not model.spacesShown }, send (ShowSpaces { on = not model.spacesShown }) )
+
+                _ ->
+                    ( model, Cmd.none )
 
         TogglePanel which ->
             if model.panel == Just which then
@@ -2016,6 +2027,11 @@ accountArea model =
                             , onClick ToggleSpaces
                             ]
                             [ span [ class "icon spaces" ] [], span [ class "label" ] [ text "Spaces folder" ], span [ class "switch" ] [] ]
+                        , if account.readsSpaces then
+                            text ""
+
+                          else
+                            p [ class "panel-note muted", Attr.id "spaces-note" ] [ text "Other apps' data too. Switching it on asks your PDS for access to all your spaces." ]
                         , button [ class "panel-item", Attr.id "sign-out", onClick SignOutClicked ] [ text "Sign out" ]
                         ]
 

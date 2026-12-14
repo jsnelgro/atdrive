@@ -2,13 +2,13 @@
 
 ATDrive's record and space types (`lexicons/`, all `app.atdrive.*`) are published on the network
 so that anyone can look them up. A PDS does this when an OAuth scope names a space type: it shows
-the type's `title` on the consent screen, and refuses the sign-in if it can't find it. That's why
-ATDrive asks for `space:*` (every space) until they're published (`OAuthLogin.lexiconsPublished`,
-PLAN.md's *Protocol notes*).
+the type's `title` on the consent screen, and refuses the sign-in if it can't find it. So ATDrive
+can name its own space types in its scope (`OAuthLogin.lexiconsPublished`, PLAN.md's *Protocol
+notes*) instead of asking for every space (`space:*`).
 
 ## What it changes on the consent screen
 
-Today ATDrive's scope names spaces of any type under any authority (`space:*?authority=*`: other
+Before they were published, ATDrive's scope named spaces of any type under any authority (`space:*?authority=*`: other
 people's drives it reads, and inboxes it writes invites to). The PDS rates that as every space on
 the network: a red warning, "Every space and all of your personal data", which has to be
 acknowledged. Naming ATDrive's own space types instead (`app.atdrive.drive`, `app.atdrive.inbox`)
@@ -50,10 +50,10 @@ Two steps, with any account you already have (yours is fine) and no app password
    `scripts/lexicons.sh check` then says whether they resolve (anyone can run it: it needs no
    credentials).
 
-**Then narrow the sign-in scope**, in a change of its own: set `OAuthLogin.lexiconsPublished` and
-the web client's scope (`web/src/ts/oauthMetadata.ts`), once a sign-in with the narrow scope
-works on the live PDS. That's the step that makes sign-in depend on the lexicons being found
-(see *The domain*).
+**Then the sign-in scope names ATDrive's space types** (`OAuthLogin.lexiconsPublished`, and the
+web client's scope in `web/src/ts/oauthMetadata.ts`, which asks for every space only when the
+Spaces folder is switched on). That's what makes sign-in depend on the lexicons being found (see
+*The domain*).
 
 **Which account:** one with a `did:plc` DID (any account made on a PDS has one, e.g. on
 bsky.social), on any PDS, with any handle: the DNS record names its DID, so moving it to another
@@ -104,11 +104,10 @@ What ties ATDrive to `atdrive.app`, and what publishing adds:
 - **With publishing:** whoever controls `atdrive.app`'s DNS decides which account's schemas
   `app.atdrive.*` resolves to. If the domain lapsed, someone else could publish other schemas
   under ATDrive's types, with their own title on the consent screen.
-- **Once the scope is narrowed:** every sign-in, from the CLI, the Mac app,
+- **Now that the scope is narrowed:** every sign-in, from the CLI, the Mac app,
   my.atdrive.app and self-hosted copies of the web client alike, needs the PDS to resolve
   `app.atdrive.drive`: the DNS record, and the publishing account's PDS, have to answer. The
   reference PDS fetches lexicons with no cache of its own yet (`packages/pds/src/context.ts`).
-  Until then, nothing depends on it.
 - **What keeps it loose:** the record points to a DID, not a host, so the account can move PDS or
   handle freely; nothing is served from the website; and moving the schemas to another account is
   one TXT record and one `publish`.
