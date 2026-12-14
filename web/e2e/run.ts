@@ -1027,6 +1027,15 @@ try {
   }
 
   await check('signed in, the drive is synced, its records only: no file is fetched', async () => {
+    // This browser's database pool was left with one file, as a worker stopped while making them
+    // leaves it (its tab reloaded on its first load): the database still opens, so everything
+    // offline below starts from there.
+    await off.goto(`${origin}/release.json`)
+    await off.evaluate(async () => {
+      const root = await navigator.storage.getDirectory()
+      const pool = await (await root.getDirectoryHandle('.atdrive-db', { create: true })).getDirectoryHandle('.opaque', { create: true })
+      await pool.getFileHandle('left-over', { create: true })
+    })
     await off.goto(origin)
     await off.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
     await signIn(off, 'alice.test')

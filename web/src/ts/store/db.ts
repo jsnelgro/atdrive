@@ -18,6 +18,8 @@ const LOCK = 'atdrive-database'
 const CHANNEL = 'atdrive-database'
 /** Where the VFS keeps its files in OPFS (signing out leaves them to `wipe`). */
 export const DB_DIRECTORY = '.atdrive-db'
+/** The pool's files at the least (the VFS's own default). */
+const POOL_FILES = 6
 /** How long a call waits for a tab to own the database. */
 const TIMEOUT = 20_000
 
@@ -129,6 +131,10 @@ async function openDatabase(): Promise<Sql> {
   const { default: init } = await import('@sqlite.org/sqlite-wasm')
   const sqlite3 = await init()
   const pool = await sqlite3.installOpfsSAHPoolVfs({ name: 'atdrive-sahpool', directory: DB_DIRECTORY })
+  // Each file the database uses (itself, its journal) takes one of the pool's. The pool makes
+  // them only when it has none, so a worker stopped while making them (its tab reloaded or closed
+  // on its first load) left it with too few, and no database opened in this browser again.
+  await pool.reserveMinimumCapacity(POOL_FILES)
   const db = new pool.OpfsSAHPoolDb('/atdrive.sqlite3')
   const sql = sqlOf(db as never)
   // Pages of 16 KiB (a new database's; one already made keeps its own), and room for 32 MiB of
