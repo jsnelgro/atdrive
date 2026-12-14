@@ -1,0 +1,67 @@
+# ATDrive's lexicons on the network (docs/LEXICONS.md). A pull request that changes them is
+# linted and checked against what's published for breaking changes. Each merge to main that
+# changes them publishes them, or by hand (Actions → Lexicons → Run workflow).
+#
+# Publishing needs LEXICON_HANDLE and LEXICON_APP_PASSWORD in the `lexicons` environment; without
+# them it skips, with a note. Keep this thin: the work is scripts/lexicons.sh.
+name: Lexicons
+
+on:
+  push:
+    branches: [main]
+    paths: ["lexicons/**", "scripts/lexicons.sh", ".github/workflows/lexicons.yml"]
+  pull_request:
+    paths: ["lexicons/**", "scripts/lexicons.sh", ".github/workflows/lexicons.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lexicons-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+      - name: Lint
+        run: scripts/lexicons.sh lint
+      - name: No breaking changes
+        run: scripts/lexicons.sh breaking
+      # For reference: how what's published compares (it differs until the merge publishes it).
+      - name: What's published
+        continue-on-error: true
+        run: scripts/lexicons.sh check
+
+  publish:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: lexicons
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+      - name: Publish
+        env:
+          ATDRIVE_LEXICON_HANDLE: ${{ secrets.LEXICON_HANDLE }}
+          ATDRIVE_LEXICON_APP_PASSWORD: ${{ secrets.LEXICON_APP_PASSWORD }}
+        run: |
+          if [[ -z "$ATDRIVE_LEXICON_HANDLE" || -z "$ATDRIVE_LEXICON_APP_PASSWORD" ]]; then
+            echo "::notice::Not published: set LEXICON_HANDLE and LEXICON_APP_PASSWORD in the lexicons environment (docs/LEXICONS.md)."
+            scripts/lexicons.sh lint
+            exit 0
+          fi
+          scripts/lexicons.sh publish

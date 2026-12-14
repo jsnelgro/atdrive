@@ -309,7 +309,7 @@ atdrive rm -r /archive/taxes
 | `encryption rotate [--drop-history]` | Replace the drive's keys, and encrypt everything again with the new one |
 | `encryption unlock`, `encryption rotate-recovery-key` | Give this device the drive's keys with the recovery key; replace the recovery key |
 | `devices`, `devices approve [name]`, `devices rm <name>` | An encrypted drive's devices; give a new one the keys (after comparing a code), or take one off |
-| `dev reset`, `dev du`, `dev lexicons publish` | For development: delete everything, as if ATDrive had never been used; space used by files and history; publish the schemas |
+| `dev reset`, `dev du`, `dev lexicons publish` | For development: delete everything, as if ATDrive had never been used; space used by files and history; publish the schemas ([docs/LEXICONS.md](docs/LEXICONS.md)) |
 
 Paths in the drive always start from the top (`/photos/cat.jpg`).
 
@@ -708,9 +708,9 @@ Spaces/
 - **Your config file lists your spaces.** If you keep `config.toml` in public dotfiles, anyone
   can see which spaces are in `include` and `exclude`. The addresses aren't secrets, but they
   are yours.
-- **Sign-in:** while ATDrive asks for broad access (its lexicons aren't published yet), this
-  needs nothing more. Once it asks for its own spaces only, turning this on means signing in
-  again, to grant read access to all your spaces.
+- **Sign-in:** ATDrive asks for its own spaces only when you sign in, so turning this on means
+  signing in again, to grant read access to all your spaces (the consent screen warns about
+  that, as it should). The web client asks when you switch it on.
 
 ## Conflicts
 
@@ -813,6 +813,12 @@ ATDRIVE_LIVE_STATE=~/.atdrive-live-a scripts/test.sh --filter Live
   after themselves. It creates the account's drive if there's none (plain); for an account whose drive
   is encrypted, set `ATDRIVE_LIVE_RECOVERY_KEY` to its recovery key (each run then adds a device
   to the drive).
+
+The schemas in `lexicons/` are published, so PDSes can look them up:
+`atdrive dev lexicons publish` the first time; `scripts/lexicons.sh lint`, `breaking` and `check`
+(no credentials needed), and `publish`, which CI can run on each merge to `main` that changes
+them. Setting it up, and keeping changes compatible with what's published:
+[docs/LEXICONS.md](docs/LEXICONS.md).
 
 ### Releasing
 

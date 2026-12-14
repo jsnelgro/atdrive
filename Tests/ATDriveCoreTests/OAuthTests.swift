@@ -38,7 +38,14 @@ import Testing
 
     @Test func loopbackClientIDCarriesTheScope() {
         let id = OAuthLogin.clientID(environment: [:])
-        #expect(id.hasPrefix("http://localhost?scope=atproto%20space%3A%2A%3Fcollection%3Dapp.atdrive.node"))
+        // ATDrive's own space type, now that its lexicons are published; every space only with
+        // the spaces view on.
+        #expect(
+            id.hasPrefix("http://localhost?scope=atproto%20space%3Aapp.atdrive.drive%3Fcollection%3Dapp.atdrive.node"))
+        #expect(!id.contains("space%3A%2A"))
+        #expect(
+            OAuthLogin.clientID(environment: [:], spaces: true)
+                .hasSuffix("%20space%3A%2A%3Fauthority%3D%2A%26action%3Dread"))
         #expect(
             OAuthLogin.clientID(environment: ["ATDRIVE_OAUTH_CLIENT_ID": "https://x.test/c.json"])
                 == "https://x.test/c.json")

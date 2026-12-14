@@ -419,7 +419,22 @@ init flags url key =
         , profile = Nothing
         , spacesShown = False
         }
-        |> Tuple.mapSecond (\cmd -> Cmd.batch [ send Restore, cmd, Task.perform GotZone Time.here, Task.perform Tick Time.now ])
+        |> Tuple.mapSecond
+            (\cmd ->
+                Cmd.batch
+                    [ -- Not while signing in: that's who's signed in. Signing in again as the same
+                      -- account (for the Spaces folder) replaces its session, so restoring that
+                      -- one meanwhile would use one that's being revoked.
+                      if url.path == "/oauth/callback" then
+                        Cmd.none
+
+                      else
+                        send Restore
+                    , cmd
+                    , Task.perform GotZone Time.here
+                    , Task.perform Tick Time.now
+                    ]
+            )
 
 
 {-| What an address shows: a link opens its share; the start page is your drive, or signing in;
@@ -774,14 +789,25 @@ update msg model =
                 -- Back here once signed in: a pasted address into your drive, or a share's
                 -- page, still goes there.
                 ( { model | signIn = { form | busy = True, problem = Nothing } }
-                , send (SignIn { input = form.handle, returnTo = fromPath model.url })
+                , send (SignIn { input = form.handle, returnTo = fromPath model.url, spaces = False })
                 )
 
         SignOutClicked ->
             ( { model | panel = Nothing }, send SignOut )
 
         ToggleSpaces ->
-            ( { model | spacesShown = not model.spacesShown }, send (ShowSpaces { on = not model.spacesShown }) )
+            case model.account of
+                In account ->
+                    if not model.spacesShown && not account.readsSpaces then
+                        -- Reading every space takes a sign-in that asks for it (sign-in asks only
+                        -- for ATDrive's spaces); back here, it's switched on.
+                        ( model, send (SignIn { input = account.did, returnTo = fromPath model.url, spaces = True }) )
+
+                    else
+                        ( { model | spacesShown = not model.spacesShown }, send (ShowSpaces { on = not model.spacesShown }) )
+
+                _ ->
+                    ( model, Cmd.none )
 
         TogglePanel which ->
             if model.panel == Just which then
@@ -1403,7 +1429,8 @@ fromTheWorker fromWorkerMessage model =
             ( model, Nav.load url )
 
         ( SignInFailed { message }, SigningIn ) ->
-            ( { model | page = Failed { title = "Couldn't sign in", detail = message } }, Cmd.none )
+            -- Still signed in, if it was signing in again (to switch the Spaces folder on).
+            ( { model | page = Failed { title = "Couldn't sign in", detail = message } }, send Restore )
 
         ( SignInFailed _, Starting ) ->
             route model.url { model | account = Out }
@@ -2016,6 +2043,11 @@ accountArea model =
                             , onClick ToggleSpaces
                             ]
                             [ span [ class "icon spaces" ] [], span [ class "label" ] [ text "Spaces folder" ], span [ class "switch" ] [] ]
+                        , if account.readsSpaces then
+                            text ""
+
+                          else
+                            p [ class "panel-note muted", Attr.id "spaces-note" ] [ text "Other apps' data too. Switching it on asks your PDS for access to all your spaces." ]
                         , button [ class "panel-item", Attr.id "sign-out", onClick SignOutClicked ] [ text "Sign out" ]
                         ]
 

@@ -25,7 +25,7 @@ type ToWorker
     | UnlockHome { request : Int, how : Unlocking }
     | PrepareFile { request : Int, file : String, from : Source }
     | Restore
-    | SignIn { input : String, returnTo : String }
+    | SignIn { input : String, returnTo : String, spaces : Bool }
     | CompleteSignIn { params : String }
     | SignOut
     | SyncNow { force : Bool }
@@ -120,11 +120,13 @@ type Source
     | FromHome
 
 
-{-| The signed-in account (its handle if it's verified).
+{-| The signed-in account (its handle if it's verified), and whether its session may read every
+space it's in, as the Spaces folder needs (asked for only when that's switched on).
 -}
 type alias Account =
     { did : String
     , handle : Maybe String
+    , readsSpaces : Bool
     }
 
 
@@ -204,8 +206,8 @@ encodeToWorker toWorker =
         Restore ->
             Encode.object [ ( "type", Encode.string "restore" ) ]
 
-        SignIn { input, returnTo } ->
-            Encode.object [ ( "type", Encode.string "signIn" ), ( "input", Encode.string input ), ( "returnTo", Encode.string returnTo ) ]
+        SignIn { input, returnTo, spaces } ->
+            Encode.object [ ( "type", Encode.string "signIn" ), ( "input", Encode.string input ), ( "returnTo", Encode.string returnTo ), ( "spaces", Encode.bool spaces ) ]
 
         CompleteSignIn { params } ->
             Encode.object [ ( "type", Encode.string "completeSignIn" ), ( "params", Encode.string params ) ]
@@ -280,9 +282,10 @@ toWorkerDecoder =
                         Decode.succeed Restore
 
                     "signIn" ->
-                        Decode.map2 (\i r -> SignIn { input = i, returnTo = r })
+                        Decode.map3 (\i r sp -> SignIn { input = i, returnTo = r, spaces = sp })
                             (Decode.field "input" Decode.string)
                             (Decode.field "returnTo" Decode.string)
+                            (Decode.field "spaces" Decode.bool)
 
                     "completeSignIn" ->
                         Decode.map (\pr -> CompleteSignIn { params = pr }) (Decode.field "params" Decode.string)
@@ -356,6 +359,7 @@ encodeFromWorker fromWorker =
                 [ ( "type", Encode.string "signedIn" )
                 , ( "did", Encode.string account.did )
                 , ( "handle", Codec.encodeNullable Encode.string account.handle )
+                , ( "readsSpaces", Encode.bool account.readsSpaces )
                 , ( "returnTo", Codec.encodeNullable Encode.string returnTo )
                 ]
 
@@ -478,9 +482,10 @@ fromWorkerDecoder =
 
                     "signedIn" ->
                         Decode.map2 (\account returnTo -> SignedIn { account = account, returnTo = returnTo })
-                            (Decode.map2 Account
+                            (Decode.map3 Account
                                 (Decode.field "did" Decode.string)
                                 (Codec.optionalField "handle" Decode.string)
+                                (Decode.field "readsSpaces" Decode.bool)
                             )
                             (Codec.optionalField "returnTo" Decode.string)
 

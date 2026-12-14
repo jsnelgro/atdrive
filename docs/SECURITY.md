@@ -94,8 +94,9 @@ Ordered by how much they matter. None is new on this branch unless it says so.
   Accepted as the limit of trusting a PDS with first contact: someone who says yes without
   thinking, and a device that was offline while encryption was turned off and on again, which
   can be shown the old, genuine "off" settings.
-- **The OAuth scope is `space:*`** (#33): every space the account has, not just ATDrive's. It's that
-  way until the lexicons are published (PLAN.md, *Protocol notes*). Narrow it then.
+- **The OAuth scope names ATDrive's space types** (#33, since the lexicons were published:
+  docs/LEXICONS.md): `app.atdrive.drive` and `app.atdrive.inbox`, not every space. Reading every
+  space (`space:*?authority=*&action=read`) is asked for only with the Spaces folder on.
 - **`.atdrive/drive.json` holds decrypted metadata** for an encrypted drive, including chunk
   IDs, which decrypt chunks (#15). Now owner-only, but still in backups of the folder.
 - **Converting writes each file to the system's temporary folder** in the clear (#15; mode 600,
@@ -370,9 +371,10 @@ Reviewed by the same hands that wrote it, as above: not an independent audit.
   deleted when encryption is switched, so their keys there open nothing; but the link key of
   someone else's share you had opened is in that history, and their space may still be public.
 
-- **The scope asks for too much until the lexicons are published** (medium): reading spaces of
-  any type from any account (`space:*?authority=*&action=read`), which the consent screen warns
-  about. Publishing them and setting `OAuthLogin.lexiconsPublished` narrows it to ATDrive's spaces.
+- **Sign-in depends on the lexicons resolving** (low): the scope names ATDrive's space types, so
+  the PDS looks up their lexicons at `_lexicon.atdrive.app` and refuses to sign in if it can't
+  (docs/LEXICONS.md, *The domain*). Sessions already signed in are unaffected. A session signed
+  in before the change keeps the broad scope (every space) until it signs in again.
 - **A plain drive keeps link keys readable** (low, by design): opening an encrypted share's link
   into a plain drive stores the link key in the mount, where that drive's PDS can read it. The CLI
   says so.

@@ -78,6 +78,7 @@ type alias Model =
     , opening : Maybe Int
     , share : Maybe Share
     , account : Maybe String
+    , readsSpaces : Bool
     , drive : Maybe Drive
     , leader : Bool
     }
@@ -245,6 +246,7 @@ main =
                   , opening = Nothing
                   , share = Nothing
                   , account = Nothing
+                  , readsSpaces = False
                   , drive = Nothing
                   , leader = False
                   }
@@ -420,9 +422,14 @@ update msg model =
                                 , me = loaded.me
                                 , kept = loaded.kept |> List.map (\k -> ( k.space, k )) |> Dict.fromList
                                 , pins = Set.fromList loaded.pins
-                                , spacesOn = loaded.spaces.on
+                                , spacesOn = spacesOn
                                 , spaces = loaded.spaces.snapshot
                             }
+
+                        -- Without the grant it isn't read, whatever this browser kept (a
+                        -- sign-in since that didn't ask for it).
+                        spacesOn =
+                            loaded.spaces.on && model.readsSpaces
 
                         withLeader =
                             { model | leader = model.leader || loaded.leader }
@@ -435,7 +442,7 @@ update msg model =
                         -- Nothing kept yet: the first sync brings it.
                         requestSync True ( loadedDrive, withLeader )
                     )
-                        |> andAlso (reply (SpacesShown { on = loaded.spaces.on }))
+                        |> andAlso (reply (SpacesShown { on = spacesOn }))
 
         DriveLoaded _ _ ->
             ( model, Cmd.none )
@@ -444,17 +451,20 @@ update msg model =
             forDrive did model <|
                 \drive ->
                     let
+                        spacesOn =
+                            reloaded.spaces.on && model.readsSpaces
+
                         turnedOn =
-                            reloaded.spaces.on && not drive.spacesOn
+                            spacesOn && not drive.spacesOn
                     in
                     build
                         { drive
                             | kept = reloaded.kept |> List.map (\k -> ( k.space, k )) |> Dict.fromList
                             , pins = Set.fromList reloaded.pins
-                            , spacesOn = reloaded.spaces.on
+                            , spacesOn = spacesOn
                             , spaces =
                                 -- What this tab read itself, if it reads them.
-                                if syncs model drive && reloaded.spaces.on then
+                                if syncs model drive && spacesOn then
                                     orElse reloaded.spaces.snapshot drive.spaces
 
                                 else
@@ -462,8 +472,8 @@ update msg model =
                         }
                         model
                         |> andAlso
-                            (if reloaded.spaces.on /= drive.spacesOn then
-                                reply (SpacesShown { on = reloaded.spaces.on })
+                            (if spacesOn /= drive.spacesOn then
+                                reply (SpacesShown { on = spacesOn })
 
                              else
                                 Cmd.none
@@ -694,8 +704,29 @@ fromThePage toWorker model =
         Restore ->
             attempt Account (Auth.restore {} |> withHandle) model
 
-        SignIn { input, returnTo } ->
-            attempt SignInStarted (Auth.signIn { input = input, returnTo = returnTo } |> ConcurrentTask.map .url) model
+        SignIn { input, returnTo, spaces } ->
+            let
+                -- Signing in again for the Spaces folder: it's switched on first, so it's on
+                -- once back, if the session then reads every space (`readsSpaces`).
+                switchedOn =
+                    case model.drive of
+                        Just drive ->
+                            if spaces && drive.stored then
+                                Store.put { key = spacesOnKey, value = Encode.bool True }
+                                    |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed ())
+
+                            else
+                                ConcurrentTask.succeed ()
+
+                        Nothing ->
+                            ConcurrentTask.succeed ()
+            in
+            attempt SignInStarted
+                (switchedOn
+                    |> ConcurrentTask.andThen (\_ -> Auth.signIn { input = input, returnTo = returnTo, spaces = spaces })
+                    |> ConcurrentTask.map .url
+                )
+                model
 
         CompleteSignIn { params } ->
             attempt SignInDone
@@ -705,7 +736,7 @@ fromThePage toWorker model =
                             withHandle (ConcurrentTask.succeed (Just result.account))
                                 |> ConcurrentTask.map
                                     (\account ->
-                                        { account = Maybe.withDefault { did = result.account.did, handle = Nothing } account
+                                        { account = Maybe.withDefault { did = result.account.did, handle = Nothing, readsSpaces = readsSpaces result.account.scope } account
                                         , returnTo = result.returnTo
                                         }
                                     )
@@ -719,7 +750,11 @@ fromThePage toWorker model =
         SyncNow { force } ->
             askSync force model
 
-        ShowSpaces { on } ->
+        ShowSpaces request ->
+            let
+                on =
+                    request.on && model.readsSpaces
+            in
             case model.drive of
                 Just drive ->
                     let
@@ -1009,13 +1044,13 @@ signedIn account returnTo model =
     (case model.drive of
         Just drive ->
             if drive.did == account.did then
-                ( { model | account = Just account.did }, replied )
+                ( { model | account = Just account.did, readsSpaces = account.readsSpaces }, replied )
 
             else
-                load account.did { model | account = Just account.did } |> andAlso replied
+                load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces } |> andAlso replied
 
         Nothing ->
-            load account.did { model | account = Just account.did } |> andAlso replied
+            load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces } |> andAlso replied
     )
         |> andThen (attempt (ProfileLoaded account.did) (profileOf account.did))
 
@@ -2031,7 +2066,7 @@ withHandle =
                 Nothing ->
                     ConcurrentTask.succeed Nothing
 
-                Just { did } ->
+                Just { did, scope } ->
                     Sync.resolve did
                         |> ConcurrentTask.map
                             (\identity ->
@@ -2042,8 +2077,21 @@ withHandle =
                                     Nothing
                             )
                         |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing)
-                        |> ConcurrentTask.map (\handle -> Just { did = did, handle = handle })
+                        |> ConcurrentTask.map (\handle -> Just { did = did, handle = handle, readsSpaces = readsSpaces scope })
         )
+
+
+{-| Whether a session's scope reads every space it's in, as the Spaces folder needs. The same
+string as `spacesScope` in `oauthMetadata.ts`: change the two together.
+-}
+readsSpaces : String -> Bool
+readsSpaces scope =
+    List.member spacesScope (String.words scope)
+
+
+spacesScope : String
+spacesScope =
+    "space:*?authority=*&action=read"
 
 
 authMessage : Auth.Error -> String
