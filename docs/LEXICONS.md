@@ -6,6 +6,18 @@ the type's `title` on the consent screen, and refuses the sign-in if it can't fi
 ATDrive asks for `space:*` (every space) until they're published (`OAuthLogin.lexiconsPublished`,
 PLAN.md's *Protocol notes*).
 
+## What it changes on the consent screen
+
+Today ATDrive's scope names spaces of any type under any authority (`space:*?authority=*`: other
+people's drives it reads, and inboxes it writes invites to). The PDS rates that as every space on
+the network: a red warning, "Every space and all of your personal data", which has to be
+acknowledged. Naming ATDrive's own space types instead (`app.atdrive.drive`, `app.atdrive.inbox`)
+drops that to a yellow note ("Spaces can hold personal data") on rows titled with the types'
+`title` ("ATDrive"). The PDS only accepts a named space type it can look up, so this needs the
+lexicons published: `repo:` scopes don't help, since ATDrive's data is in spaces, not the public
+repo. (A permission set, `include:app.atdrive.…`, a lexicon of its own, would show without even
+the note. Later.)
+
 ## How they're found
 
 1. An NSID's authority is its domain, reversed, without the last part: `app.atdrive.drive` →
@@ -17,36 +29,54 @@ PLAN.md's *Protocol notes*).
 
 See atproto's [Lexicon lifecycle](https://atproto.com/guides/publishing-lexicons) guide.
 
-## Setting it up (once)
+## Publishing them the first time
 
-1. **The account that publishes.** Use one that does nothing else, with a `did:plc` DID (any
-   account made on a PDS has one, e.g. on bsky.social). It can live on any PDS and have any
-   handle: the DNS record names its DID, so moving it to another PDS or changing its handle
-   changes nothing here. Don't use a `did:web`, which would tie it to a domain.
-2. **The DNS record**, in the `atdrive.app` zone (on Cloudflare: DNS → Records → Add record):
+Two steps, with any account you already have (yours is fine) and no app password:
+
+1. **Publish** with the `atdrive` command-line tool, signing in as that account in the browser
+   (it asks only to write schema records):
+
+   ```bash
+   atdrive dev lexicons publish <handle>
+   ```
+
+   It prints the DNS record to add.
+2. **Add the DNS record** in the `atdrive.app` zone (on Cloudflare: DNS → Records → Add record):
 
    | Type | Name | Content |
    |---|---|---|
-   | TXT | `_lexicon` | `did=did:plc:…` (the account's DID) |
+   | TXT | `_lexicon` | `did=did:plc:…` (the account's DID, as printed) |
 
-   `scripts/lexicons.sh dns` says whether it resolves. It has to be there before publishing:
-   goat only publishes to the account it names.
-3. **An app password** for the account (on its PDS's settings; on Bluesky, Settings → Privacy and
-   security → App passwords). Then in GitHub, Settings → Environments → New environment
+   `scripts/lexicons.sh check` then says whether they resolve (anyone can run it: it needs no
+   credentials).
+
+**Then narrow the sign-in scope**, in a change of its own: set `OAuthLogin.lexiconsPublished` and
+the web client's scope (`web/src/ts/oauthMetadata.ts`), once a sign-in with the narrow scope
+works on the live PDS. That's the step that makes sign-in depend on the lexicons being found
+(see *The domain*).
+
+**Which account:** one with a `did:plc` DID (any account made on a PDS has one, e.g. on
+bsky.social), on any PDS, with any handle: the DNS record names its DID, so moving it to another
+PDS or changing its handle changes nothing here. Not a `did:web`, which would tie it to a domain.
+To move the schemas to another account later (say, one that does nothing else), publish from it
+and change the record.
+
+## Publishing changes from CI (optional)
+
+`atdrive dev lexicons publish` writes every schema each time. To have changes published on their
+own as they merge:
+
+1. The DNS record has to name the account first: goat, which CI uses, only publishes to it.
+2. Make an app password for the account (on its PDS's settings; on Bluesky, Settings → Privacy
+   and security → App passwords). In GitHub, Settings → Environments → New environment
    `lexicons`, with two secrets: `LEXICON_HANDLE` (the account's handle or DID) and
    `LEXICON_APP_PASSWORD`. Limiting the environment to `main` (Deployment branches) keeps pull
    requests away from it.
-4. **Publish:** Actions → Lexicons → Run workflow. Or on your own machine (needs Go):
+3. Actions → Lexicons → Run workflow, or on your own machine (needs Go):
 
    ```bash
    ATDRIVE_LEXICON_HANDLE=<handle> ATDRIVE_LEXICON_APP_PASSWORD=<app password> scripts/lexicons.sh publish
    ```
-
-5. **Check** with `scripts/lexicons.sh check` (anyone can: it needs no credentials).
-6. **Then narrow the sign-in scope**, in a change of its own: set `OAuthLogin.lexiconsPublished`
-   and the web client's scope (`web/src/ts/oauthMetadata.ts`), once a sign-in with the narrow
-   scope works on the live PDS. That's the step that makes sign-in depend on the lexicons being
-   found (see *The domain*).
 
 ## Keeping them in sync
 
@@ -56,7 +86,7 @@ installed with Go if it isn't on the PATH), and `.github/workflows/lexicons.yml`
 - **Pull requests** that change `lexicons/` are linted, and compared with what's published for
   breaking changes.
 - **Each merge to `main`** that changes them publishes what's new or changed, then checks that
-  what's published matches `lexicons/`.
+  what's published matches `lexicons/` (once it has the secrets, above; it skips without them).
 
 Once published, a schema should only change in ways that old readers accept: new optional fields,
 new types, new known values. Removing or renaming a field, making one required, or changing its
@@ -74,7 +104,7 @@ What ties ATDrive to `atdrive.app`, and what publishing adds:
 - **With publishing:** whoever controls `atdrive.app`'s DNS decides which account's schemas
   `app.atdrive.*` resolves to. If the domain lapsed, someone else could publish other schemas
   under ATDrive's types, with their own title on the consent screen.
-- **Once the scope is narrowed (step 6):** every sign-in, from the CLI, the Mac app,
+- **Once the scope is narrowed:** every sign-in, from the CLI, the Mac app,
   my.atdrive.app and self-hosted copies of the web client alike, needs the PDS to resolve
   `app.atdrive.drive`: the DNS record, and the publishing account's PDS, have to answer. The
   reference PDS fetches lexicons with no cache of its own yet (`packages/pds/src/context.ts`).

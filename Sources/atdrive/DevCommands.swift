@@ -6,7 +6,7 @@ import Foundation
 struct Dev: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "For developing and testing ATDrive.",
-        subcommands: [Reset.self, ListIgnored.self, DeleteIgnored.self, DiskUsage.self])
+        subcommands: [Reset.self, ListIgnored.self, DeleteIgnored.self, DiskUsage.self, Lexicons.self])
 }
 
 struct ListIgnored: AsyncParsableCommand {

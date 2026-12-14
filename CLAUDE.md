@@ -41,7 +41,8 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   caches record the folder, and a moved one fails with "missing required module 'SwiftShims'".
 - `scripts/format.sh`: formatting (config in `.swift-format`).
 - `scripts/lexicons.sh`: `lint`, `breaking`, `check` and `publish` `lexicons/` as schema records
-  (with goat, installed with Go; `docs/LEXICONS.md`). `lexicons.yml` publishes on merges to `main`.
+  (with goat, installed with Go; `docs/LEXICONS.md`). `lexicons.yml` publishes on merges to `main`
+  once it has an app password; `atdrive dev lexicons publish` (OAuth) did it the first time.
 - `scripts/test-web.sh`: the web client's checks, as CI runs them (`--e2e` also runs it end to
   end against the reference PDS in Chrome). In `web/`: `npm run dev`, `npm test`, `npm run
   format` (elm-format). No package.elm-lang.org in the sandbox? `python3 web/scripts/elm-offline.py`

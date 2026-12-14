@@ -309,7 +309,7 @@ atdrive rm -r /archive/taxes
 | `encryption rotate [--drop-history]` | Replace the drive's keys, and encrypt everything again with the new one |
 | `encryption unlock`, `encryption rotate-recovery-key` | Give this device the drive's keys with the recovery key; replace the recovery key |
 | `devices`, `devices approve [name]`, `devices rm <name>` | An encrypted drive's devices; give a new one the keys (after comparing a code), or take one off |
-| `dev reset`, `dev du` | For development: delete everything, as if ATDrive had never been used; space used by files and history |
+| `dev reset`, `dev du`, `dev lexicons publish` | For development: delete everything, as if ATDrive had never been used; space used by files and history; publish the schemas ([docs/LEXICONS.md](docs/LEXICONS.md)) |
 
 Paths in the drive always start from the top (`/photos/cat.jpg`).
 
@@ -815,9 +815,10 @@ ATDRIVE_LIVE_STATE=~/.atdrive-live-a scripts/test.sh --filter Live
   to the drive).
 
 The schemas in `lexicons/` are published, so PDSes can look them up:
-`scripts/lexicons.sh lint`, `breaking` and `check` (no credentials needed), and `publish`, which
-CI runs on each merge to `main` that changes them. Setting it up, and keeping changes compatible
-with what's published: [docs/LEXICONS.md](docs/LEXICONS.md).
+`atdrive dev lexicons publish` the first time; `scripts/lexicons.sh lint`, `breaking` and `check`
+(no credentials needed), and `publish`, which CI can run on each merge to `main` that changes
+them. Setting it up, and keeping changes compatible with what's published:
+[docs/LEXICONS.md](docs/LEXICONS.md).
 
 ### Releasing
 

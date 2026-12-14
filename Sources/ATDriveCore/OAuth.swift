@@ -52,8 +52,8 @@ public enum OAuthLogin {
     /// narrow scope is in use, since the broad one covers it.
     public static var spacesNeedNewSignIn: Bool { lexiconsPublished }
 
-    /// Whether ATDrive's lexicons are published (a DNS TXT record at `_lexicon.atdrive.app`, and
-    /// `scripts/lexicons.sh publish`: docs/LEXICONS.md). Flip it once they are: sign-in then asks
+    /// Whether ATDrive's lexicons are published (`atdrive dev lexicons publish`, and a DNS TXT
+    /// record at `_lexicon.atdrive.app`: docs/LEXICONS.md). Flip it once they are: sign-in then asks
     /// for ATDrive's spaces only (`narrowScope`), and needs them to resolve.
     public static let lexiconsPublished = false
 
