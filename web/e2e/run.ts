@@ -522,6 +522,91 @@ try {
     await focusOn(page, 'Trip')
   })
 
+  await check('with nothing focused the keys work the list; j and k move, and an open preview follows them', async () => {
+    // Nothing has the keyboard (as after a click on the page's background): the list's keys
+    // still work it, from the row it was on.
+    await page.goto(link(plain.space))
+    await page.getByRole('link', { name: 'Trip' }).waitFor({ timeout: 20_000 })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await page.keyboard.press('j')
+    await focusOn(page, 'about.md')
+    await page.keyboard.press(' ')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/about.md'), 'changed')
+    await page.locator('.markdown').waitFor({ timeout: 10_000 })
+    // Moving previews where it goes, and the address follows once the keys pause.
+    await page.keyboard.press('j')
+    await page.keyboard.press('j')
+    await focusOn(page, 'empty.txt')
+    await page.locator('.file.card h2', { hasText: 'empty.txt' }).waitFor({ timeout: 10_000 })
+    await addressIs(page, (url) => url.hash.endsWith('&path=/empty.txt'), 'followed the preview')
+    // On a folder it closes.
+    for (const _ of [1, 2, 3]) await page.keyboard.press('k')
+    await focusOn(page, 'Trip')
+    await page.locator('.file.card').waitFor({ state: 'detached', timeout: 10_000 })
+    await addressIs(page, (url) => !url.hash.includes('path='), 'closed the preview')
+    // The preview was one step in the history, however far it went.
+    await page.goBack()
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went back to before it')
+    // As in Finder's column view: → (l) goes into a folder, ← (h) back out, onto the folder.
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await page.keyboard.press('l')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'went into Trip')
+    await focusOn(page, 'notes.txt')
+    await page.keyboard.press('ArrowRight')
+    await page.waitForTimeout(500)
+    expect(new URL(page.url()).hash.endsWith('&path=/Trip'), 'a file is no folder to go into')
+    await page.keyboard.press('h')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went out')
+    await focusOn(page, 'Trip')
+    await page.keyboard.press('ArrowRight')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'went into Trip again')
+    await page.keyboard.press('ArrowLeft')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went out again')
+  })
+
+  await check('in columns, the folders it is in are to the left, what the cursor is on to the right, and the keys go between them', async () => {
+    await page.goto(link(plain.space))
+    await page.getByRole('link', { name: 'Trip' }).waitFor({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'Columns' }).click()
+    const cols = page.locator('#cols')
+    await cols.waitFor({ timeout: 10_000 })
+    // The cursor on Trip: what's in it, to the right.
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await page.keyboard.press('Home')
+    await focusOn(page, 'Trip')
+    await cols.locator('.listing.aside').getByRole('link', { name: 'notes.txt' }).waitFor({ timeout: 10_000 })
+    // Into it: the top, Trip picked out, to the left.
+    await page.keyboard.press('l')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'went into Trip')
+    await focusOn(page, 'notes.txt')
+    await cols.locator('.listing.aside li.selected', { hasText: 'Trip' }).waitFor({ timeout: 10_000 })
+    // On a file, its preview is the last column, and the address follows.
+    await page.keyboard.press('j')
+    await focusOn(page, 'packing.ts')
+    await cols.locator('.file.card h2', { hasText: 'packing.ts' }).waitFor({ timeout: 10_000 })
+    await page.locator('.preview.source').waitFor({ timeout: 10_000 })
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip/packing.ts'), 'followed the cursor')
+    await page.screenshot({ path: join(out, 'columns.png') })
+    // Out again: back on Trip, and what's in it to the right.
+    await page.keyboard.press('h')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went out')
+    await focusOn(page, 'Trip')
+    await cols.locator('.file.card').waitFor({ state: 'detached', timeout: 10_000 })
+    await cols.locator('.listing.aside').getByRole('link', { name: 'packing.ts' }).waitFor({ timeout: 10_000 })
+    // A click in a column to the left goes there.
+    await page.goto(`${link(plain.space)}&path=/Trip/notes.txt`)
+    await cols.locator('.file.card h2', { hasText: 'notes.txt' }).waitFor({ timeout: 20_000 })
+    await cols.locator('.listing.aside').getByRole('link', { name: 'readme.md' }).click()
+    await addressIs(page, (url) => url.hash.endsWith('&path=/readme.md'), 'went to readme.md')
+    await cols.locator('.file.card h2', { hasText: 'readme.md' }).waitFor({ timeout: 10_000 })
+    expect((await cols.locator('.listing.aside').count()) === 0, 'at the top, no column is to the left')
+    // This browser keeps the choice.
+    await page.reload()
+    await cols.waitFor({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'List' }).click()
+    await page.locator('.panes').waitFor({ timeout: 10_000 })
+  })
+
   await check('an empty file downloads', async () => {
     const r = await get(page, await downloadUrl(page, 'empty.txt'))
     expect(r.status === 200 && r.bytes.length === 0, `status ${r.status}, ${r.bytes.length} bytes`)

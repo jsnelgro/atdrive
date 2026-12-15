@@ -15,6 +15,7 @@ type Ports = {
   windowFocused?: { send(value: unknown): void }
   releaseStatus: { send(value: unknown): void }
   toServiceWorker: { subscribe(f: (request: Omit<ReleaseRequest, 'type'>) => void): void }
+  rememberColumns: { subscribe(f: (on: boolean) => void): void }
 }
 
 declare const __ATDRIVE_VERSION__: string
@@ -32,9 +33,24 @@ if (location.hostname === 'localhost') {
 definePdfView()
 
 const worker = new Worker()
+// Whether the drive is shown in columns: this browser's choice, kept here (storage can refuse).
+const columnsKey = 'atdrive.columns'
+const columns = (() => {
+  try {
+    return localStorage.getItem(columnsKey) === '1'
+  } catch {
+    return false
+  }
+})()
+
 const app = Elm.Main.init({
-  flags: { origin: location.origin, version: __ATDRIVE_VERSION__, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ },
+  flags: { origin: location.origin, version: __ATDRIVE_VERSION__, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__, columns },
 }) as { ports: Ports }
+app.ports.rememberColumns.subscribe((on) => {
+  try {
+    localStorage.setItem(columnsKey, on ? '1' : '0')
+  } catch {}
+})
 
 app.ports.toWorker.subscribe((value) => {
   // Keeping something offline asks for persistent storage, so the browser doesn't clear it under
@@ -56,6 +72,22 @@ document.addEventListener('keydown', (event) => {
   if (!search) return
   event.preventDefault()
   search.focus()
+})
+
+// With nothing focused (after a click on the page, or when it opens), the list's keys work the
+// list (Elm's, `#rows`; `keyDecoder` in Main.elm decides what they do): the key goes to the row
+// the keyboard was last on, or to the list if that row isn't drawn, and the keyboard with it.
+// Here for the same reasons as `/`. A focused field, button or preview keeps its keys.
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.isComposing || event.target !== document.body) return
+  const list = document.getElementById('rows')
+  if (!list) return
+  const row = list.querySelector<HTMLElement>('.row[tabindex="0"]')
+  const { key, altKey, ctrlKey, metaKey, shiftKey } = event
+  const handed = new KeyboardEvent('keydown', { key, altKey, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true })
+  if ((row ?? list).dispatchEvent(handed)) return
+  event.preventDefault()
+  row?.focus({ preventScroll: true })
 })
 worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {
   if (event.data.type === 'elm') app.ports.fromWorker.send(event.data.value)
