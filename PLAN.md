@@ -1099,8 +1099,10 @@ Built (#104).
   folders first. The search and its filters are in the address (`#/Photos?q=…&kind=image`, or
   `&q=…` after a link's `path=`), written once typing pauses.
 - **The list is virtualized** (rows of a fixed height, only those on screen drawn), and works by
-  keyboard: arrows, Home/End and Page Up/Down move, Enter opens, Space previews, `/` searches,
-  Escape closes the preview or clears the search, Backspace goes up.
+  keyboard, much as Finder's is, and with nothing focused too: arrows or j/k, Home/End and Page
+  Up/Down move, Enter or ⌘↓ opens, Space previews (and while a preview is open it follows the
+  cursor, as Quick Look does), `/` searches, Escape closes the preview or clears the search,
+  Backspace, ⌘↑ or Alt+↑ goes up.
 - **Previews** read `/file/…` from the service worker, so they fetch only what they show and are
   cached within the same limits: images (over 50 MB only when asked, unless kept offline), video
   and audio (seeking by range), PDFs (`<pdf-view>`, a custom element around pdf.js, loaded when

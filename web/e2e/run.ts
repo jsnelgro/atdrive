@@ -522,6 +522,41 @@ try {
     await focusOn(page, 'Trip')
   })
 
+  await check('with nothing focused the keys work the list; j and k move, and an open preview follows them', async () => {
+    // Nothing has the keyboard (as after a click on the page's background): the list's keys
+    // still work it, from the row it was on.
+    await page.goto(link(plain.space))
+    await page.getByRole('link', { name: 'Trip' }).waitFor({ timeout: 20_000 })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await page.keyboard.press('j')
+    await focusOn(page, 'about.md')
+    await page.keyboard.press(' ')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/about.md'), 'changed')
+    await page.locator('.markdown').waitFor({ timeout: 10_000 })
+    // Moving previews where it goes, and the address follows once the keys pause.
+    await page.keyboard.press('j')
+    await page.keyboard.press('j')
+    await focusOn(page, 'empty.txt')
+    await page.locator('.file.card h2', { hasText: 'empty.txt' }).waitFor({ timeout: 10_000 })
+    await addressIs(page, (url) => url.hash.endsWith('&path=/empty.txt'), 'followed the preview')
+    // On a folder it closes.
+    for (const _ of [1, 2, 3]) await page.keyboard.press('k')
+    await focusOn(page, 'Trip')
+    await page.locator('.file.card').waitFor({ state: 'detached', timeout: 10_000 })
+    await addressIs(page, (url) => !url.hash.includes('path='), 'closed the preview')
+    // The preview was one step in the history, however far it went.
+    await page.goBack()
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went back to before it')
+    // As in Finder: ⌘↓ opens, ⌘↑ goes up.
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await page.keyboard.press('Meta+ArrowDown')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'opened Trip')
+    await focusOn(page, 'notes.txt')
+    await page.keyboard.press('Meta+ArrowUp')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went up')
+    await focusOn(page, 'Trip')
+  })
+
   await check('an empty file downloads', async () => {
     const r = await get(page, await downloadUrl(page, 'empty.txt'))
     expect(r.status === 200 && r.bytes.length === 0, `status ${r.status}, ${r.bytes.length} bytes`)

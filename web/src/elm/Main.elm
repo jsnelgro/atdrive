@@ -182,7 +182,7 @@ the latest asked for). Searching looks in `folder` and everything below it.
 
 `items` is what the list shows (the folder, or what was found), worked out when any of that
 changes rather than at each frame; only the rows in view (`scroll`) are drawn. `cursor` is the
-row the keyboard is on. `texts`: text files' contents, for previews (the first `textLimit`
+row the keyboard is on; `moves` counts its moves while a preview follows it (`follow`). `texts`: text files' contents, for previews (the first `textLimit`
 bytes).
 
 -}
@@ -201,6 +201,7 @@ type alias Viewer =
     , found : Maybe Matches
     , request : Int
     , typing : Int
+    , moves : Int
     , items : Array Node
     , scroll : Scroll
     , cursor : Int
@@ -284,6 +285,7 @@ newViewer source link share =
     , found = Nothing
     , request = 0
     , typing = 0
+    , moves = 0
     , items = Array.empty
     , scroll = { top = 0, height = 600 }
     , cursor = 0
@@ -316,6 +318,7 @@ type Msg
     | GotText String (Result Http.Error String)
     | SearchTyped String
     | TypingPaused Int
+    | MovePaused Int
     | SetCriteria (Criteria -> Criteria)
     | ClearSearch
     | Scrolled Scroll
@@ -882,6 +885,18 @@ update msg model =
                 (\v ->
                     if v.typing == typing then
                         writeSearch model v
+
+                    else
+                        ( v, Cmd.none )
+                )
+                model
+
+        MovePaused moves ->
+            mapViewer
+                (\v ->
+                    if v.moves == moves && not (Search.isActive v.criteria) then
+                        -- Replaced, not added: Back goes to before the preview opened.
+                        ( v, Nav.replaceUrl model.key (addressOf v (orElse v.folder v.selected)) )
 
                     else
                         ( v, Cmd.none )
@@ -1802,8 +1817,11 @@ listKey key model viewer =
                 let
                     ( v, cmd ) =
                         scrollTo (clamp 0 (count - 1) i) viewer False
+
+                    ( followed, followCmd ) =
+                        follow v
                 in
-                ( { model | page = Viewing v }, Cmd.batch [ cmd, focusRow v.cursor ] )
+                ( { model | page = Viewing followed }, Cmd.batch [ cmd, followCmd, focusRow followed.cursor ] )
 
         searching =
             Search.isActive viewer.criteria
@@ -1892,6 +1910,43 @@ listKey key model viewer =
 
         _ ->
             ( model, Cmd.none )
+
+
+{-| While a preview is open it follows the cursor, as Quick Look does: to the file the cursor
+moved to, or closed on a folder. Among search results that's all; in a folder, the address says
+which file is open, and it's written once the keys pause (holding j down would change it dozens
+of times a second, and browsers limit how often a page may).
+-}
+follow : Viewer -> ( Viewer, Cmd Msg )
+follow viewer =
+    case ( viewer.selected, Array.get viewer.cursor viewer.items ) of
+        ( Just shown, Just node ) ->
+            if node.id == shown then
+                ( viewer, Cmd.none )
+
+            else
+                let
+                    ( following, cmd ) =
+                        if node.kind == File then
+                            select node.id viewer
+
+                        else
+                            -- On a narrow screen the list was hidden while the file was open,
+                            -- and comes back scrolled to the top unless it's told.
+                            ( { viewer | selected = Nothing }, setScroll viewer.scroll.top )
+                in
+                if Search.isActive viewer.criteria then
+                    ( following, cmd )
+
+                else
+                    let
+                        moved =
+                            { following | moves = following.moves + 1 }
+                    in
+                    ( moved, Cmd.batch [ cmd, Process.sleep 300 |> Task.perform (\_ -> MovePaused moved.moves) ] )
+
+        _ ->
+            ( viewer, Cmd.none )
 
 
 {-| To the folder above (where Back would go, if you came down).
@@ -2919,8 +2974,10 @@ listing model viewer =
 
 {-| The list's rows: only those in view are drawn (and a few around them), so a folder of tens
 of thousands is as quick as a small one. Every row is the same height (`rowHeight`). The keyboard
-works the list from here: arrows, Home, End, Page Up and Down move; Enter opens; Space previews a
-file; Escape closes the preview, or the search; Backspace goes up.
+works the list from here (and from the page, when nothing has the keyboard: `src/ts/main.ts`):
+the arrows or j and k, Home, End, Page Up and Down move; Enter or ⌘↓ opens; Space previews a
+file, and while its preview is open, moving previews where the cursor goes; Escape closes the
+preview, or the search; Backspace, ⌘↑ or Alt+↑ goes up.
 -}
 rows : Model -> Viewer -> Html Msg
 rows model viewer =
@@ -2980,14 +3037,26 @@ rows model viewer =
         ]
 
 
-{-| The keys the list takes (and keeps from the page: no scrolling on Space or the arrows).
+{-| The keys the list takes (and keeps from the page: no scrolling on Space or the arrows). As
+in Finder, and with j and k as in a pager: ⌘↓ opens, and ⌘↑ (or Alt+↑) goes up.
 -}
 keyDecoder : Decode.Decoder ( Msg, Bool )
 keyDecoder =
     Decode.map4
         (\key alt ctrl meta ->
-            if ctrl || meta then
+            if ctrl then
                 Nothing
+
+            else if meta then
+                case key of
+                    "ArrowUp" ->
+                        Just "Alt+ArrowUp"
+
+                    "ArrowDown" ->
+                        Just "Enter"
+
+                    _ ->
+                        Nothing
 
             else if alt then
                 if key == "ArrowUp" then
@@ -2995,6 +3064,12 @@ keyDecoder =
 
                 else
                     Nothing
+
+            else if key == "j" then
+                Just "ArrowDown"
+
+            else if key == "k" then
+                Just "ArrowUp"
 
             else if List.member key [ "ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter", " ", "Escape", "Backspace" ] then
                 Just key

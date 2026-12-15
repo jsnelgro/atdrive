@@ -57,6 +57,22 @@ document.addEventListener('keydown', (event) => {
   event.preventDefault()
   search.focus()
 })
+
+// With nothing focused (after a click on the page, or when it opens), the list's keys work the
+// list (Elm's, `#rows`; `keyDecoder` in Main.elm decides what they do): the key goes to the row
+// the keyboard was last on, or to the list if that row isn't drawn, and the keyboard with it.
+// Here for the same reasons as `/`. A focused field, button or preview keeps its keys.
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.isComposing || event.target !== document.body) return
+  const list = document.getElementById('rows')
+  if (!list) return
+  const row = list.querySelector<HTMLElement>('.row[tabindex="0"]')
+  const { key, altKey, ctrlKey, metaKey, shiftKey } = event
+  const handed = new KeyboardEvent('keydown', { key, altKey, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true })
+  if ((row ?? list).dispatchEvent(handed)) return
+  event.preventDefault()
+  row?.focus({ preventScroll: true })
+})
 worker.onmessage = (event: MessageEvent<{ type: string; value: unknown }>) => {
   if (event.data.type === 'elm') app.ports.fromWorker.send(event.data.value)
 }
