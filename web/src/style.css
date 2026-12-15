@@ -200,6 +200,11 @@ a.subtle:hover { color: var(--ink); }
 .cols > .listing { flex: 0 0 260px; min-width: 0; align-self: stretch; }
 .cols > .file.card { flex: 1 0 380px; min-width: 0; margin: 0; padding: 16px 20px; align-self: stretch; }
 .cols .list-head { display: none; }
+/* The preview fills its column, as Finder's does: no box of its own, and it scrolls in there. */
+.cols > .file.card { max-height: calc(65vh + 8px); overflow-y: auto; }
+.cols .preview { margin: 4px 0 14px; border: none; border-radius: 0; background: none; overflow: visible; }
+.cols .preview.document { padding: 0; max-height: none; overflow: visible; }
+.cols .preview pre.code { padding: 4px 0; }
 .cols .rows { height: 65vh; max-height: none; }
 .cols .row { grid-template-columns: 22px minmax(0, 1fr) 10px; }
 .cols .row .size, .cols .row .created, .cols .row .modified { display: none; }
