@@ -547,14 +547,21 @@ try {
     // The preview was one step in the history, however far it went.
     await page.goBack()
     await addressIs(page, (url) => !url.hash.includes('path='), 'went back to before it')
-    // As in Finder: ⌘↓ opens, ⌘↑ goes up.
+    // As in Finder's column view: → (l) goes into a folder, ← (h) back out, onto the folder.
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
-    await page.keyboard.press('Meta+ArrowDown')
-    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'opened Trip')
+    await page.keyboard.press('l')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'went into Trip')
     await focusOn(page, 'notes.txt')
-    await page.keyboard.press('Meta+ArrowUp')
-    await addressIs(page, (url) => !url.hash.includes('path='), 'went up')
+    await page.keyboard.press('ArrowRight')
+    await page.waitForTimeout(500)
+    expect(new URL(page.url()).hash.endsWith('&path=/Trip'), 'a file is no folder to go into')
+    await page.keyboard.press('h')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went out')
     await focusOn(page, 'Trip')
+    await page.keyboard.press('ArrowRight')
+    await addressIs(page, (url) => url.hash.endsWith('&path=/Trip'), 'went into Trip again')
+    await page.keyboard.press('ArrowLeft')
+    await addressIs(page, (url) => !url.hash.includes('path='), 'went out again')
   })
 
   await check('an empty file downloads', async () => {

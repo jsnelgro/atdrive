@@ -1902,6 +1902,21 @@ listKey key model viewer =
             else
                 ( model, Cmd.none )
 
+        "ArrowRight" ->
+            case current of
+                Just node ->
+                    if node.kind == File then
+                        ( model, Cmd.none )
+
+                    else
+                        go (addressOf viewer (Just node.id))
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        "ArrowLeft" ->
+            up model viewer
+
         "Backspace" ->
             up model viewer
 
@@ -2975,9 +2990,10 @@ listing model viewer =
 {-| The list's rows: only those in view are drawn (and a few around them), so a folder of tens
 of thousands is as quick as a small one. Every row is the same height (`rowHeight`). The keyboard
 works the list from here (and from the page, when nothing has the keyboard: `src/ts/main.ts`):
-the arrows or j and k, Home, End, Page Up and Down move; Enter or ⌘↓ opens; Space previews a
-file, and while its preview is open, moving previews where the cursor goes; Escape closes the
-preview, or the search; Backspace, ⌘↑ or Alt+↑ goes up.
+↓ ↑ or j k, Home, End, Page Up and Down move; Enter opens; → or l goes into a folder, and ← or
+h back out (as in Finder's column view); Space previews a file, and while its preview is open,
+moving previews where the cursor goes; Escape closes the preview, or the search; Backspace or
+Alt+↑ goes up too.
 -}
 rows : Model -> Viewer -> Html Msg
 rows model viewer =
@@ -3038,25 +3054,15 @@ rows model viewer =
 
 
 {-| The keys the list takes (and keeps from the page: no scrolling on Space or the arrows). As
-in Finder, and with j and k as in a pager: ⌘↓ opens, and ⌘↑ (or Alt+↑) goes up.
+in Finder's column view, with Vim's letters too: ↓ ↑ (j k) move, → (l) goes into a folder and ←
+(h) back out of it.
 -}
 keyDecoder : Decode.Decoder ( Msg, Bool )
 keyDecoder =
     Decode.map4
         (\key alt ctrl meta ->
-            if ctrl then
+            if ctrl || meta then
                 Nothing
-
-            else if meta then
-                case key of
-                    "ArrowUp" ->
-                        Just "Alt+ArrowUp"
-
-                    "ArrowDown" ->
-                        Just "Enter"
-
-                    _ ->
-                        Nothing
 
             else if alt then
                 if key == "ArrowUp" then
@@ -3071,7 +3077,13 @@ keyDecoder =
             else if key == "k" then
                 Just "ArrowUp"
 
-            else if List.member key [ "ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter", " ", "Escape", "Backspace" ] then
+            else if key == "l" then
+                Just "ArrowRight"
+
+            else if key == "h" then
+                Just "ArrowLeft"
+
+            else if List.member key [ "ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Home", "End", "PageDown", "PageUp", "Enter", " ", "Escape", "Backspace" ] then
                 Just key
 
             else
