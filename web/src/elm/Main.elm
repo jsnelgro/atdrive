@@ -64,6 +64,11 @@ port toServiceWorker : Decode.Value -> Cmd msg
 port windowFocused : (Decode.Value -> msg) -> Sub msg
 
 
+{-| Keeps whether the drive is shown in columns, in this browser (src/ts/main.ts).
+-}
+port rememberColumns : Bool -> Cmd msg
+
+
 
 -- MODEL
 
@@ -76,6 +81,7 @@ type alias Flags =
     , version : String
     , built : String
     , commit : String
+    , columns : Bool
     }
 
 
@@ -92,6 +98,7 @@ type alias Model =
     , sort : Sort
     , searchSort : Maybe Sort
     , listFocused : Bool
+    , columns : Bool
     , renderMarkdown : Bool
     , account : AccountState
     , url : Url
@@ -182,7 +189,10 @@ the latest asked for). Searching looks in `folder` and everything below it.
 
 `items` is what the list shows (the folder, or what was found), worked out when any of that
 changes rather than at each frame; only the rows in view (`scroll`) are drawn. `cursor` is the
-row the keyboard is on; `moves` counts its moves while a preview follows it (`follow`). `texts`: text files' contents, for previews (the first `textLimit`
+row the keyboard is on; `moves` counts its moves while a preview follows it (`follow`). In
+columns (`columnsShown`), `items` is the column the keyboard is in; `trail`, the folders it's in,
+each a column to its left; `peek`, the folder the cursor is on, a column to its right; and
+`columnScroll`, where each of those is scrolled to (by `Column.key`). `texts`: text files' contents, for previews (the first `textLimit`
 bytes).
 
 -}
@@ -203,10 +213,25 @@ type alias Viewer =
     , typing : Int
     , moves : Int
     , items : Array Node
+    , trail : List Column
+    , peek : Maybe Column
+    , columnScroll : Dict String Scroll
     , scroll : Scroll
     , cursor : Int
     , large : Set String
     , menu : Maybe Menu
+    }
+
+
+{-| A folder shown as a column (in columns, beside the one the keyboard is in): what's in it, in
+order, and the one of them that's open to its right (`on`). `key`: its own, for its element
+(`col-<key>`) and its place in `columnScroll`.
+-}
+type alias Column =
+    { key : String
+    , folder : Maybe String
+    , items : Array Node
+    , on : Maybe String
     }
 
 
@@ -287,6 +312,9 @@ newViewer source link share =
     , typing = 0
     , moves = 0
     , items = Array.empty
+    , trail = []
+    , peek = Nothing
+    , columnScroll = Dict.empty
     , scroll = { top = 0, height = 600 }
     , cursor = 0
     , large = Set.empty
@@ -319,6 +347,8 @@ type Msg
     | SearchTyped String
     | TypingPaused Int
     | MovePaused Int
+    | SetColumns Bool
+    | ColumnScrolled String Scroll
     | SetCriteria (Criteria -> Criteria)
     | ClearSearch
     | Scrolled Scroll
@@ -407,6 +437,7 @@ init flags url key =
         , sort = Sort.default
         , searchSort = Nothing
         , listFocused = False
+        , columns = flags.columns
         , renderMarkdown = True
         , account = Checking
         , url = url
@@ -593,12 +624,20 @@ goTo viewer model =
 
                         else
                             ( refreshed, Cmd.none )
+
+        ( columned, columnsCmd ) =
+            if moved || viewer.selected /= placed.selected then
+                placeColumns moved afterSearch (withPeek afterSearch placed)
+
+            else
+                ( withPeek afterSearch placed, Cmd.none )
     in
-    ( { afterSearch | page = Viewing placed }
+    ( { afterSearch | page = Viewing columned }
     , Cmd.batch
         [ cmd
         , searchCmd
         , scrollCmd
+        , columnsCmd
         , if moved && model.listFocused then
             -- The keyboard stays in the list (the row it was on is gone).
             focusRow placed.cursor
@@ -902,6 +941,25 @@ update msg model =
                         ( v, Cmd.none )
                 )
                 model
+
+        SetColumns on ->
+            let
+                columned =
+                    { model | columns = on }
+            in
+            case model.page of
+                Viewing viewer ->
+                    let
+                        ( placed, cmd ) =
+                            placeColumns True columned (refresh columned viewer)
+                    in
+                    ( { columned | page = Viewing placed }, Cmd.batch [ cmd, rememberColumns on ] )
+
+                _ ->
+                    ( columned, rememberColumns on )
+
+        ColumnScrolled key scroll ->
+            mapViewer (\v -> ( { v | columnScroll = Dict.insert key scroll v.columnScroll, menu = Nothing }, Cmd.none )) model
 
         SetCriteria change ->
             -- A change, not the whole criteria: the page may not have been drawn again since
@@ -1559,7 +1617,129 @@ refresh model viewer =
         items =
             Array.fromList (listed model viewer)
     in
-    { viewer | items = items, cursor = clamp 0 (max 0 (Array.length items - 1)) viewer.cursor }
+    withPeek model
+        { viewer
+            | items = items
+            , cursor = clamp 0 (max 0 (Array.length items - 1)) viewer.cursor
+            , trail = trailOf model viewer
+            , peek = Nothing
+        }
+
+
+{-| Whether what's open is shown in columns: when they're chosen, and not for search results (from
+everywhere below here, a list) or a shared file.
+-}
+columnsShown : Model -> Viewer -> Bool
+columnsShown model viewer =
+    model.columns && not (Search.isActive viewer.criteria) && not viewer.share.isFile
+
+
+{-| The folders the open one is in, outermost first, as columns, each with the next one open.
+-}
+trailOf : Model -> Viewer -> List Column
+trailOf model viewer =
+    case ( columnsShown model viewer, viewer.folder ) of
+        ( True, Just folder ) ->
+            let
+                chain =
+                    List.map .id (Tree.ancestors folder viewer.share.tree)
+            in
+            List.map2 (columnOf model viewer)
+                (Nothing :: List.map Just chain)
+                (List.map Just (chain ++ [ folder ]))
+
+        _ ->
+            []
+
+
+columnOf : Model -> Viewer -> Maybe String -> Maybe String -> Column
+columnOf model viewer folder on =
+    { key = "/" ++ Maybe.withDefault "" folder
+    , folder = folder
+    , items = Tree.children folder viewer.share.tree |> Sort.sort model.sort |> Array.fromList
+    , on = on
+    }
+
+
+{-| In columns, what's in the folder the cursor is on, to its right (worked out when the cursor
+gets to it, not as the page is drawn: a folder can hold tens of thousands).
+-}
+withPeek : Model -> Viewer -> Viewer
+withPeek model viewer =
+    let
+        wanted =
+            if columnsShown model viewer then
+                Array.get viewer.cursor viewer.items |> Maybe.andThen (\node -> nonFile node)
+
+            else
+                Nothing
+
+        nonFile node =
+            if node.kind == File then
+                Nothing
+
+            else
+                Just node.id
+    in
+    case wanted of
+        Nothing ->
+            { viewer | peek = Nothing }
+
+        Just _ ->
+            if Maybe.map .folder viewer.peek == Just wanted then
+                viewer
+
+            else
+                let
+                    peek =
+                        columnOf model viewer wanted Nothing
+                in
+                -- Drawn from the top: a column for it is a new element.
+                { viewer | peek = Just peek, columnScroll = Dict.remove peek.key viewer.columnScroll }
+
+
+{-| Scrolls the columns to the right, where the keyboard is (and with `moved`, each folder's
+column to the folder open from it: it's a new element, at the top).
+-}
+placeColumns : Bool -> Model -> Viewer -> ( Viewer, Cmd Msg )
+placeColumns moved model viewer =
+    if not (columnsShown model viewer) then
+        ( viewer, Cmd.none )
+
+    else
+        let
+            h =
+                rowHeight viewer
+
+            height =
+                viewer.scroll.height
+
+            placed =
+                viewer.trail
+                    |> List.map
+                        (\c ->
+                            let
+                                i =
+                                    c.on |> Maybe.andThen (\id -> findIndex (\n -> n.id == id) c.items) |> Maybe.withDefault 0
+                            in
+                            ( c.key, { top = max 0 (toFloat i * h - height / 2 + h / 2), height = height } )
+                        )
+
+            toRight =
+                Browser.Dom.getViewportOf "cols"
+                    |> Task.andThen (\v -> Browser.Dom.setViewportOf "cols" v.scene.width 0)
+                    |> Task.attempt (\_ -> NoOp)
+        in
+        if moved then
+            ( { viewer | columnScroll = Dict.union (Dict.fromList placed) viewer.columnScroll }
+            , Cmd.batch
+                (toRight
+                    :: List.map (\( key, scroll ) -> Browser.Dom.setViewportOf ("col-" ++ key) 0 scroll.top |> Task.attempt (\_ -> NoOp)) placed
+                )
+            )
+
+        else
+            ( viewer, toRight )
 
 
 listed : Model -> Viewer -> List Node
@@ -1819,9 +1999,12 @@ listKey key model viewer =
                         scrollTo (clamp 0 (count - 1) i) viewer False
 
                     ( followed, followCmd ) =
-                        follow v
+                        follow model v
+
+                    ( placed, placeCmd ) =
+                        placeColumns False model (withPeek model followed)
                 in
-                ( { model | page = Viewing followed }, Cmd.batch [ cmd, followCmd, focusRow followed.cursor ] )
+                ( { model | page = Viewing placed }, Cmd.batch [ cmd, followCmd, placeCmd, focusRow placed.cursor ] )
 
         searching =
             Search.isActive viewer.criteria
@@ -1928,15 +2111,24 @@ listKey key model viewer =
 
 
 {-| While a preview is open it follows the cursor, as Quick Look does: to the file the cursor
-moved to, or closed on a folder. Among search results that's all; in a folder, the address says
+moved to, or closed on a folder. In columns it's always open, as in Finder: the file the cursor's
+on is shown in the last column. Among search results that's all; in a folder, the address says
 which file is open, and it's written once the keys pause (holding j down would change it dozens
 of times a second, and browsers limit how often a page may).
 -}
-follow : Viewer -> ( Viewer, Cmd Msg )
-follow viewer =
-    case ( viewer.selected, Array.get viewer.cursor viewer.items ) of
+follow : Model -> Viewer -> ( Viewer, Cmd Msg )
+follow model viewer =
+    let
+        showing =
+            if columnsShown model viewer then
+                Just (Maybe.withDefault "" viewer.selected)
+
+            else
+                viewer.selected
+    in
+    case ( showing, Array.get viewer.cursor viewer.items ) of
         ( Just shown, Just node ) ->
-            if node.id == shown then
+            if node.id == shown || (node.kind /= File && viewer.selected == Nothing) then
                 ( viewer, Cmd.none )
 
             else
@@ -2525,27 +2717,31 @@ viewShare model viewer =
 
           else
             text ""
-        , div
-            [ class
-                (if selected == Nothing || share.isFile then
-                    "panes"
+        , if columnsShown model viewer then
+            columnsView model viewer selected
 
-                 else
-                    "panes with-file"
-                )
-            ]
-            [ if share.isFile then
-                text ""
+          else
+            div
+                [ class
+                    (if selected == Nothing || share.isFile then
+                        "panes"
 
-              else
-                listing model viewer
-            , case selected of
-                Just node ->
-                    fileView model viewer node
-
-                Nothing ->
+                     else
+                        "panes with-file"
+                    )
+                ]
+                [ if share.isFile then
                     text ""
-            ]
+
+                  else
+                    listing model viewer
+                , case selected of
+                    Just node ->
+                        fileView model viewer node
+
+                    Nothing ->
+                        text ""
+                ]
         , -- Where an unreadable record sits is unknown: it's counted at the top of the share.
           if List.isEmpty share.tree.unreadable || viewer.folder /= Nothing then
             text ""
@@ -2794,6 +2990,10 @@ searchBar model viewer =
 
                      else
                         text ""
+                   , div [ class "segmented layout", Attr.attribute "role" "group", Attr.attribute "aria-label" "View" ]
+                        [ button [ onClick (SetColumns False), Attr.attribute "aria-pressed" (boolText (not model.columns)) ] [ text "List" ]
+                        , button [ onClick (SetColumns True), Attr.attribute "aria-pressed" (boolText model.columns) ] [ text "Columns" ]
+                        ]
                    ]
             )
         , if searching then
@@ -3179,6 +3379,11 @@ row model viewer index node =
 
                   else
                     ""
+                , if node.kind /= File then
+                    "dir"
+
+                  else
+                    ""
                 , if notHere model viewer node then
                     -- Offline, and not here: it won't open.
                     "unavailable"
@@ -3239,6 +3444,103 @@ row model viewer index node =
             , span [ class "modified muted" ] [ text (day model node.modifiedAt) ]
             ]
         , moreButton ("menu-for-" ++ String.fromInt index) ("Actions for " ++ node.name) node
+        ]
+
+
+{-| Columns, as in Finder's column view: the folders this one is in, each to the left of the
+next with it picked out; this one, the list the keyboard is in; and to its right, the file open
+(its preview) or the folder the cursor is on. Narrower than two columns, it's the list (the style
+sheet).
+-}
+columnsView : Model -> Viewer -> Maybe Node -> Html Msg
+columnsView model viewer selected =
+    Html.Keyed.node "div"
+        [ Attr.id "cols", class "cols" ]
+        (List.map (\c -> ( "in" ++ c.key, asideColumn viewer c )) viewer.trail
+            ++ ( "here", listing model viewer )
+            :: (case ( selected, viewer.peek ) of
+                    ( Just node, _ ) ->
+                        [ ( "file", fileView model viewer node ) ]
+
+                    ( Nothing, Just c ) ->
+                        [ ( "peek" ++ c.key, asideColumn viewer c ) ]
+
+                    _ ->
+                        []
+               )
+        )
+
+
+{-| A folder's column beside the one the keyboard is in: its rows are links (a click goes
+there), drawn only where it's scrolled to, as the list's are.
+-}
+asideColumn : Viewer -> Column -> Html Msg
+asideColumn viewer c =
+    let
+        h =
+            rowHeight viewer
+
+        scroll =
+            Dict.get c.key viewer.columnScroll |> Maybe.withDefault { top = 0, height = viewer.scroll.height }
+
+        count =
+            Array.length c.items
+
+        first =
+            max 0 (floor (scroll.top / h) - 8)
+
+        last =
+            min (count - 1) (ceiling ((scroll.top + scroll.height) / h) + 8)
+
+        name =
+            c.folder |> Maybe.andThen (\id -> Tree.get id viewer.share.tree) |> Maybe.map .name |> Maybe.withDefault viewer.share.name
+    in
+    div [ class "listing aside", Attr.attribute "role" "region", Attr.attribute "aria-label" name ]
+        [ case c.folder |> Maybe.andThen (\folder -> Dict.get folder viewer.share.held) of
+            Just why ->
+                p [ class "empty problem" ] [ text why ]
+
+            Nothing ->
+                if count == 0 then
+                    p [ class "empty muted" ] [ text "Empty folder" ]
+
+                else
+                    div
+                        [ Attr.id ("col-" ++ c.key)
+                        , class "rows"
+                        , Attr.tabindex -1
+                        , Html.Events.on "scroll"
+                            (Decode.map2 (\top height -> ColumnScrolled c.key { top = top, height = height })
+                                (Decode.at [ "target", "scrollTop" ] Decode.float)
+                                (Decode.at [ "target", "clientHeight" ] Decode.float)
+                            )
+                        ]
+                        [ Html.Keyed.ul [ Attr.style "height" (String.fromFloat (toFloat count * h) ++ "px") ]
+                            (List.range first last
+                                |> List.filterMap
+                                    (\i ->
+                                        Array.get i c.items
+                                            |> Maybe.map
+                                                (\node ->
+                                                    ( node.id
+                                                    , li
+                                                        [ Attr.style "transform" ("translateY(" ++ String.fromFloat (toFloat i * h) ++ "px)")
+                                                        , Attr.classList
+                                                            [ ( "selected", c.on == Just node.id )
+                                                            , ( "dir", node.kind /= File )
+                                                            , ( "held", Dict.member node.id viewer.share.held )
+                                                            ]
+                                                        ]
+                                                        [ a [ class "row", href (addressOf viewer (Just node.id)), Attr.tabindex -1 ]
+                                                            [ span [ class ("icon " ++ iconClass node) ] []
+                                                            , span [ class "name" ] [ span [ class "title" ] [ text node.name ] ]
+                                                            ]
+                                                        ]
+                                                    )
+                                                )
+                                    )
+                            )
+                        ]
         ]
 
 

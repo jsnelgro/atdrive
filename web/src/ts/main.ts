@@ -15,6 +15,7 @@ type Ports = {
   windowFocused?: { send(value: unknown): void }
   releaseStatus: { send(value: unknown): void }
   toServiceWorker: { subscribe(f: (request: Omit<ReleaseRequest, 'type'>) => void): void }
+  rememberColumns: { subscribe(f: (on: boolean) => void): void }
 }
 
 declare const __ATDRIVE_VERSION__: string
@@ -32,9 +33,24 @@ if (location.hostname === 'localhost') {
 definePdfView()
 
 const worker = new Worker()
+// Whether the drive is shown in columns: this browser's choice, kept here (storage can refuse).
+const columnsKey = 'atdrive.columns'
+const columns = (() => {
+  try {
+    return localStorage.getItem(columnsKey) === '1'
+  } catch {
+    return false
+  }
+})()
+
 const app = Elm.Main.init({
-  flags: { origin: location.origin, version: __ATDRIVE_VERSION__, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__ },
+  flags: { origin: location.origin, version: __ATDRIVE_VERSION__, built: __ATDRIVE_BUILT__, commit: __ATDRIVE_COMMIT__, columns },
 }) as { ports: Ports }
+app.ports.rememberColumns.subscribe((on) => {
+  try {
+    localStorage.setItem(columnsKey, on ? '1' : '0')
+  } catch {}
+})
 
 app.ports.toWorker.subscribe((value) => {
   // Keeping something offline asks for persistent storage, so the browser doesn't clear it under

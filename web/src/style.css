@@ -191,6 +191,25 @@ a.subtle:hover { color: var(--ink); }
 .rows:focus-within li.cursor .row { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .listing li.unavailable .title, .listing li.unavailable .icon { opacity: 0.45; }
 
+/* Columns (`columnsView` in Main.elm), as in Finder's column view: the folders this one is in,
+   this one, and the file open or the folder the cursor is on. Scrolls sideways when they don't
+   fit; narrower than two columns, it's the list. */
+.cols { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; }
+.cols > .listing { flex: 0 0 260px; min-width: 0; align-self: stretch; }
+.cols > .file.card { flex: 1 0 380px; min-width: 0; margin: 0; }
+.cols .list-head { display: none; }
+.cols .rows { height: 65vh; max-height: none; }
+.cols .row { grid-template-columns: 22px minmax(0, 1fr) 10px; }
+.cols .row .size, .cols .row .created, .cols .row .modified { display: none; }
+.cols li.dir .row::after { content: '›'; color: var(--muted); font-size: 1.1rem; line-height: 1; }
+.cols .listing.aside .row { padding-right: 10px; }
+.cols .listing li.selected .row { background: var(--accent-soft); }
+.filters .layout { margin: 0 0 0 auto; }
+@media (max-width: 800px) {
+  .cols > .listing.aside, .filters .layout { display: none; }
+  .cols > .listing, .cols > .file.card { flex: 1 1 auto; }
+}
+
 /* Search and filters. */
 .search { display: flex; flex-direction: column; gap: 8px; margin: 0 0 14px; }
 .search-box input { width: 100%; padding: 10px 12px 10px 38px; box-shadow: var(--shadow);
