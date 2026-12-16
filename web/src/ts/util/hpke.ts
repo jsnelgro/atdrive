@@ -1,12 +1,16 @@
 // HPKE (RFC 9180) in auth mode, on WebCrypto: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
 // AES-256-GCM, single-shot, no associated data. What a device's keyring is wrapped with
 // (docs/FORMAT.md, "Device keys and the keyring"; `KeyWrapping` in the Swift client). The
-// recipient's private key is a WebCrypto key, and can be non-extractable.
+// private keys are `X25519Private`: WebCrypto keys, which can be non-extractable, or raw bytes
+// where the browser has no X25519 (`x25519.ts`).
 //
 // Low-order keys are refused (RFC 9180 7.1.4): an all-zero Diffie-Hellman result would make
 // every secret in the wrap known to whoever made it.
 
 import { buffer, concat, utf8 } from './bytes.ts'
+import { generateX25519, x25519Shared, type X25519Private } from './x25519.ts'
+
+export { importX25519Private, publicOf } from './x25519.ts'
 
 const KEM_ID = 0x0020
 const KDF_ID = 0x0001
@@ -48,11 +52,10 @@ const labeledExpand = (suite: Uint8Array, prk: Uint8Array, label: string, info: 
   expand(prk, concat(u16(length), utf8('HPKE-v1'), suite, utf8(label), info), length)
 
 /** X25519, refusing a low-order public key (an all-zero result). */
-async function dh(privateKey: CryptoKey, publicKey: Uint8Array): Promise<Uint8Array> {
+async function dh(privateKey: X25519Private, publicKey: Uint8Array): Promise<Uint8Array> {
   let shared: Uint8Array
   try {
-    const pub = await crypto.subtle.importKey('raw', buffer(publicKey), { name: 'X25519' }, true, [])
-    shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'X25519', public: pub }, privateKey, 256))
+    shared = await x25519Shared(privateKey, publicKey)
   } catch {
     throw new Error('not a usable X25519 key')
   }
@@ -83,7 +86,7 @@ export type Wrapped = { sender: Uint8Array; encapsulatedKey: Uint8Array; ciphert
 
 /** Opens what `sender` sealed for the holder of `recipient` (its public key `recipientPublic`). */
 export async function openAuth(
-  recipient: CryptoKey,
+  recipient: X25519Private,
   recipientPublic: Uint8Array,
   wrapped: Wrapped,
   info: Uint8Array,
@@ -97,31 +100,18 @@ export async function openAuth(
 
 /** Seals `plaintext` for `recipientPublic`, authenticated as the holder of `sender`. */
 export async function sealAuth(
-  sender: CryptoKey,
+  sender: X25519Private,
   senderPublic: Uint8Array,
   recipientPublic: Uint8Array,
   plaintext: Uint8Array,
   info: Uint8Array,
 ): Promise<Wrapped> {
-  const ephemeral = (await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits'])) as CryptoKeyPair
-  const enc = new Uint8Array(await crypto.subtle.exportKey('raw', ephemeral.publicKey))
+  const ephemeral = await generateX25519()
+  const enc = ephemeral.publicKey
   const dhs = concat(await dh(ephemeral.privateKey, recipientPublic), await dh(sender, recipientPublic))
   const secret = await sharedSecret(dhs, concat(enc, recipientPublic, senderPublic))
   const { key, nonce } = await keySchedule(secret, info)
   const aes = await crypto.subtle.importKey('raw', buffer(key), 'AES-GCM', false, ['encrypt'])
   const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: buffer(nonce) }, aes, buffer(plaintext)))
   return { sender: senderPublic, encapsulatedKey: enc, ciphertext }
-}
-
-/** An X25519 private key from its 32 raw bytes (PKCS #8, which is what WebCrypto imports). */
-export async function importX25519Private(raw: Uint8Array, extractable = false): Promise<CryptoKey> {
-  const prefix = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20])
-  return crypto.subtle.importKey('pkcs8', buffer(concat(prefix, raw)), { name: 'X25519' }, extractable, ['deriveBits'])
-}
-
-/** Its raw public key, from a private key made extractable just for that (tests). */
-export async function publicOf(privateKey: CryptoKey): Promise<Uint8Array> {
-  const jwk = await crypto.subtle.exportKey('jwk', privateKey)
-  const x = jwk.x!.replace(/-/g, '+').replace(/_/g, '/')
-  return Uint8Array.from(atob(x + '='.repeat((4 - (x.length % 4)) % 4)), (c) => c.charCodeAt(0))
 }
