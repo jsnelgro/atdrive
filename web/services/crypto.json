@@ -29,6 +29,16 @@
         "failed": { "properties": { "error": { "ref": "UnsealError" } } }
       }
     },
+    "ToSeal": {
+      "description": "A record payload to seal: the keyring and which of its keys (by ID) to seal it with, where the record goes, and its fields as JSON.",
+      "properties": {
+        "keyring": { "type": "string" },
+        "keyID": { "type": "string" },
+        "collection": { "type": "string" },
+        "rkey": { "type": "string" },
+        "value": { "type": "json" }
+      }
+    },
     "KeyError": { "enum": ["wrongKey", "invalidKey"] },
     "Wrapped": {
       "description": "A keyring wrapped for a device (`device.keyring`): the sender's public key, HPKE's encapsulated key and the ciphertext, each base64.",
@@ -85,6 +95,17 @@
         }
       },
       "returns": { "elements": { "ref": "Unsealed" } }
+    },
+    "sealMany": {
+      "description": "Seals record payloads for `space`, each with the key it names (docs/FORMAT.md, Sealing): a fresh nonce, AES-256-GCM under the key's record-sealing subkey, bound to the space, collection and record key. `unknownKey` if a keyring doesn't hold the key.",
+      "args": {
+        "properties": {
+          "space": { "type": "string" },
+          "records": { "elements": { "ref": "ToSeal" } }
+        }
+      },
+      "returns": { "properties": { "sealed": { "elements": { "ref": "SealedValue" } } } },
+      "errors": { "ref": "UnsealError" }
     },
     "forget": {
       "description": "Drops a keyring.",

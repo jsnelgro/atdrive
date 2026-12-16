@@ -28,6 +28,7 @@ import Drive.Share as Share exposing (Share)
 import Drive.Spaces as Spaces
 import Drive.Sync as Sync
 import Drive.Tree as Tree
+import Drive.Upload as Upload
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Link
@@ -39,6 +40,7 @@ import Service.Files as Files
 import Service.Identity as Identity
 import Service.Space as Space
 import Service.Store as Store
+import Service.Upload
 import Set exposing (Set)
 import Task
 import Time
@@ -79,9 +81,48 @@ type alias Model =
     , share : Maybe Share
     , account : Maybe String
     , readsSpaces : Bool
+    , canUpload : Bool
     , drive : Maybe Drive
     , leader : Bool
+    , uploads : Uploads
     }
+
+
+{-| Uploads chosen in this tab (`Drive.Upload`): each file, by its ID in the upload service, as
+the page lists them (in the order they were chosen), and the batches still going: one per
+choice, into one folder. A few files are stored at once (`filesAtOnce`); the rest wait their
+turn.
+-}
+type alias Uploads =
+    { items : Dict String Protocol.UploadItem
+    , order : List String
+    , batches : Dict Int Batch
+    , next : Int
+    }
+
+
+{-| Files chosen at once: where they go, the upload service's handle once it's ready (and the
+folders made for them, by path), the files waiting, and how many are being stored.
+-}
+type alias Batch =
+    { target : Upload.Target
+    , handle : Maybe String
+    , made : Dict String String
+    , queue : List Upload.PlannedFile
+    , running : Int
+    }
+
+
+noUploads : Uploads
+noUploads =
+    { items = Dict.empty, order = [], batches = Dict.empty, next = 0 }
+
+
+{-| How many files are stored at once (each with a few chunks in flight: `upload.ts`).
+-}
+filesAtOnce : Int
+filesAtOnce =
+    2
 
 
 {-| The signed-in account's drive.
@@ -233,6 +274,8 @@ type Msg
     | Saved String Bool (ConcurrentTask.Response Never ())
     | SpacesRead String (ConcurrentTask.Response Never ( Spaces.Snapshot, Spaces.Sessions ))
     | PreparedSpaceFile { request : Int, file : String } (ConcurrentTask.Response Never ( List ( String, String ), Result String Files.RegisterResult ))
+    | UploadReady Int (ConcurrentTask.Response Upload.Problem ( String, Dict String String ))
+    | FileUploaded Int String (ConcurrentTask.Response Upload.Problem String)
     | Done (ConcurrentTask.Response Never ())
     | OnProgress ( ConcurrentTask.Pool Msg, Cmd Msg )
 
@@ -247,8 +290,10 @@ main =
                   , share = Nothing
                   , account = Nothing
                   , readsSpaces = False
+                  , canUpload = False
                   , drive = Nothing
                   , leader = False
+                  , uploads = noUploads
                   }
                 , Cmd.none
                 )
@@ -383,7 +428,7 @@ update msg model =
             ( model, Cmd.none )
 
         SignOutDone _ ->
-            ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
+            ( { model | account = Nothing, drive = Nothing, uploads = noUploads }, reply SignedOut )
                 |> andThen (announce (Encode.object [ ( "type", Encode.string "signedOut" ) ]))
 
         Prepared { request, file } response ->
@@ -624,6 +669,12 @@ update msg model =
                 ConcurrentTask.UnexpectedError error ->
                     ( model, reply (FileFailed { request = request, file = file, message = unexpected error }) )
 
+        UploadReady batch response ->
+            uploadReady batch response model
+
+        FileUploaded batch file response ->
+            fileUploaded batch file response model
+
         Done _ ->
             ( model, Cmd.none )
 
@@ -736,7 +787,14 @@ fromThePage toWorker model =
                             withHandle (ConcurrentTask.succeed (Just result.account))
                                 |> ConcurrentTask.map
                                     (\account ->
-                                        { account = Maybe.withDefault { did = result.account.did, handle = Nothing, readsSpaces = readsSpaces result.account.scope } account
+                                        { account =
+                                            Maybe.withDefault
+                                                { did = result.account.did
+                                                , handle = Nothing
+                                                , readsSpaces = readsSpaces result.account.scope
+                                                , canUpload = Upload.grantsUpload result.account.scope
+                                                }
+                                                account
                                         , returnTo = result.returnTo
                                         }
                                     )
@@ -749,6 +807,22 @@ fromThePage toWorker model =
 
         SyncNow { force } ->
             askSync force model
+
+        CancelUpload { id } ->
+            cancelUpload id model
+
+        ClearUploads ->
+            let
+                u =
+                    model.uploads
+
+                finished item =
+                    item.state /= Protocol.Queued && item.state /= Protocol.Sending
+
+                items =
+                    Dict.filter (\_ item -> not (finished item)) u.items
+            in
+            reportUploads { model | uploads = { u | items = items, order = List.filter (\id -> Dict.member id items) u.order } }
 
         ShowSpaces request ->
             let
@@ -965,6 +1039,35 @@ fromTheServices value model =
         Ok "online" ->
             askSync True model
 
+        Ok "chosen" ->
+            case Decode.decodeValue chosenDecoder value of
+                Ok ( folder, files ) ->
+                    uploadChosen folder files model
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        Ok "uploading" ->
+            case Decode.decodeValue (Decode.map2 Tuple.pair (Decode.field "file" Decode.string) (Decode.field "done" Decode.int)) value of
+                Ok ( file, done ) ->
+                    let
+                        u =
+                            model.uploads
+                    in
+                    case Dict.get file u.items of
+                        Just item ->
+                            if item.state == Protocol.Sending then
+                                reportUploads { model | uploads = { u | items = Dict.insert file { item | done = done } u.items } }
+
+                            else
+                                ( model, Cmd.none )
+
+                        Nothing ->
+                            ( model, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
         Ok "reading" ->
             -- How far reading a whole repo has got: told the page while it waits for your drive
             -- the first time.
@@ -1001,7 +1104,7 @@ fromTheServices value model =
 
                 Ok "signedOut" ->
                     -- In another tab: so here too.
-                    ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
+                    ( { model | account = Nothing, drive = Nothing, uploads = noUploads }, reply SignedOut )
 
                 Ok "status" ->
                     case ( model.drive, Decode.decodeValue (Decode.field "event" statusDecoder) value ) of
@@ -1032,6 +1135,360 @@ fromTheServices value model =
 
 
 
+-- UPLOADS
+
+
+{-| Files the person chose, from the page (src/ts/main.ts, through the upload service, which
+holds them): the folder they were dropped on or chosen for (its ID in the drive; `""`, the top),
+and each file.
+-}
+chosenDecoder : Decode.Decoder ( Maybe String, List Upload.Chosen )
+chosenDecoder =
+    Decode.map2 Tuple.pair
+        (Decode.field "folder" Decode.string
+            |> Decode.map
+                (\f ->
+                    if f == "" then
+                        Nothing
+
+                    else
+                        Just f
+                )
+        )
+        (Decode.field "files"
+            (Decode.list
+                (Decode.map4 Upload.Chosen
+                    (Decode.field "id" Decode.string)
+                    (Decode.field "path" Decode.string)
+                    (Decode.field "size" Decode.int)
+                    (Decode.field "modified" Decode.float |> Decode.map round)
+                )
+            )
+        )
+
+
+{-| Starts uploading what was chosen: where it goes, and what's written there (`Drive.Upload`),
+or why it can't be.
+-}
+uploadChosen : Maybe String -> List Upload.Chosen -> Model -> ( Model, Cmd Msg )
+uploadChosen folder files model =
+    let
+        nameOf path =
+            String.split "/" path |> List.reverse |> List.head |> Maybe.withDefault path
+
+        item state name where_ chosen =
+            { id = chosen.id, name = name, folder = where_, size = chosen.size, done = 0, state = state }
+
+        reject why =
+            addItems (List.map (\c -> item (Protocol.UploadFailed why) (nameOf c.path) "" c) files) model
+                |> releaseFiles (List.map .id files)
+                |> andThen reportUploads
+    in
+    case ( model.canUpload, model.drive |> Maybe.andThen (\d -> homeOf d |> Maybe.map (Tuple.pair d)) ) of
+        ( False, _ ) ->
+            reject "This browser wasn't allowed to upload when you signed in. Sign in again to upload."
+
+        ( True, Nothing ) ->
+            reject "Your drive isn't open."
+
+        ( True, Just ( drive, home ) ) ->
+            case Upload.target home folder of
+                Err why ->
+                    reject why
+
+                Ok into ->
+                    let
+                        planned =
+                            Upload.plan home.tree into files
+
+                        folderName parent =
+                            case parent of
+                                Upload.Existing Nothing ->
+                                    "My drive"
+
+                                Upload.Existing (Just id) ->
+                                    Tree.get id home.tree |> Maybe.map .name |> Maybe.withDefault ""
+
+                                Upload.Planned path ->
+                                    planned.folders |> List.filter (\f -> f.path == path) |> List.head |> Maybe.map .name |> Maybe.withDefault (nameOf path)
+
+                        u =
+                            model.uploads
+
+                        batch =
+                            u.next
+
+                        records =
+                            Dict.get into.space drive.kept |> Maybe.map .records |> Maybe.withDefault []
+
+                        ready =
+                            Upload.prepare into records
+                                |> ConcurrentTask.andThen
+                                    (\handle ->
+                                        Upload.makeFolders into planned.folders
+                                            |> ConcurrentTask.map (Tuple.pair handle)
+                                            |> ConcurrentTask.onError (\problem -> Service.Upload.finish { upload = handle } |> ConcurrentTask.andThen (\_ -> ConcurrentTask.fail problem))
+                                    )
+
+                        withBatch =
+                            { model
+                                | uploads =
+                                    { u
+                                        | next = batch + 1
+                                        , batches =
+                                            if List.isEmpty planned.files then
+                                                u.batches
+
+                                            else
+                                                Dict.insert batch { target = into, handle = Nothing, made = Dict.empty, queue = planned.files, running = 0 } u.batches
+                                    }
+                            }
+                    in
+                    addItems
+                        (List.map (\f -> item Protocol.Queued f.name (folderName f.parent) f.chosen) planned.files
+                            ++ List.map (\( c, why ) -> item (Protocol.UploadFailed why) (nameOf c.path) (folderName (Upload.Existing folder)) c) planned.refused
+                        )
+                        withBatch
+                        |> releaseFiles (List.map Tuple.first planned.refused ++ planned.skipped |> List.map .id)
+                        |> andThen
+                            (if List.isEmpty planned.files then
+                                \m -> ( m, Cmd.none )
+
+                             else
+                                attempt (UploadReady batch) ready
+                            )
+                        |> andThen reportUploads
+
+
+addItems : List Protocol.UploadItem -> Model -> Model
+addItems items model =
+    let
+        u =
+            model.uploads
+    in
+    { model
+        | uploads =
+            { u
+                | items = List.foldl (\i acc -> Dict.insert i.id i acc) u.items items
+                , order = u.order ++ List.map .id items
+            }
+    }
+
+
+{-| A batch's folders are made, and the upload service is ready: its files start.
+-}
+uploadReady : Int -> ConcurrentTask.Response Upload.Problem ( String, Dict String String ) -> Model -> ( Model, Cmd Msg )
+uploadReady batch response model =
+    let
+        u =
+            model.uploads
+    in
+    case ( Dict.get batch u.batches, response ) of
+        ( Just b, ConcurrentTask.Success ( handle, made ) ) ->
+            pump { model | uploads = { u | batches = Dict.insert batch { b | handle = Just handle, made = made } u.batches } }
+
+        ( Just b, ConcurrentTask.Error problem ) ->
+            failBatch batch b (Upload.problemText problem) model
+
+        ( Just b, ConcurrentTask.UnexpectedError error ) ->
+            failBatch batch b (unexpected error) model
+
+        ( Nothing, _ ) ->
+            -- Signed out meanwhile.
+            ( model, Cmd.none )
+
+
+failBatch : Int -> Batch -> String -> Model -> ( Model, Cmd Msg )
+failBatch batch b why model =
+    let
+        u =
+            model.uploads
+
+        ids =
+            List.map (.chosen >> .id) b.queue
+    in
+    ( { model
+        | uploads =
+            { u
+                | batches = Dict.remove batch u.batches
+                , items = List.foldl (\id -> Dict.update id (Maybe.map (\i -> { i | state = Protocol.UploadFailed why }))) u.items ids
+            }
+      }
+    , Cmd.none
+    )
+        |> andThen (releaseFiles ids)
+        |> andThen reportUploads
+
+
+{-| Starts files waiting, oldest batch first, while fewer than `filesAtOnce` are being stored.
+-}
+pump : Model -> ( Model, Cmd Msg )
+pump model =
+    let
+        u =
+            model.uploads
+
+        running =
+            Dict.values u.batches |> List.map .running |> List.sum
+
+        next =
+            Dict.toList u.batches
+                |> List.filter (\( _, b ) -> b.handle /= Nothing && not (List.isEmpty b.queue))
+                |> List.head
+    in
+    case ( running < filesAtOnce, next ) of
+        ( True, Just ( batch, b ) ) ->
+            case ( b.queue, b.handle ) of
+                ( file :: rest, Just handle ) ->
+                    attempt (FileUploaded batch file.chosen.id)
+                        (Upload.storeFile b.target handle b.made file)
+                        { model
+                            | uploads =
+                                { u
+                                    | batches = Dict.insert batch { b | queue = rest, running = b.running + 1 } u.batches
+                                    , items = Dict.update file.chosen.id (Maybe.map (\i -> { i | state = Protocol.Sending })) u.items
+                                }
+                        }
+                        |> andThen pump
+
+                _ ->
+                    reportUploads model
+
+        _ ->
+            reportUploads model
+
+
+{-| A file stored and written, or why not. Written, the drive is synced to show it.
+-}
+fileUploaded : Int -> String -> ConcurrentTask.Response Upload.Problem String -> Model -> ( Model, Cmd Msg )
+fileUploaded batch file response model =
+    let
+        u =
+            model.uploads
+
+        state =
+            case response of
+                ConcurrentTask.Success _ ->
+                    Protocol.Uploaded
+
+                ConcurrentTask.Error (Upload.NotStored Service.Upload.Cancelled) ->
+                    Protocol.UploadCancelled
+
+                ConcurrentTask.Error problem ->
+                    Protocol.UploadFailed (Upload.problemText problem)
+
+                ConcurrentTask.UnexpectedError error ->
+                    Protocol.UploadFailed (unexpected error)
+
+        items =
+            Dict.update file
+                (Maybe.map
+                    (\i ->
+                        { i
+                            | state = state
+                            , done =
+                                if state == Protocol.Uploaded then
+                                    i.size
+
+                                else
+                                    i.done
+                        }
+                    )
+                )
+                u.items
+    in
+    case Dict.get batch u.batches of
+        Just b ->
+            let
+                after =
+                    { b | running = b.running - 1 }
+
+                finished =
+                    List.isEmpty after.queue && after.running <= 0
+            in
+            ( { model
+                | uploads =
+                    { u
+                        | items = items
+                        , batches =
+                            if finished then
+                                Dict.remove batch u.batches
+
+                            else
+                                Dict.insert batch after u.batches
+                    }
+              }
+            , Cmd.none
+            )
+                |> andThen (releaseFiles [ file ])
+                |> andThen
+                    (case ( finished, b.handle ) of
+                        ( True, Just handle ) ->
+                            attempt Done (Service.Upload.finish { upload = handle })
+
+                        _ ->
+                            \m -> ( m, Cmd.none )
+                    )
+                |> andThen
+                    (if state == Protocol.Uploaded then
+                        askSync True
+
+                     else
+                        \m -> ( m, Cmd.none )
+                    )
+                |> andThen pump
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+{-| Stops a file: one waiting is taken off its batch; one being stored, stopped (its batch hears
+when it has).
+-}
+cancelUpload : String -> Model -> ( Model, Cmd Msg )
+cancelUpload id model =
+    let
+        u =
+            model.uploads
+    in
+    case Dict.get id u.items |> Maybe.map .state of
+        Just Protocol.Queued ->
+            ( { model
+                | uploads =
+                    { u
+                        | items = Dict.update id (Maybe.map (\i -> { i | state = Protocol.UploadCancelled })) u.items
+                        , batches = Dict.map (\_ b -> { b | queue = List.filter (\f -> f.chosen.id /= id) b.queue }) u.batches
+                    }
+              }
+            , Cmd.none
+            )
+                |> andThen (releaseFiles [ id ])
+                |> andThen reportUploads
+
+        Just Protocol.Sending ->
+            attempt Done (Service.Upload.cancel { file = id }) model
+
+        _ ->
+            ( model, Cmd.none )
+
+
+{-| The upload service lets go of files done with.
+-}
+releaseFiles : List String -> Model -> ( Model, Cmd Msg )
+releaseFiles ids model =
+    if List.isEmpty ids then
+        ( model, Cmd.none )
+
+    else
+        attempt Done (Service.Upload.release { files = ids }) model
+
+
+reportUploads : Model -> ( Model, Cmd Msg )
+reportUploads model =
+    ( model, reply (Protocol.Uploads (List.filterMap (\id -> Dict.get id model.uploads.items) model.uploads.order)) )
+
+
+
 -- THE DRIVE
 
 
@@ -1044,13 +1501,13 @@ signedIn account returnTo model =
     (case model.drive of
         Just drive ->
             if drive.did == account.did then
-                ( { model | account = Just account.did, readsSpaces = account.readsSpaces }, replied )
+                ( { model | account = Just account.did, readsSpaces = account.readsSpaces, canUpload = account.canUpload }, replied )
 
             else
-                load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces } |> andAlso replied
+                load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces, canUpload = account.canUpload } |> andAlso replied
 
         Nothing ->
-            load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces } |> andAlso replied
+            load account.did { model | account = Just account.did, readsSpaces = account.readsSpaces, canUpload = account.canUpload } |> andAlso replied
     )
         |> andThen (attempt (ProfileLoaded account.did) (profileOf account.did))
 
@@ -2094,7 +2551,7 @@ withHandle =
                                     Nothing
                             )
                         |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed Nothing)
-                        |> ConcurrentTask.map (\handle -> Just { did = did, handle = handle, readsSpaces = readsSpaces scope })
+                        |> ConcurrentTask.map (\handle -> Just { did = did, handle = handle, readsSpaces = readsSpaces scope, canUpload = Upload.grantsUpload scope })
         )
 
 

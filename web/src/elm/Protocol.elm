@@ -1,12 +1,12 @@
 module Protocol exposing
-    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Profile, Pending, Unlocking(..), SyncState, Progress, OfflineState
+    ( ToWorker(..), FromWorker(..), ShareView, Source(..), Account, Profile, Pending, Unlocking(..), SyncState, Progress, OfflineState, UploadItem, UploadState(..)
     , encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
     )
 
 {-| What the page and the worker say to each other. Both Elm programs import this module, so the
 two sides can't disagree about it.
 
-@docs ToWorker, FromWorker, ShareView, Source, Account, Profile, Pending, Unlocking, SyncState, Progress, OfflineState
+@docs ToWorker, FromWorker, ShareView, Source, Account, Profile, Pending, Unlocking, SyncState, Progress, OfflineState, UploadItem, UploadState
 @docs encodeToWorker, toWorkerDecoder, encodeFromWorker, fromWorkerDecoder
 
 -}
@@ -32,6 +32,8 @@ type ToWorker
     | KeepOffline { id : String, on : Bool }
     | Search { request : Int, query : String, limit : Int }
     | ShowSpaces { on : Bool }
+    | CancelUpload { id : String }
+    | ClearUploads
 
 
 type FromWorker
@@ -52,6 +54,29 @@ type FromWorker
     | Offline OfflineState
     | Found { request : Int, ids : List String, indexed : Bool }
     | SpacesShown { on : Bool }
+    | Uploads (List UploadItem)
+
+
+{-| A file being uploaded (or that was), in the tab it was chosen in: its ID, its name in the
+drive (or as chosen), the folder it goes to (its name), its size, how much of it is stored, and
+where it's got.
+-}
+type alias UploadItem =
+    { id : String
+    , name : String
+    , folder : String
+    , size : Int
+    , done : Int
+    , state : UploadState
+    }
+
+
+type UploadState
+    = Queued
+    | Sending
+    | Uploaded
+    | UploadFailed String
+    | UploadCancelled
 
 
 {-| How far reading the drive is, the first time (a whole repo, which for a large drive takes a
@@ -120,13 +145,15 @@ type Source
     | FromHome
 
 
-{-| The signed-in account (its handle if it's verified), and whether its session may read every
-space it's in, as the Spaces folder needs (asked for only when that's switched on).
+{-| The signed-in account (its handle if it's verified), whether its session may read every
+space it's in, as the Spaces folder needs (asked for only when that's switched on), and whether
+it may upload (sessions from before uploading was asked for can't: `Drive.Upload.grantsUpload`).
 -}
 type alias Account =
     { did : String
     , handle : Maybe String
     , readsSpaces : Bool
+    , canUpload : Bool
     }
 
 
@@ -227,6 +254,12 @@ encodeToWorker toWorker =
         ShowSpaces { on } ->
             Encode.object [ ( "type", Encode.string "showSpaces" ), ( "on", Encode.bool on ) ]
 
+        CancelUpload { id } ->
+            Encode.object [ ( "type", Encode.string "cancelUpload" ), ( "id", Encode.string id ) ]
+
+        ClearUploads ->
+            Encode.object [ ( "type", Encode.string "clearUploads" ) ]
+
 
 toWorkerDecoder : Decoder ToWorker
 toWorkerDecoder =
@@ -310,6 +343,12 @@ toWorkerDecoder =
                     "showSpaces" ->
                         Decode.map (\on -> ShowSpaces { on = on }) (Decode.field "on" Decode.bool)
 
+                    "cancelUpload" ->
+                        Decode.map (\id -> CancelUpload { id = id }) (Decode.field "id" Decode.string)
+
+                    "clearUploads" ->
+                        Decode.succeed ClearUploads
+
                     _ ->
                         Decode.fail ("unknown message " ++ t)
             )
@@ -360,6 +399,7 @@ encodeFromWorker fromWorker =
                 , ( "did", Encode.string account.did )
                 , ( "handle", Codec.encodeNullable Encode.string account.handle )
                 , ( "readsSpaces", Encode.bool account.readsSpaces )
+                , ( "canUpload", Encode.bool account.canUpload )
                 , ( "returnTo", Codec.encodeNullable Encode.string returnTo )
                 ]
 
@@ -429,6 +469,9 @@ encodeFromWorker fromWorker =
         SpacesShown { on } ->
             Encode.object [ ( "type", Encode.string "spacesShown" ), ( "on", Encode.bool on ) ]
 
+        Uploads items ->
+            Encode.object [ ( "type", Encode.string "uploads" ), ( "items", Encode.list encodeUploadItem items ) ]
+
         PendingShares shares ->
             Encode.object
                 [ ( "type", Encode.string "pendingShares" )
@@ -482,10 +525,11 @@ fromWorkerDecoder =
 
                     "signedIn" ->
                         Decode.map2 (\account returnTo -> SignedIn { account = account, returnTo = returnTo })
-                            (Decode.map3 Account
+                            (Decode.map4 Account
                                 (Decode.field "did" Decode.string)
                                 (Codec.optionalField "handle" Decode.string)
                                 (Decode.field "readsSpaces" Decode.bool)
+                                (Decode.field "canUpload" Decode.bool)
                             )
                             (Codec.optionalField "returnTo" Decode.string)
 
@@ -549,6 +593,9 @@ fromWorkerDecoder =
                     "spacesShown" ->
                         Decode.map (\on -> SpacesShown { on = on }) (Decode.field "on" Decode.bool)
 
+                    "uploads" ->
+                        Decode.map Uploads (Decode.field "items" (Decode.list uploadItemDecoder))
+
                     "pendingShares" ->
                         Decode.field "shares"
                             (Decode.list
@@ -566,6 +613,76 @@ fromWorkerDecoder =
 
                     _ ->
                         Decode.fail ("unknown message " ++ t)
+            )
+
+
+encodeUploadItem : UploadItem -> Encode.Value
+encodeUploadItem item =
+    Encode.object
+        [ ( "id", Encode.string item.id )
+        , ( "name", Encode.string item.name )
+        , ( "folder", Encode.string item.folder )
+        , ( "size", Encode.int item.size )
+        , ( "done", Encode.int item.done )
+        , ( "state"
+          , Encode.string
+                (case item.state of
+                    Queued ->
+                        "queued"
+
+                    Sending ->
+                        "sending"
+
+                    Uploaded ->
+                        "uploaded"
+
+                    UploadFailed _ ->
+                        "failed"
+
+                    UploadCancelled ->
+                        "cancelled"
+                )
+          )
+        , ( "problem"
+          , case item.state of
+                UploadFailed why ->
+                    Encode.string why
+
+                _ ->
+                    Encode.null
+          )
+        ]
+
+
+uploadItemDecoder : Decoder UploadItem
+uploadItemDecoder =
+    Decode.succeed UploadItem
+        |> Codec.andMap (Decode.field "id" Decode.string)
+        |> Codec.andMap (Decode.field "name" Decode.string)
+        |> Codec.andMap (Decode.field "folder" Decode.string)
+        |> Codec.andMap (Decode.field "size" Decode.int)
+        |> Codec.andMap (Decode.field "done" Decode.int)
+        |> Codec.andMap
+            (Decode.map2
+                (\state problem ->
+                    case state of
+                        "queued" ->
+                            Queued
+
+                        "sending" ->
+                            Sending
+
+                        "uploaded" ->
+                            Uploaded
+
+                        "cancelled" ->
+                            UploadCancelled
+
+                        _ ->
+                            UploadFailed (Maybe.withDefault "It wasn't uploaded." problem)
+                )
+                (Decode.field "state" Decode.string)
+                (Codec.optionalField "problem" Decode.string)
             )
 
 

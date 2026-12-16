@@ -1,0 +1,104 @@
+{
+  "service": "upload",
+  "description": "Storing files' contents in a drive (`Drive.store` in the Swift client): the files the person chose (held here, by ID: Elm never sees their bytes), cut where FastCDC says, hashed, encrypted on an encrypted drive, and uploaded as blobs, a few chunks at a time, skipping those the drive already has. Writing the records that name them is Elm's (`Drive.Upload`).",
+  "definitions": {
+    "Encryption": {
+      "description": "An encrypted drive's chunks: the keyring the crypto service holds, and which of its keys names and encrypts them (the keyring's first).",
+      "properties": {
+        "keyring": { "type": "string" },
+        "keyID": { "type": "string" }
+      }
+    },
+    "PrepareError": { "enum": ["unknownKey"] },
+    "StoredChunk": {
+      "description": "One chunk as stored: its blob (CID, size as stored, type) and, if it's encrypted, its ID (base64), which decrypts it.",
+      "properties": {
+        "cid": { "type": "string" },
+        "size": { "type": "int" },
+        "mimeType": { "type": "string" }
+      },
+      "optionalProperties": {
+        "id": { "type": "string" }
+      }
+    },
+    "Stored": {
+      "description": "A file's contents, stored: its chunks in order, its size and SHA-256 (hex), the chunks not uploaded because the drive has them (`reused`, CIDs) and those uploaded.",
+      "properties": {
+        "chunks": { "elements": { "ref": "StoredChunk" } },
+        "size": { "type": "int" },
+        "sha256": { "type": "string" },
+        "reused": { "elements": { "type": "string" } },
+        "uploaded": { "elements": { "type": "string" } }
+      }
+    },
+    "Error": {
+      "description": "Why a file wasn't stored. `gone`: it can't be read any more (deleted or changed since it was chosen, or the page was reloaded); `cancelled`: the person stopped it; `refused`: the PDS said no (`error` names why: `RateLimitExceeded`, say).",
+      "discriminator": "kind",
+      "mapping": {
+        "gone": {},
+        "cancelled": {},
+        "network": { "properties": { "message": { "type": "string" } } },
+        "refused": {
+          "properties": { "message": { "type": "string" } },
+          "optionalProperties": { "error": { "type": "string" }, "status": { "type": "int" } }
+        },
+        "failed": { "properties": { "message": { "type": "string" } } }
+      }
+    }
+  },
+  "functions": {
+    "prepare": {
+      "description": "Gets ready to store files in one space: the CIDs of the chunks its records already refer to (`known`: not uploaded again), and how its chunks are encrypted, if they are. Returns a handle for `store`.",
+      "args": {
+        "properties": {
+          "known": { "elements": { "type": "string" } }
+        },
+        "optionalProperties": {
+          "encryption": { "ref": "Encryption" }
+        }
+      },
+      "returns": { "properties": { "upload": { "type": "string" } } },
+      "errors": { "ref": "PrepareError" }
+    },
+    "store": {
+      "description": "Stores a file chosen earlier (its ID) as `prepare` said, reading it once from start to end, `parallel` chunks at a time. `forget`: chunks not to take as known this time (the PDS no longer had them). Says how far it's got on the side (`uploading` events, bytes).",
+      "args": {
+        "properties": {
+          "upload": { "type": "string" },
+          "file": { "type": "string" }
+        },
+        "optionalProperties": {
+          "forget": { "elements": { "type": "string" } }
+        }
+      },
+      "returns": { "ref": "Stored" },
+      "errors": { "ref": "Error" }
+    },
+    "cancel": {
+      "description": "Stops storing a file, if it's being stored: what's uploaded stays (the PDS drops blobs no record refers to).",
+      "args": { "properties": { "file": { "type": "string" } } },
+      "returns": { "type": "unit" }
+    },
+    "release": {
+      "description": "Lets go of files chosen earlier: they're done with.",
+      "args": { "properties": { "files": { "elements": { "type": "string" } } } },
+      "returns": { "type": "unit" }
+    },
+    "finish": {
+      "description": "Drops a `prepare` handle.",
+      "args": { "properties": { "upload": { "type": "string" } } },
+      "returns": { "type": "unit" }
+    },
+    "stamp": {
+      "description": "What writing records needs from the browser: `count` new TIDs (record keys, each later than the last), the time now (RFC 3339, as records hold it), and this browser's name as a device (`version.device`).",
+      "args": { "properties": { "count": { "type": "int" } } },
+      "returns": {
+        "properties": {
+          "tids": { "elements": { "type": "string" } },
+          "now": { "type": "string" },
+          "device": { "type": "string" }
+        }
+      }
+    }
+  }
+}

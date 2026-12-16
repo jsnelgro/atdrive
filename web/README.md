@@ -57,8 +57,24 @@ IndexedDB, per account) and asks to be approved: it writes its device record, sh
 code, and checks every 5 seconds until a device of the drive wraps the keyring for it; then the
 person compares the approval code before it takes the keys. Or the recovery key enrolls it, as
 `atdrive encryption unlock` does. Which keyrings it takes is `Drive/Keys.elm` (`KeyTrust` in the
-Swift client). Writing device records is the one write the app asks for in its OAuth scope.
-Signing out forgets the device: signing in again means approving the browser again.
+Swift client). Signing out forgets the device: signing in again means approving the browser again.
+
+**Uploading** (#106, `Drive/Upload.elm`, `src/ts/services/upload.ts`): **Upload** on a folder of
+your own (your drive, or a share you own; not a share someone else owns, nor the Spaces folder),
+or files and folders dropped on it, adds them as the Swift client's `put` does. The worker cuts
+each file with FastCDC (`src/ts/util/fastcdc.ts`, the same cuts as `Chunker`), hashes it,
+encrypts its chunks on an encrypted drive, uploads the chunks the drive doesn't have already, and
+writes the node and its first version in one transaction, sealed on an encrypted drive. Nothing is
+replaced: a name that's taken gets a number (`notes (2).txt`), and a folder dropped where one of
+the same name is goes into it. Clutter (`.DS_Store`, swap files) isn't taken from a folder. Two
+files at a time; the panel at the bottom right shows each, and can cancel one. It's online only,
+and the tab has to stay open until it's done (it asks before closing).
+
+**The OAuth scope** (`src/ts/oauthMetadata.ts`) asks to read ATDrive's spaces and to write only
+in your own: this browser's device record, and *creating* `node`, `version` and `chunks` records
+and uploading blobs (`writeScope`). Nothing already in the drive can be changed or deleted from
+the web. A session from before uploading came asks you to sign in again to upload
+(`Drive.Upload.grantsUpload` reads the scope granted).
 
 **Offline,** the drive opens from a database in this browser (SQLite in OPFS, `src/ts/store/`),
 kept up to date from each space's change feed (`Drive/Sync.elm`) every minute while the tab is

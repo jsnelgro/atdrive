@@ -102,17 +102,19 @@ function expiry(token: string): number {
   return Date.now() + 10 * 60 * 1000
 }
 
-/** A request to the signed-in account's own PDS, authenticated with its OAuth session. */
-export async function ownCall(method: string, { params, body }: Call = {}): Promise<Response> {
+/** A request to the signed-in account's own PDS, authenticated with its OAuth session. A body
+ * of bytes is sent as it is (with the `content-type` in `headers`); any other, as JSON. */
+export async function ownCall(method: string, { params, body, headers }: Call = {}): Promise<Response> {
   const url = new URL(`/xrpc/${method}`, 'http://pds')
   for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v)
   let response: Response
   try {
     const s = await signedIn()
+    const raw = body instanceof Uint8Array
     response = await s.fetchHandler(url.pathname + url.search, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: body === undefined ? {} : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { ...(body === undefined || raw ? {} : { 'content-type': 'application/json' }), ...headers },
+      body: body === undefined ? undefined : raw ? (body.slice().buffer as ArrayBuffer) : JSON.stringify(body),
     })
   } catch (e) {
     // Offline (or the PDS unreachable), here or refreshing the session: the network's doing,
@@ -293,6 +295,7 @@ export const spaceHandlers: Pick<
   | 'space:listSpaces'
   | 'space:typeTitle'
   | 'space:disconnect'
+  | 'space:applyWrites'
 > = {
   'space:connect': async ({ space, pds, delegated }) => {
     try {
@@ -494,5 +497,32 @@ export const spaceHandlers: Pick<
 
   'space:disconnect': ({ session: id }) => {
     sessions.delete(id)
+  },
+
+  // Writes to one of the signed-in account's own spaces, in its own repo there, as one
+  // transaction (`applySpaceWrites` in the Swift client): all of them, or none.
+  'space:applyWrites': async ({ space, writes }) => {
+    try {
+      const { did } = await signedIn()
+      if (common(space).authority !== did) throw new Error("only your own spaces are written from here")
+      const response = await ownCall('com.atproto.space.applyWrites', {
+        body: {
+          space: wire(space),
+          repo: did,
+          validate: false,
+          writes: writes.map((w) => ({
+            $type: `com.atproto.space.applyWrites#${w.action}`,
+            collection: w.collection,
+            rkey: w.rkey,
+            ...(w.action === 'delete' ? {} : { value: w.value }),
+          })),
+        },
+      })
+      const { results } = (await response.json()) as { results?: { cid?: string }[] }
+      if (!results || results.length !== writes.length) throw new Error('com.atproto.space.applyWrites answered something unexpected')
+      return { cids: results.map((r) => r.cid ?? null) }
+    } catch (e) {
+      return { error: spaceError(e) }
+    }
   },
 }

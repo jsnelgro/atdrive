@@ -29,7 +29,7 @@ import Location
 import MarkdownView
 import Mime
 import Process
-import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, Profile, Progress, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..))
+import Protocol exposing (Account, FromWorker(..), OfflineState, Pending, Profile, Progress, ShareView, Source(..), SyncState, ToWorker(..), Unlocking(..), UploadItem, UploadState(..))
 import Release
 import Set exposing (Set)
 import Task
@@ -67,6 +67,11 @@ port windowFocused : (Decode.Value -> msg) -> Sub msg
 {-| Keeps whether the drive is shown in columns, in this browser (src/ts/main.ts).
 -}
 port rememberColumns : Bool -> Cmd msg
+
+
+{-| Whether files are being uploaded from this tab: closing it then asks first (src/ts/main.ts).
+-}
+port uploading : Bool -> Cmd msg
 
 
 
@@ -113,6 +118,9 @@ type alias Model =
     , panel : Maybe Panel
     , profile : Maybe Profile
     , spacesShown : Bool
+    , uploads : List UploadItem
+    , uploadMenu : Bool
+    , dropping : Bool
     }
 
 
@@ -370,6 +378,11 @@ type Msg
     | VisibilityChanged Browser.Events.Visibility
     | Poll
     | KeepOffline String Bool
+    | UploadMenu Bool
+    | SignInToUpload
+    | Dropping Bool
+    | CancelUpload String
+    | ClearUploads
 
 
 main : Program Flags Model Msg
@@ -452,6 +465,9 @@ init flags url key =
         , panel = Nothing
         , profile = Nothing
         , spacesShown = False
+        , uploads = []
+        , uploadMenu = False
+        , dropping = False
         }
         |> Tuple.mapSecond
             (\cmd ->
@@ -1227,6 +1243,34 @@ update msg model =
         KeepOffline id on ->
             ( model, send (Protocol.KeepOffline { id = id, on = on }) )
 
+        UploadMenu shown ->
+            ( { model | uploadMenu = shown }
+            , if shown then
+                Cmd.none
+
+              else
+                Browser.Dom.focus "upload-button" |> Task.attempt (\_ -> NoOp)
+            )
+
+        SignInToUpload ->
+            case model.account of
+                In account ->
+                    -- A session from before uploading was asked for: signing in again asks for it
+                    -- (and keeps the Spaces folder's access, if it had it).
+                    ( { model | uploadMenu = False }, send (SignIn { input = account.did, returnTo = fromPath model.url, spaces = account.readsSpaces }) )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        Dropping on ->
+            ( { model | dropping = on }, Cmd.none )
+
+        CancelUpload id ->
+            ( model, send (Protocol.CancelUpload { id = id }) )
+
+        ClearUploads ->
+            ( { model | uploads = List.filter isUploading model.uploads }, send Protocol.ClearUploads )
+
         GotText file result ->
             mapViewer
                 (\v ->
@@ -1405,6 +1449,15 @@ fromTheWorker fromWorkerMessage model =
 
         ( SpacesShown { on }, _ ) ->
             ( { model | spacesShown = on }, Cmd.none )
+
+        ( Uploads items, _ ) ->
+            ( { model | uploads = items }
+            , if List.any isUploading items /= List.any isUploading model.uploads then
+                uploading (List.any isUploading items)
+
+              else
+                Cmd.none
+            )
 
         ( GotProfile profile, _ ) ->
             case model.account of
@@ -2247,6 +2300,7 @@ view model =
             , div [ class "body" ]
                 [ Release.banner ReleaseMsg model.release
                 , main_ [] [ page model ]
+                , uploadsPanel model
                 , footer [ class "foot" ]
                     (Release.footerText ReleaseMsg model.release
                         ++ [ text
@@ -2676,11 +2730,13 @@ viewShare model viewer =
             viewer.selected |> Maybe.andThen (\id -> Tree.get id share.tree)
     in
     section
-        [ class "share"
-        , -- On a narrow screen, a file open is shown in place of the list (the style sheet):
-          -- under it, it would be out of sight.
-          Attr.classList [ ( "showing-file", selected /= Nothing && not share.isFile ) ]
-        ]
+        ([ class "share"
+         , -- On a narrow screen, a file open is shown in place of the list (the style sheet):
+           -- under it, it would be out of sight.
+           Attr.classList [ ( "showing-file", selected /= Nothing && not share.isFile ) ]
+         ]
+            ++ dropTarget model viewer
+        )
         [ div [ class "share-head" ]
             [ if share.isFile then
                 text ""
@@ -2692,6 +2748,7 @@ viewShare model viewer =
 
               else
                 driveInfo model viewer
+            , uploadControl model viewer
             ]
         , if share.isFile then
             text ""
@@ -2770,7 +2827,297 @@ viewShare model viewer =
 
             Nothing ->
                 text ""
+        , dropOverlay model viewer
         ]
+
+
+
+-- UPLOADING
+
+
+{-| Where files chosen or dropped here go: the folder shown (its ID; `""`, the top of the drive),
+if it's one files can be added to (`Drive.Upload.target` decides for good, in the worker): a
+folder of your own drive, or of a share of yours, but not someone else's share or the Spaces
+folder.
+-}
+uploadTarget : Model -> Viewer -> Maybe String
+uploadTarget model viewer =
+    let
+        share =
+            viewer.share
+
+        mine mount =
+            case model.account of
+                In account ->
+                    Dict.get mount share.owners == Just account.did
+
+                _ ->
+                    False
+    in
+    if viewer.source /= FromHome || share.isFile then
+        Nothing
+
+    else
+        case viewer.folder of
+            Nothing ->
+                Just ""
+
+            Just id ->
+                if Spaces.contains id || Dict.member id share.held then
+                    Nothing
+
+                else
+                    case ( Tree.get id share.tree |> Maybe.map .kind, String.split "/" id ) of
+                        ( Just Folder, [ _ ] ) ->
+                            Just id
+
+                        ( Just Folder, mount :: _ ) ->
+                            if mine mount then
+                                Just id
+
+                            else
+                                Nothing
+
+                        ( Just Mount, [ mount ] ) ->
+                            if mine mount then
+                                Just id
+
+                            else
+                                Nothing
+
+                        _ ->
+                            Nothing
+
+
+{-| The folder files go to, in words.
+-}
+uploadFolderName : Viewer -> String -> String
+uploadFolderName viewer folder =
+    Tree.get folder viewer.share.tree |> Maybe.map .name |> Maybe.withDefault viewer.share.name
+
+
+{-| Upload, at the top right of a folder of yours: files or a folder, chosen in the browser's
+own dialog (src/ts/main.ts takes them from the input, by its `data-upload-to`). A session from
+before uploading was asked for is offered a new sign-in instead.
+-}
+uploadControl : Model -> Viewer -> Html Msg
+uploadControl model viewer =
+    case ( model.account, uploadTarget model viewer ) of
+        ( In account, Just folder ) ->
+            let
+                picker label_ attributes =
+                    label [ class "item", Attr.attribute "role" "menuitem" ]
+                        [ text label_
+                        , input
+                            ([ Attr.type_ "file"
+                             , class "visually-hidden"
+                             , Attr.attribute "data-upload-to" folder
+                             , Html.Events.on "change" (Decode.succeed (UploadMenu False))
+                             ]
+                                ++ attributes
+                            )
+                            []
+                        ]
+            in
+            div [ class "upload" ]
+                [ button
+                    [ Attr.id "upload-button"
+                    , class "primary"
+                    , onClick (UploadMenu (not model.uploadMenu))
+                    , Attr.attribute "aria-haspopup" "menu"
+                    , Attr.attribute "aria-expanded" (boolText model.uploadMenu)
+                    ]
+                    [ text "Upload" ]
+                , if model.uploadMenu then
+                    div []
+                        [ div [ class "menu-backdrop", onClick (UploadMenu False) ] []
+                        , if account.canUpload then
+                            div [ class "upload-menu", Attr.attribute "role" "menu", Attr.attribute "aria-label" ("Upload to " ++ uploadFolderName viewer folder) ]
+                                [ picker "Files…" [ Attr.multiple True ]
+                                , picker "A folder…" [ Attr.attribute "webkitdirectory" "" ]
+                                , p [ class "muted hint" ] [ text "Or drop them here." ]
+                                ]
+
+                          else
+                            div [ class "upload-menu", Attr.attribute "role" "dialog", Attr.attribute "aria-label" "Upload" ]
+                                [ p [] [ text "Uploading needs you to sign in again: this browser signed in before it could upload." ]
+                                , button [ class "primary", onClick SignInToUpload ] [ text "Sign in again" ]
+                                ]
+                        ]
+
+                  else
+                    text ""
+                ]
+
+        _ ->
+            text ""
+
+
+{-| Taking files dragged onto a folder of yours: while they're over the page, it says where
+they'll go. Only files: a link or text dragged about is left alone.
+-}
+dropTarget : Model -> Viewer -> List (Html.Attribute Msg)
+dropTarget model viewer =
+    case ( model.account, uploadTarget model viewer ) of
+        ( In account, Just _ ) ->
+            if account.canUpload then
+                [ Html.Events.preventDefaultOn "dragenter" (draggingFiles (Dropping True))
+                , Html.Events.preventDefaultOn "dragover" (draggingFiles NoOp)
+                ]
+
+            else
+                []
+
+        _ ->
+            []
+
+
+draggingFiles : msg -> Decode.Decoder ( msg, Bool )
+draggingFiles msg =
+    Decode.at [ "dataTransfer", "types" ] (Decode.list Decode.string)
+        |> Decode.andThen
+            (\types ->
+                if List.member "Files" types then
+                    Decode.succeed ( msg, True )
+
+                else
+                    Decode.fail "not files"
+            )
+
+
+{-| Over the whole page while files are dragged onto it. src/ts/main.ts takes them when they're
+dropped (by its `data-upload-to`: only it can read folders dropped), so here the drop just ends it.
+-}
+dropOverlay : Model -> Viewer -> Html Msg
+dropOverlay model viewer =
+    case ( model.dropping, uploadTarget model viewer ) of
+        ( True, Just folder ) ->
+            div
+                [ class "drop-overlay"
+                , Attr.attribute "data-upload-to" folder
+                , Html.Events.on "dragleave" (Decode.succeed (Dropping False))
+                , Html.Events.preventDefaultOn "dragover" (Decode.succeed ( NoOp, True ))
+                , Html.Events.preventDefaultOn "drop" (Decode.succeed ( Dropping False, True ))
+                ]
+                [ div [ class "drop-card" ] [ text ("Drop to upload to " ++ uploadFolderName viewer folder) ] ]
+
+        _ ->
+            text ""
+
+
+isUploading : UploadItem -> Bool
+isUploading item =
+    item.state == Queued || item.state == Sending
+
+
+{-| What's being uploaded from this tab, and what was: at the bottom right, until cleared.
+-}
+uploadsPanel : Model -> Html Msg
+uploadsPanel model =
+    if List.isEmpty model.uploads then
+        text ""
+
+    else
+        let
+            items =
+                model.uploads
+
+            going =
+                List.filter isUploading items
+
+            failed =
+                List.filter
+                    (\i ->
+                        case i.state of
+                            UploadFailed _ ->
+                                True
+
+                            _ ->
+                                False
+                    )
+                    items
+
+            uploaded =
+                List.filter (\i -> i.state == Uploaded) items
+
+            count n one many =
+                String.fromInt n
+                    ++ " "
+                    ++ (if n == 1 then
+                            one
+
+                        else
+                            many
+                       )
+
+            title =
+                if not (List.isEmpty going) then
+                    "Uploading " ++ count (List.length going) "file" "files"
+
+                else if List.isEmpty failed then
+                    count (List.length uploaded) "file uploaded" "files uploaded"
+
+                else
+                    count (List.length uploaded) "uploaded" "uploaded" ++ ", " ++ count (List.length failed) "failed" "failed"
+
+            percent i =
+                if i.size <= 0 then
+                    0
+
+                else
+                    min 100 (i.done * 100 // i.size)
+
+            uploadRow i =
+                li [ class "upload-item" ]
+                    [ div [ class "upload-line" ]
+                        [ span [ class "upload-name", Attr.title i.name ] [ text i.name ]
+                        , case i.state of
+                            Queued ->
+                                span [ class "muted" ] [ text "Waiting" ]
+
+                            Sending ->
+                                span [ class "muted" ] [ text (String.fromInt (percent i) ++ "%") ]
+
+                            Uploaded ->
+                                span [ class "done" ] [ text "Uploaded" ]
+
+                            UploadFailed _ ->
+                                span [ class "problem" ] [ text "Failed" ]
+
+                            UploadCancelled ->
+                                span [ class "muted" ] [ text "Cancelled" ]
+                        , if isUploading i then
+                            button [ class "link cancel", onClick (CancelUpload i.id), Attr.attribute "aria-label" ("Cancel " ++ i.name) ] [ text "Cancel" ]
+
+                          else
+                            text ""
+                        ]
+                    , case i.state of
+                        Sending ->
+                            Html.node "progress" [ Attr.attribute "max" (String.fromInt (max 1 i.size)), Attr.attribute "value" (String.fromInt i.done) ] []
+
+                        UploadFailed why ->
+                            p [ class "muted why" ] [ text why ]
+
+                        _ ->
+                            if i.folder == "" then
+                                text ""
+
+                            else
+                                p [ class "muted where" ] [ text ("To " ++ i.folder) ]
+                    ]
+        in
+        section [ class "uploads", Attr.attribute "aria-label" "Uploads" ]
+            [ div [ class "uploads-head" ]
+                [ h2 [ Attr.attribute "aria-live" "polite" ] [ text title ]
+                , if List.isEmpty going then
+                    button [ class "link", onClick ClearUploads ] [ text "Close" ]
+
+                  else
+                    text ""
+                ]
+            , ul [] (List.map uploadRow items)
+            ]
 
 
 {-| What can be done with a file or folder, in the order the menu has them.

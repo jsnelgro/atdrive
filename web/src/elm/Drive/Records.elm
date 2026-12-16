@@ -1,7 +1,7 @@
 module Drive.Records exposing
     ( Stored, Settings
     , readSettings, readNodes, readValue, find
-    , settingsKey
+    , settingsKey, validName
     )
 
 {-| The one place stored records become a drive's values (`StoredRecords` in the Swift client):
@@ -9,7 +9,7 @@ plain or sealed, read as `Drive.Readable` decides, opened by the crypto service.
 
 @docs Stored, Settings
 @docs readSettings, readNodes, readValue, find
-@docs settingsKey
+@docs settingsKey, validName
 
 -}
 
