@@ -3,11 +3,19 @@
 // its URL is the client ID. On localhost it's a loopback client, which needs nothing published.
 // Shared by the build and the worker, so the two can't disagree.
 
+/** What uploading needs (#106): creating `node`, `version` and `chunks` records in your own drive
+ * spaces, and uploading blobs of the one type file contents are stored as. Creating only: nothing
+ * already in the drive can be changed or deleted from here, so a page whose host changed it could
+ * add to your drive, but not take anything from it or its history. Elm's
+ * `Drive.Upload.grantsUpload` reads a session's scope for it. */
+export const writeScope =
+  'space:app.atdrive.drive?collection=app.atdrive.chunks&collection=app.atdrive.node&collection=app.atdrive.version' +
+  '&action=create blob:application/octet-stream'
+
 /** What the web client asks for: reading ATDrive's drive spaces, anyone's (your drive, and what's
- * shared with you), and your own inbox; and writing one kind of record, in your own drive spaces
- * only (`self`, the default authority): `app.atdrive.device`, this browser's record in an
- * encrypted drive (asking to be approved, or enrolling with the recovery key). It writes nothing
- * else yet (#106).
+ * shared with you), and your own inbox; and writing, in your own drive spaces only (`self`, the
+ * default authority): this browser's `device` record in an encrypted drive (asking to be
+ * approved, or enrolling with the recovery key), and what an upload adds (`writeScope`).
  *
  * Naming the space types makes the PDS look up their published lexicons (docs/LEXICONS.md) for
  * the consent screen, and refuse to sign in if it can't ("Unable to retrieve space
@@ -15,7 +23,7 @@
  * doesn't do yet. */
 export const scope =
   'atproto space:app.atdrive.drive?authority=*&action=read space:app.atdrive.inbox?action=read ' +
-  'space:app.atdrive.drive?collection=app.atdrive.device&action=create&action=update'
+  `space:app.atdrive.drive?collection=app.atdrive.device&action=create&action=update ${writeScope}`
 
 /** Added to `scope` when the Spaces folder is switched on: reading every space the account is in,
  * of any app and anyone's (the Swift client's `OAuthLogin.spacesScope`). The consent screen calls

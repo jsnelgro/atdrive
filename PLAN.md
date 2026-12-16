@@ -949,7 +949,8 @@ drive, as the Mac app and the CLI are, and also the page a public link opens for
 don't have ATDrive.
 
 **The MVP reads:** sign in, browse, search, filter, preview and download, offline included, on
-plain and encrypted drives; and public links, signed out. Changing files comes after (#106).
+plain and encrypted drives; and public links, signed out. Changing files comes after (#106):
+uploading is built (below), the rest isn't.
 
 ### What makes it possible
 
@@ -1068,7 +1069,7 @@ it in Finder and the CLI, read-only.
 
 - **A setting of this browser's,** a switch in the account panel, kept in the local database with
   the drive (so signing out forgets it). Not a record: the web client writes no records but its
-  device's, and the native apps keep theirs in config.toml.
+  device's and what an upload adds, and the native apps keep theirs in config.toml.
 - **Read by the tab that syncs** (`Drive/Spaces.elm`), at most every minute: `listSpaces` on your
   PDS, then each repo as a drive's is kept (`Drive/Sync.elm`: verified, followed by its change
   feed, read again only when its revision moved). Your own repo through your PDS; everyone
@@ -1152,6 +1153,29 @@ client*). So (#105; how to host it: docs/SELF-HOSTING.md):
 - **Installable:** a web app manifest and icons, so it can be added to a home screen (which also
   keeps Safari from clearing its storage).
 
+### Uploading
+
+Built (part of #106): adding new files and folders, on plain and encrypted drives, online only
+(`web/README.md`, *Uploading*).
+
+- **Create only.** The scope adds `create` on `node`, `version` and `chunks` in your own drive
+  spaces, and `blob:application/octet-stream`; no `update` or `delete`. So a page whose host was
+  changed could add to a drive, never take from it or its history; nothing is replaced (a taken
+  name gets a number). Editing, moving, renaming and deleting will need `update` and `delete`,
+  and a consent screen that asks for them.
+- **The same records as `Drive.upload`:** a node naming its first version (`version`,
+  `contentsFrom`), the version (`created`, this browser's name as `device`) holding the chunk
+  list, `chunks` records when the list is too long for one, transactions of at most 200 writes.
+  Sealed with the keyring's newest key; chunks named and encrypted with its first, and cut with
+  its chunker seed, so the native clients deduplicate the same files the same way.
+- **Chunks the drive has already** (any record of the space refers to them, history included) are
+  referred to, not sent again. One taken as there that the PDS has since dropped is uploaded, and
+  the write tried, once more.
+- **Not yet:** resuming an upload after the tab closes (the outbox table is still unused);
+  uploading while offline; replacing a file of the same name (a new version), which needs
+  `update`. The reference PDS limits `uploadBlob` to 1,000 a day per account, about 1 GB of
+  1 MiB chunks: the Swift client has the same limit.
+
 ### Issues, in order
 
 1. #98 project setup, codegen, shared vectors
@@ -1162,7 +1186,7 @@ client*). So (#105; how to host it: docs/SELF-HOSTING.md):
 6. #103 offline: database, change-feed sync, chunk cache
 7. #104 search, filters, previews (built)
 8. #105 hosting, self-hosting, updates on consent
-9. #106 changing files (after the MVP)
+9. #106 changing files (after the MVP): uploading built
 
 ### Not doing
 

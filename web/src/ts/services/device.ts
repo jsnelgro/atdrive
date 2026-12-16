@@ -6,6 +6,7 @@ import type { DeviceIdentity, DeviceTrust, Handlers } from '../../../generated/t
 import { concat, fromBase64, toBase64, utf8 } from '../util/bytes.ts'
 import { approvalCode, requestCode } from '../util/codes.ts'
 import { sealAuth } from '../util/hpke.ts'
+import { tid } from '../util/tid.ts'
 import { aesKey, keyIDOf, keyringInfo, recordAAD, takeRaw } from './crypto.ts'
 import { ownCall, wire } from './space.ts'
 import { XrpcError } from './xrpc.ts'
@@ -46,20 +47,8 @@ async function run<T>(store: string, mode: IDBTransactionMode, f: (s: IDBObjectS
   })
 }
 
-/** A TID (the atproto timestamp ID): microseconds and 10 random bits, in base32-sortable. */
-function tid(): string {
-  const alphabet = '234567abcdefghijklmnopqrstuvwxyz'
-  let n = (BigInt(Date.now()) * 1000n) << 10n | BigInt(crypto.getRandomValues(new Uint16Array(1))[0]! & 0x3ff)
-  let out = ''
-  for (let i = 0; i < 13; i++) {
-    out = alphabet[Number(n & 31n)]! + out
-    n >>= 5n
-  }
-  return out
-}
-
 /** "Chrome on a Mac": what this device is called while it waits to be approved. */
-function deviceName(): string {
+export function deviceName(): string {
   const ua = navigator.userAgent
   const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'A browser'
   const os = /iPhone|iPad/.test(ua) ? 'an iPhone or iPad' : /Mac OS X/.test(ua) ? 'a Mac' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : ''

@@ -12,6 +12,7 @@ import { filesHandlers, servePort } from './services/files.ts'
 import { identityHandlers } from './services/identity.ts'
 import { reportReading, spaceHandlers } from './services/space.ts'
 import { storeHandlers } from './services/store.ts'
+import { type Chosen, choose, reportUploading, uploadHandlers } from './services/upload.ts'
 import { start as startStore } from './store/db.ts'
 
 /** Every service: `tsc` fails here if one is missing or doesn't match its schema. */
@@ -24,6 +25,7 @@ const handlers: Handlers = {
   ...identityHandlers,
   ...spaceHandlers,
   ...storeHandlers,
+  ...uploadHandlers,
 }
 
 type Ports = {
@@ -45,12 +47,22 @@ app.ports.toPage.subscribe((value) => self.postMessage({ type: 'elm', value }))
 
 // What happens on its own, for Worker.elm: this tab now owns the local database (and syncs),
 // another tab's news, a sync asked for, chunks cached, the network back, how far reading a whole
-// repo has got.
+// repo has got, files chosen to upload, and how far storing one has got.
 startStore((event) => app.ports.fromServices.send(event))
 self.addEventListener('online', () => app.ports.fromServices.send({ type: 'online' }))
 reportReading((event) => app.ports.fromServices.send(event))
+reportUploading((event) => app.ports.fromServices.send(event))
 
-self.onmessage = (event: MessageEvent<{ type: string; value?: unknown; port?: MessagePort }>) => {
-  if (event.data.type === 'elm') app.ports.fromPage.send(event.data.value)
-  else if (event.data.type === 'port' && event.data.port) servePort(event.data.port)
+type FromPage =
+  | { type: 'elm'; value: unknown }
+  | { type: 'port'; port: MessagePort }
+  // Files the person chose to upload into a folder of the drive (src/ts/main.ts): held by the
+  // upload service, and only what Elm needs to know of them passed on.
+  | { type: 'upload'; folder: string; files: Chosen[] }
+
+self.onmessage = (event: MessageEvent<FromPage>) => {
+  const message = event.data
+  if (message.type === 'elm') app.ports.fromPage.send(message.value)
+  else if (message.type === 'port') servePort(message.port)
+  else if (message.type === 'upload') app.ports.fromServices.send({ type: 'chosen', folder: message.folder, files: choose(message.files) })
 }

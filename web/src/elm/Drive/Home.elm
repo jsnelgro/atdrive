@@ -1,5 +1,5 @@
 module Drive.Home exposing
-    ( Home, Source, Problem(..), Action(..)
+    ( Home, Source, Writable, Problem(..), Action(..)
     , build, act, source, describe, mountedSpaces
     , homeSpace, ownerOf
     )
@@ -9,14 +9,15 @@ drive (the personal space `at://<did>/space/app.atdrive.drive/default`), with th
 in it (shares yours and other people's) as folders.
 
 A mount's nodes are `<mount>/<rkey>` (`NodeID`). A mount that can't be read is held (its folder
-says why), never taken for empty. Read-only here: the home drive is read through the account's
-own PDS, and if it's encrypted, with the keys wrapped for this browser as one of its devices
-(`Drive.Device`); mounts through it too when they're the account's own, or with a credential
-when they're someone else's (a member's, traded for a delegation token).
+says why), never taken for empty. The home drive is read through the account's own PDS, and if
+it's encrypted, with the keys wrapped for this browser as one of its devices (`Drive.Device`);
+mounts through it too when they're the account's own, or with a credential when they're someone
+else's (a member's, traded for a delegation token). The account's own spaces keep what writing to
+them needs (`writable`, for `Drive.Upload`); someone else's are read-only.
 
 It's built from what's kept here (`Drive.Sync`), so it opens offline: syncing is the worker's.
 
-@docs Home, Source, Problem, Action
+@docs Home, Source, Writable, Problem, Action
 @docs build, act, source, describe, mountedSpaces
 @docs homeSpace, ownerOf
 
@@ -50,6 +51,18 @@ type alias Home =
     , mounts : Dict String Source
     , spaceFiles : Dict String Spaces.File
     , partial : Dict String String
+    , writable : Dict String Writable
+    }
+
+
+{-| A space of the account's own, as read: what writing to it needs (its keys, and so its mode),
+and whether it's a shared file rather than a folder (`settings.file`). By space address: the home
+drive, and the account's own shares mounted in it. Someone else's shares are read-only here, as in
+the Swift client.
+-}
+type alias Writable =
+    { keys : Keys
+    , isFile : Bool
     }
 
 
@@ -118,6 +131,7 @@ build parts =
             , mounts = Dict.empty
             , spaceFiles = Dict.empty
             , partial = Dict.empty
+            , writable = Dict.empty
             }
     in
     (case
@@ -146,6 +160,7 @@ build parts =
                                     , tree = Tree.fromNodes (Dict.values opened.tree.nodes ++ mounts.nodes) opened.tree.unreadable
                                     , held = mounts.held
                                     , mounts = mounts.sources
+                                    , writable = Dict.insert space { keys = opened.keys, isFile = False } mounts.writable
                                 }
                             )
                             (declinedShares opened.keys space kept.records)
@@ -303,14 +318,14 @@ isSealed settingsRecord =
 type alias Mounted =
     { id : String
     , space : String
-    , result : Result String (List Node)
+    , result : Result String Share.Opened
     }
 
 
 {-| Reads every mount in the home tree from what's kept of its space, and joins what they hold
 into it. A mount whose space is held, or not kept yet, is held too.
 -}
-withMounts : Parts -> Tree -> ConcurrentTask x { nodes : List Node, held : Dict String String, sources : Dict String Source }
+withMounts : Parts -> Tree -> ConcurrentTask x { nodes : List Node, held : Dict String String, sources : Dict String Source, writable : Dict String Writable }
 withMounts parts home =
     Dict.values home.nodes
         |> List.filter (\n -> n.kind == Mount)
@@ -331,8 +346,8 @@ withMounts parts home =
                     List.concatMap
                         (\m ->
                             case m.result of
-                                Ok nodes ->
-                                    List.map (inMount m.id) nodes
+                                Ok opened ->
+                                    List.map (inMount m.id) (Dict.values opened.tree.nodes)
 
                                 Err _ ->
                                     []
@@ -354,6 +369,22 @@ withMounts parts home =
                     mounted
                         |> List.map (\m -> ( m.id, { space = m.space, repo = ownerOf m.space } ))
                         |> Dict.fromList
+                , writable =
+                    mounted
+                        |> List.filterMap
+                            (\m ->
+                                case m.result of
+                                    Ok opened ->
+                                        if ownerOf m.space == parts.did then
+                                            Just ( m.space, { keys = opened.keys, isFile = opened.isFile } )
+
+                                        else
+                                            Nothing
+
+                                    Err _ ->
+                                        Nothing
+                            )
+                        |> Dict.fromList
                 }
             )
 
@@ -373,7 +404,7 @@ inMount mount node =
 {-| A mounted space, read from what's kept of it. Never fails: why it can't be read is the
 mount's problem, shown on its folder.
 -}
-readMount : Parts -> Tree.MountInfo -> ConcurrentTask x (Result String (List Node))
+readMount : Parts -> Tree.MountInfo -> ConcurrentTask x (Result String Share.Opened)
 readMount parts info =
     case ( Dict.get info.space parts.held, Dict.get info.space parts.kept ) of
         ( Just why, _ ) ->
@@ -383,7 +414,7 @@ readMount parts info =
             Share.readSpace
                 { space = info.space, keyring = info.keyring, linkKey = info.linkKey, mustBeEncrypted = info.encrypted }
                 kept.records
-                |> ConcurrentTask.map (\opened -> Ok (Dict.values opened.tree.nodes))
+                |> ConcurrentTask.map Ok
                 |> ConcurrentTask.onError (\problem -> ConcurrentTask.succeed (Err (Share.describe problem).detail))
 
         ( Nothing, Nothing ) ->

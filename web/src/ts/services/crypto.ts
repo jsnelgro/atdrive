@@ -2,12 +2,15 @@
 // here, as non-extractable CryptoKeys: Elm holds a keyring's handle and its keys' IDs.
 
 import type { CryptoSealedValue, CryptoUnsealed, Handlers } from '../../../generated/ts/services.ts'
-import { buffer, concat, fromBase64, randomId, toHex, utf8 } from '../util/bytes.ts'
+import { buffer, concat, fromBase64, randomId, toBase64, toHex, utf8 } from '../util/bytes.ts'
 import { parseRecoveryKey, RecoveryKeyError } from '../util/codes.ts'
 import { openAuth } from '../util/hpke.ts'
 import { deviceKey } from './device.ts'
 
-type DriveKey = { id: string; fingerprint: string; sealing: CryptoKey }
+/** A drive key as held here: its ID and fingerprint, and the subkeys this client uses. The
+ * chunker seed is kept as bytes (it only picks where files are cut, and the gear table made from
+ * it is in memory while a file is cut anyway); the rest are non-extractable CryptoKeys. */
+type DriveKey = { id: string; fingerprint: string; sealing: CryptoKey; chunkID: CryptoKey; chunkerSeed: Uint8Array }
 const keyrings = new Map<string, DriveKey[]>()
 /** The raw keys of keyrings opened with the recovery key, kept only to wrap them for this
  * browser when it enrolls (`device:enroll`), then dropped. */
@@ -38,18 +41,24 @@ export async function aesKey(ikm: Uint8Array, info: string, usages: KeyUsage[] =
   return crypto.subtle.deriveKey(hkdfParams(info), base, { name: 'AES-GCM', length: 256 }, false, usages)
 }
 
-/** A drive key from its 32 raw bytes: its ID, fingerprint and record-sealing key. */
+/** A drive key from its 32 raw bytes: its ID, fingerprint, record-sealing key, the HMAC key
+ * that names chunks, and the chunker's seed. */
 export async function driveKey(raw: Uint8Array): Promise<DriveKey> {
   if (raw.length !== 32) throw new Error('a drive key is 32 bytes')
   const base = await crypto.subtle.importKey('raw', buffer(raw), 'HKDF', false, ['deriveBits', 'deriveKey'])
-  const [id, fingerprint, sealing] = await Promise.all([
+  const [id, fingerprint, sealing, chunkID, chunkerSeed] = await Promise.all([
     hkdf(base, 'atdrive key id v1', 64),
     hkdf(base, 'atdrive key fingerprint v1'),
     crypto.subtle.deriveKey(hkdfParams('atdrive record sealing v1'), base, { name: 'AES-GCM', length: 256 }, false, [
+      'encrypt',
       'decrypt',
     ]),
+    crypto.subtle.deriveKey(hkdfParams('atdrive chunk id v1'), base, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, [
+      'sign',
+    ]),
+    hkdf(base, 'atdrive chunker seed v1'),
   ])
-  return { id: toHex(id), fingerprint: toHex(fingerprint), sealing }
+  return { id: toHex(id), fingerprint: toHex(fingerprint), sealing, chunkID, chunkerSeed }
 }
 
 /** A drive key's ID, from its raw bytes. */
@@ -102,6 +111,52 @@ export async function decryptChunk(id: Uint8Array, ciphertext: Uint8Array): Prom
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, buffer(ciphertext)))
 }
 
+/** AES-256-GCM sealing with a fresh nonce: nonce (12 bytes) ‖ ciphertext ‖ tag. */
+export async function seal(key: CryptoKey, plaintext: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
+  const nonce = crypto.getRandomValues(new Uint8Array(12))
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: buffer(aad) }, key, buffer(plaintext))
+  return concat(nonce, new Uint8Array(ciphertext))
+}
+
+/** The key in a keyring this client holds with this ID (the newest, if two have it). */
+function keyIn(handle: string, keyID: string): DriveKey | undefined {
+  return keyrings
+    .get(handle)
+    ?.filter((k) => k.id === keyID)
+    .pop()
+}
+
+/** How an encrypted drive stores file contents, with one of its keys (the keyring's first,
+ * which `Drive.Upload` picks): where files are cut, and each chunk encrypted under its ID. */
+export type ChunkSealing = {
+  keyID: string
+  chunkerSeed: Uint8Array
+  encrypt(plaintext: Uint8Array): Promise<{ id: Uint8Array; ciphertext: Uint8Array }>
+}
+
+/** Chunk encryption with a key of a keyring held here (`encryptChunk` in the Swift client): keyed
+ * convergent encryption. The chunk's ID is HMAC-SHA256 of it under the key's chunk-ID subkey; its
+ * key is derived from the ID, and the nonce is zero, safe because each key encrypts one
+ * plaintext. The same chunk always encrypts to the same bytes, so the PDS stores it once. */
+export function chunkSealing(handle: string, keyID: string): ChunkSealing | undefined {
+  const key = keyIn(handle, keyID)
+  if (!key) return undefined
+  return {
+    keyID,
+    chunkerSeed: key.chunkerSeed,
+    async encrypt(plaintext) {
+      const id = new Uint8Array(await crypto.subtle.sign('HMAC', key.chunkID, buffer(plaintext)))
+      return { id, ciphertext: await encryptChunk(id, plaintext) }
+    },
+  }
+}
+
+/** Encrypts a chunk with its ID: the key is HKDF of the ID, the nonce 12 zero bytes. */
+export async function encryptChunk(id: Uint8Array, plaintext: Uint8Array): Promise<Uint8Array> {
+  const key = await aesKey(id, 'atdrive chunk key v1', ['encrypt'])
+  return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, buffer(plaintext)))
+}
+
 /** Opens a sealed record with the keyring's key it names (`crypto:unseal`). */
 async function unseal(
   handle: string,
@@ -111,10 +166,7 @@ async function unseal(
   rkey: string,
 ): Promise<CryptoUnsealed> {
   // The newest key with that ID, as the Swift client's `Keyring.key(id:)`.
-  const key = keyrings
-    .get(handle)
-    ?.filter((k) => k.id === sealed.keyID)
-    .pop()
+  const key = keyIn(handle, sealed.keyID)
   if (!key) return { kind: 'failed', error: 'unknownKey' }
   let plaintext: Uint8Array
   try {
@@ -135,6 +187,7 @@ export const cryptoHandlers: Pick<
   | 'crypto:importKeys'
   | 'crypto:unseal'
   | 'crypto:unsealMany'
+  | 'crypto:sealMany'
   | 'crypto:forget'
   | 'crypto:unwrapKeyring'
   | 'crypto:openRecovery'
@@ -215,6 +268,20 @@ export const cryptoHandlers: Pick<
 
   'crypto:unsealMany': ({ space, records }) =>
     Promise.all(records.map((r) => unseal(r.keyring, r.sealed, space, r.collection, r.rkey))),
+
+  // Seals record payloads (`Keyring.seal`): JSON, AES-256-GCM under the key's record-sealing
+  // subkey, bound to the space, collection and record key. Which key is Elm's choice (the
+  // keyring's newest, as the Swift client's `Keyring.current`).
+  'crypto:sealMany': async ({ space, records }) => {
+    const sealed: CryptoSealedValue[] = []
+    for (const r of records) {
+      const key = keyIn(r.keyring, r.keyID)
+      if (!key) return { error: 'unknownKey' }
+      const box = await seal(key.sealing, utf8(JSON.stringify(r.value)), recordAAD(space, r.collection, r.rkey))
+      sealed.push({ keyID: key.id, sealed: toBase64(box) })
+    }
+    return { sealed }
+  },
 
   'crypto:forget': ({ keyring: handle }) => {
     keyrings.delete(handle)

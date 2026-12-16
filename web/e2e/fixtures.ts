@@ -398,15 +398,20 @@ const wireOf = (space: string) => space.replace(/^at:\/\/([^/]+)\/space\//, 'at:
 
 /** The device records in `account`'s drive at `space`, by record key. */
 export async function deviceRecords(pds: Pds, account: Account, space: string): Promise<Record<string, any>> {
+  return records(pds, account, space, 'app.atdrive.device')
+}
+
+/** A collection's records in a space, by record key (the first 100). */
+export async function records(pds: Pds, account: Account, space: string, collection: string): Promise<Record<string, any>> {
   const out: Record<string, any> = {}
-  const listed = await get(
-    pds,
-    'com.atproto.space.listRecords',
-    { space: wireOf(space), repo: account.did, collection: 'app.atdrive.device', limit: '100' },
-    account.accessJwt,
-  )
+  const listed = await get(pds, 'com.atproto.space.listRecords', { space: wireOf(space), repo: account.did, collection, limit: '100' }, account.accessJwt)
   for (const r of listed.records) out[r.rkey] = r.value
   return out
+}
+
+/** An encrypted drive's chunk ID for `plaintext` (base64), as docs/FORMAT.md says. */
+export async function chunkID(key: Uint8Array, plaintext: Uint8Array) {
+  return b64((await encryptChunk(driveKey(key), plaintext)).id)
 }
 
 /**

@@ -14,6 +14,7 @@ import { chromium, type Page } from 'playwright-core'
 import {
   addFile,
   approve,
+  chunkID,
   createAccount,
   createAppSpace,
   deleteNode,
@@ -23,6 +24,7 @@ import {
   newDevice,
   pairingCode,
   publishLexicons,
+  records,
   setProfile,
   unseal,
   uploadBlob,
@@ -1048,6 +1050,118 @@ try {
     await row$('Spaces').waitFor({ state: 'detached', timeout: 10_000 })
   })
 
+  /** Uploads to the folder that's open, from its Upload menu: files (name and contents), or a
+   * folder on disk; then waits for every one to be uploaded. */
+  const upload = async (p: Page, chosen: { files: { name: string; contents: Uint8Array }[] } | { folder: string }, count: number) => {
+    const before = await p.locator('.uploads .upload-item .done').count()
+    await p.locator('#upload-button').click()
+    const menu = p.getByRole('menu', { name: /^Upload to / })
+    await menu.waitFor({ timeout: 10_000 })
+    if ('files' in chosen) {
+      await menu.locator('input[type=file][multiple]').setInputFiles(
+        chosen.files.map((f) => ({ name: f.name, mimeType: 'application/octet-stream', buffer: Buffer.from(f.contents) })),
+      )
+    } else {
+      await menu.locator('input[type=file][webkitdirectory]').setInputFiles(chosen.folder)
+    }
+    const panel = p.locator('.uploads')
+    await panel.waitFor({ timeout: 10_000 })
+    // The panel lists earlier uploads too, until it's closed.
+    const items = panel.locator('.upload-item')
+    for (const start = Date.now(); (await items.locator('.done').count()) < before + count; await p.waitForTimeout(250)) {
+      if ((await items.locator('.problem').count()) > 0 || Date.now() - start > 60_000) break
+    }
+    const done = (await items.locator('.done').count()) - before
+    expect(done === count, `${done} of ${count} uploaded: ${(await items.allTextContents()).join('; ')}`)
+  }
+  /** Bytes that don't repeat, `n` of them, from `seed`. */
+  const noise = (n: number, seed: number) => {
+    const out = new Uint8Array(n)
+    let x = seed >>> 0 || 1
+    for (let i = 0; i < n; i++) {
+      x ^= x << 13
+      x ^= x >>> 17
+      x ^= x << 5
+      out[i] = x & 0xff
+    }
+    return out
+  }
+
+
+  /** The node records of a space, by name. */
+  const nodesByName = async (account: typeof alice, space: string, key?: Uint8Array) => {
+    const out: Record<string, { rkey: string; value: any; fields: any }> = {}
+    for (const [rkey, value] of Object.entries(await records(pds, account, space, 'app.atdrive.node'))) {
+      const fields = value.sealed ? await unseal(key!, value.sealed, space, 'app.atdrive.node', rkey) : value
+      out[fields.name] = { rkey, value, fields }
+    }
+    return out
+  }
+  const uploadedHere = {
+    'hello.txt': new TextEncoder().encode('Hello from the browser.\n'),
+    'video.bin': noise(2_500_000, 7),
+    'todo.md': new TextEncoder().encode('# Another todo\n'),
+  }
+
+  await check('files chosen upload into the folder that is open, and download byte for byte', async () => {
+    await openFolder('Docs')
+    await upload(signedIn, { files: Object.entries(uploadedHere).map(([name, contents]) => ({ name, contents })) }, 3)
+    await signedIn.screenshot({ path: join(out, 'uploaded.png') })
+    // Its name taken already, the new todo.md is "todo (2).md": nothing is replaced.
+    for (const [name, want] of [
+      ['hello.txt', uploadedHere['hello.txt']],
+      ['video.bin', uploadedHere['video.bin']],
+      ['todo (2).md', uploadedHere['todo.md']],
+      ['todo.md', home.files['todo.md']!],
+    ] as const) {
+      await row$(name).waitFor({ timeout: 30_000 })
+      const r = await get(signedIn, await downloadUrl(signedIn, name))
+      expect(same(r.bytes, want), `${name} matches`)
+    }
+    // As the other clients write them: a node in Docs naming its first version, which holds the
+    // chunks, as the node does.
+    const nodes = await nodesByName(alice, home.space)
+    const video = nodes['video.bin']!
+    expect(video.fields.parent === '3mdocs2222222' && video.fields.kind === 'file', `video.bin's node: ${JSON.stringify(video.fields)}`)
+    expect(video.fields.size === 2_500_000 && video.value.chunks.length >= 2, `${video.value.chunks.length} chunks`)
+    expect(video.fields.sha256 === createHash('sha256').update(uploadedHere['video.bin']).digest('hex'), 'its SHA-256')
+    const versions = await records(pds, alice, home.space, 'app.atdrive.version')
+    const version = versions[video.fields.version]
+    expect(video.fields.contentsFrom === video.fields.version && version !== undefined, 'its version is there')
+    expect(version.node === video.rkey && version.change === 'created' && typeof version.device === 'string', `its version: ${JSON.stringify(version)}`)
+    expect(JSON.stringify(version.chunks) === JSON.stringify(video.value.chunks), 'the version holds the same chunks')
+    await home$()
+  })
+
+  await check('a folder chosen uploads with the folders in it, and leaves clutter out', async () => {
+    const folder = join(out, 'upload', 'Camera roll')
+    mkdirSync(join(folder, 'Day 2'), { recursive: true })
+    writeFileSync(join(folder, 'one.txt'), 'One.\n')
+    writeFileSync(join(folder, 'Day 2', 'two.txt'), 'Two.\n')
+    writeFileSync(join(folder, '.DS_Store'), 'clutter')
+    await upload(signedIn, { folder }, 2)
+    await openFolder('Camera roll')
+    await row$('one.txt').waitFor({ timeout: 30_000 })
+    expect(!(await row$('.DS_Store').isVisible()), 'no .DS_Store')
+    await openFolder('Day 2')
+    const r = await get(signedIn, await downloadUrl(signedIn, 'two.txt'))
+    expect(new TextDecoder().decode(Uint8Array.from(r.bytes)) === 'Two.\n', 'two.txt matches')
+    await home$()
+  })
+
+  let uploadedToTrip = false
+  await check("into a share of your own it goes in the share's space; a share someone else owns has no Upload", async () => {
+    await openFolder('Trip')
+    await upload(signedIn, { files: [{ name: 'route.txt', contents: new TextEncoder().encode('North, then east.\n') }] }, 1)
+    await row$('route.txt').waitFor({ timeout: 30_000 })
+    expect('route.txt' in (await nodesByName(alice, trip.space)), "it's in the share")
+    uploadedToTrip = true
+    await home$()
+    await openFolder('From Bob')
+    expect((await signedIn.locator('#upload-button').count()) === 0, 'no Upload in a share of bob\'s')
+    await home$()
+  })
+
   await check('signing out forgets the session and everything with it', async () => {
     await signedIn.getByRole('button', { name: 'Account' }).click()
     await signedIn.getByRole('button', { name: 'Sign out' }).click()
@@ -1142,8 +1256,9 @@ try {
   await check('Keep offline on a folder fetches its files, and marks them', async () => {
     await openIn(off, 'Trip')
     await keepFolder(off)
-    // map.bin is two chunks.
-    await until('map.bin is cached', async () => (await cachedChunks(off)) === 3, 30_000)
+    // map.bin is two chunks, and route.txt (uploaded above) one.
+    const kept = 3 + (uploadedToTrip ? 1 : 0)
+    await until('map.bin is cached', async () => (await cachedChunks(off)) === kept, 30_000)
     await off.locator('li', { hasText: 'map.bin' }).getByLabel('Available offline').waitFor({ timeout: 20_000 })
     await off.screenshot({ path: join(out, 'kept-offline.png') })
     await homeIn(off)
@@ -1439,6 +1554,32 @@ try {
     await daves.getByRole('heading', { name: /Plans$/ }).waitFor({ timeout: 20_000 })
     const r = await get(daves, await downloadUrl(daves, 'garden.txt'))
     expect(same(r.bytes, plans.files['garden.txt']!), 'garden.txt decrypts')
+  })
+
+  await check('on an encrypted drive, an upload is sealed, its chunks encrypted, and it decrypts', async () => {
+    await daves.getByRole('link', { name: 'My drive', exact: true }).click()
+    await daves.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 20_000 })
+    const letter = new TextEncoder().encode('Dear Bob,\n')
+    const photo = noise(1_500_000, 11)
+    await upload(daves, { files: [{ name: 'letter.txt', contents: letter }, { name: 'photo.raw', contents: photo }] }, 2)
+    for (const [name, want] of [['letter.txt', letter], ['photo.raw', photo]] as const) {
+      await daves.getByRole('link', { name: new RegExp(`^${name.replace('.', '\\.')}( |$)`) }).waitFor({ timeout: 30_000 })
+      const r = await get(daves, await downloadUrl(daves, name))
+      expect(same(r.bytes, want), `${name} decrypts`)
+    }
+    // Sealed with the drive's key, as another client reads it; its one chunk named by the key.
+    const nodes = await nodesByName(dave, daveHome.space, daveHome.key!)
+    const node = nodes['letter.txt']!
+    expect(node !== undefined, `letter.txt isn't among ${Object.keys(nodes).join(', ')}`)
+    expect(node.value.sealed !== undefined && node.value.name === undefined, 'the node is sealed')
+    expect(node.fields.chunkIDs?.length === 1, `its chunk IDs: ${JSON.stringify(node.fields.chunkIDs)}`)
+    const want = await chunkID(daveHome.key!, letter)
+    expect(node.fields.chunkIDs[0].replace(/=+$/, '') === want, 'its chunk ID is as FORMAT.md says')
+    expect(node.value.chunks[0].size === letter.length + 16, 'its chunk is encrypted (the tag added)')
+    const version = (await records(pds, dave, daveHome.space, 'app.atdrive.version'))[node.fields.version]
+    const opened = await unseal(daveHome.key!, version.sealed, daveHome.space, 'app.atdrive.version', node.fields.version)
+    expect(opened.node === node.rkey && opened.change === 'created', `its version: ${JSON.stringify(opened)}`)
+    await daves.screenshot({ path: join(out, 'uploaded-encrypted.png') })
   })
 
   await check('a reload stays unlocked', async () => {
