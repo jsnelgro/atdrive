@@ -1,4 +1,4 @@
-module Release exposing (Info, Model, Msg(..), Status, banner, decodeStatus, footerText, init, update)
+module Release exposing (Info, Model, Msg(..), Status, banner, decodeStatus, footerText, init, nameNextTo, update)
 
 {-| Which release of the page is running, and updates on consent (PLAN.md, _Web client → Trust
 and updates_).
@@ -162,6 +162,50 @@ offered model =
             Nothing
 
 
+{-| How a release is named next to `other`: its version, and its commit too when `other` has the
+same version. my.atdrive.app deploys each merge to `main`, so an update there is usually the same
+version, built from a later commit.
+-}
+nameNextTo : Maybe Info -> Info -> String
+nameNextTo other release =
+    if Maybe.map .version other == Just release.version then
+        release.version ++ " (" ++ String.left 7 release.commit ++ ")"
+
+    else
+        release.version
+
+
+{-| A commit as `hosting.ts` writes it, from a clean tree (not `unknown`, nor with a `+`).
+-}
+isCommit : String -> Bool
+isCommit commit =
+    String.length commit >= 7 && String.all Char.isHexDigit commit
+
+
+{-| Where to see what an update is: the commits since the installed one, for another build of
+the same version; otherwise its published release, whose fingerprint it should match.
+-}
+aboutUpdate : Maybe Info -> Info -> Html msg
+aboutUpdate installed next =
+    let
+        repo =
+            "https://github.com/jsnelgro/atdrive"
+
+        link url label =
+            a [ href url, Attr.target "_blank", Attr.rel "noopener noreferrer" ] [ text label ]
+    in
+    case installed of
+        Just current ->
+            if current.version == next.version && isCommit current.commit && isCommit next.commit then
+                link (repo ++ "/compare/" ++ current.commit ++ "..." ++ next.commit) "What's changed"
+
+            else
+                link (repo ++ "/releases/tag/v" ++ next.version) "Published release"
+
+        Nothing ->
+            link (repo ++ "/releases/tag/v" ++ next.version) "Published release"
+
+
 {-| "ATDrive 0.8.0 is available", with what it is and what saying yes does.
 -}
 banner : (Msg -> msg) -> Model -> Html msg
@@ -173,10 +217,10 @@ banner toMsg model =
         Just ( next, installed ) ->
             div [ class "update card", Attr.attribute "role" "region", Attr.attribute "aria-label" "Update" ]
                 [ p []
-                    [ strong [] [ text ("ATDrive " ++ next.version ++ " is available") ]
+                    [ strong [] [ text ("ATDrive " ++ nameNextTo installed next ++ " is available") ]
                     , case installed of
                         Just current ->
-                            span [ class "muted" ] [ text (" · you have " ++ current.version) ]
+                            span [ class "muted" ] [ text (" · you have " ++ nameNextTo (Just next) current) ]
 
                         Nothing ->
                             text ""
@@ -187,8 +231,7 @@ banner toMsg model =
                     [ text "Fingerprint "
                     , span [ class "fingerprint", Attr.title next.fingerprint ] [ text (grouped next.fingerprint) ]
                     , text " · "
-                    , a [ href ("https://github.com/jsnelgro/atdrive/releases/tag/v" ++ next.version), Attr.target "_blank", Attr.rel "noopener noreferrer" ]
-                        [ text "Published release" ]
+                    , aboutUpdate installed next
                     ]
                 , div [ class "actions" ]
                     [ button [ class "primary", onClick (toMsg (Accept next.fingerprint)), Attr.disabled model.accepting ]
@@ -229,7 +272,7 @@ footerText toMsg model =
                 ( Just { available, pinned }, Nothing ) ->
                     case ( available, pinned, model.check ) of
                         ( Just next, _, _ ) ->
-                            [ text (" · " ++ next.version ++ " is available: ")
+                            [ text (" · " ++ nameNextTo installed next ++ " is available: ")
                             , button [ class "link", onClick (toMsg (Accept next.fingerprint)), Attr.disabled model.accepting ] [ text "update" ]
                             ]
 
