@@ -1,7 +1,7 @@
 module ReleaseTest exposing (suite)
 
 import Expect
-import Release exposing (Info, nameNextTo)
+import Release exposing (Info, whatItIs)
 import Test exposing (Test, describe, test)
 
 
@@ -12,17 +12,17 @@ release version commit =
 
 suite : Test
 suite =
-    describe "Release.nameNextTo"
-        [ test "another version: just the version" <|
+    describe "Release.whatItIs"
+        [ test "the same version (a later build of main): the commit it's built from" <|
             \_ ->
-                nameNextTo (Just (release "0.7.1" "f4925b7e7013")) (release "0.8.0" "a1b2c3d4e5f6")
-                    |> Expect.equal "0.8.0"
-        , test "the same version (a later build of main): with its commit" <|
+                whatItIs (Just (release "0.7.1" "f4925b7e7013")) (release "0.7.1" "a1b2c3d4e5f6")
+                    |> Expect.equal "Built from a1b2c3d"
+        , test "another version (a release): its version, and the one installed" <|
             \_ ->
-                nameNextTo (Just (release "0.7.1" "f4925b7e7013")) (release "0.7.1" "a1b2c3d4e5f6")
-                    |> Expect.equal "0.7.1 (a1b2c3d)"
-        , test "nothing to compare with: just the version" <|
+                whatItIs (Just (release "0.7.1" "f4925b7e7013")) (release "0.8.0" "a1b2c3d4e5f6")
+                    |> Expect.equal "Version 0.8.0 (you have 0.7.1)"
+        , test "nothing installed to compare with: its version" <|
             \_ ->
-                nameNextTo Nothing (release "0.7.1" "a1b2c3d4e5f6")
-                    |> Expect.equal "0.7.1"
+                whatItIs Nothing (release "0.7.1" "a1b2c3d4e5f6")
+                    |> Expect.equal "Version 0.7.1"
         ]

@@ -1679,7 +1679,8 @@ try {
       await updates.reload()
       await updates.getByRole('button', { name: 'Check for updates' }).click()
       const banner = updates.getByRole('region', { name: 'Update' })
-      await banner.getByText('ATDrive 9.0.0 is available').waitFor({ timeout: 20_000 })
+      await banner.getByText('An update to ATDrive is available').waitFor({ timeout: 20_000 })
+      expect(await banner.getByText(/^Version 9\.0\.0 \(you have /).isVisible(), 'the banner names the new version')
       expect(await banner.getByText(grouped(fingerprint)).isVisible(), 'the banner shows its fingerprint')
       await updates.screenshot({ path: join(out, 'update.png') })
       // Put off: the footer keeps it, and a reload still runs the installed release (and asks again).

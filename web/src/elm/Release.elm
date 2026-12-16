@@ -1,4 +1,4 @@
-module Release exposing (Info, Model, Msg(..), Status, banner, decodeStatus, footerText, init, nameNextTo, update)
+module Release exposing (Info, Model, Msg(..), Status, banner, decodeStatus, footerText, init, update, whatItIs)
 
 {-| Which release of the page is running, and updates on consent (PLAN.md, _Web client → Trust
 and updates_).
@@ -162,17 +162,22 @@ offered model =
             Nothing
 
 
-{-| How a release is named next to `other`: its version, and its commit too when `other` has the
-same version. my.atdrive.app deploys each merge to `main`, so an update there is usually the same
-version, built from a later commit.
+{-| What an update is, next to the installed release: the commit it's built from, when it's the
+same version (my.atdrive.app deploys each merge to `main`, so its updates usually are), or else
+its version (a release, as self-hosted copies get).
 -}
-nameNextTo : Maybe Info -> Info -> String
-nameNextTo other release =
-    if Maybe.map .version other == Just release.version then
-        release.version ++ " (" ++ String.left 7 release.commit ++ ")"
+whatItIs : Maybe Info -> Info -> String
+whatItIs installed next =
+    case installed of
+        Just current ->
+            if current.version == next.version then
+                "Built from " ++ String.left 7 next.commit
 
-    else
-        release.version
+            else
+                "Version " ++ next.version ++ " (you have " ++ current.version ++ ")"
+
+        Nothing ->
+            "Version " ++ next.version
 
 
 {-| A commit as `hosting.ts` writes it, from a clean tree (not `unknown`, nor with a `+`).
@@ -206,7 +211,7 @@ aboutUpdate installed next =
             link (repo ++ "/releases/tag/v" ++ next.version) "Published release"
 
 
-{-| "ATDrive 0.8.0 is available", with what it is and what saying yes does.
+{-| "An update to ATDrive is available", with what it is and what saying yes does.
 -}
 banner : (Msg -> msg) -> Model -> Html msg
 banner toMsg model =
@@ -216,22 +221,16 @@ banner toMsg model =
 
         Just ( next, installed ) ->
             div [ class "update card", Attr.attribute "role" "region", Attr.attribute "aria-label" "Update" ]
-                [ p []
-                    [ strong [] [ text ("ATDrive " ++ nameNextTo installed next ++ " is available") ]
-                    , case installed of
-                        Just current ->
-                            span [ class "muted" ] [ text (" · you have " ++ nameNextTo (Just next) current) ]
-
-                        Nothing ->
-                            text ""
-                    ]
-                , -- Its fingerprint, to compare with the published release's (a self-hosted build's
-                  -- differs).
+                [ p [] [ strong [] [ text "An update to ATDrive is available" ] ]
+                , -- What it is, and its fingerprint, to compare with the published release's (a
+                  -- self-hosted build's differs).
                   p [ class "muted" ]
+                    [ text (whatItIs installed next ++ " · ")
+                    , aboutUpdate installed next
+                    ]
+                , p [ class "muted" ]
                     [ text "Fingerprint "
                     , span [ class "fingerprint", Attr.title next.fingerprint ] [ text (grouped next.fingerprint) ]
-                    , text " · "
-                    , aboutUpdate installed next
                     ]
                 , div [ class "actions" ]
                     [ button [ class "primary", onClick (toMsg (Accept next.fingerprint)), Attr.disabled model.accepting ]
@@ -272,7 +271,7 @@ footerText toMsg model =
                 ( Just { available, pinned }, Nothing ) ->
                     case ( available, pinned, model.check ) of
                         ( Just next, _, _ ) ->
-                            [ text (" · " ++ nameNextTo installed next ++ " is available: ")
+                            [ text " · An update is available: "
                             , button [ class "link", onClick (toMsg (Accept next.fingerprint)), Attr.disabled model.accepting ] [ text "update" ]
                             ]
 

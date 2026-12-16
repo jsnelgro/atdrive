@@ -17,8 +17,9 @@ comment on it.
 apps, the CLI and self-hosting (`atdrive-web-<version>.tar.gz`); the hosted page doesn't wait for
 one. Its footer says which commit it was built from. Each build of `main` is a new release as far
 as the browser is concerned (its `release.json` names the commit, so the fingerprint changes), so
-people with the page open are offered it like any update: "ATDrive 0.7.1 (a1b2c3d) is
-available", with a link to the commits since theirs. Built from a tag's commit, it's that release
+people with the page open are offered it like any update: "An update to ATDrive is
+available", built from a1b2c3d, with a link to the commits since theirs (the version shows only
+when it changed). Built from a tag's commit, it's that release
 byte for byte, with the published fingerprint. Only merges that change what the web client is
 built from deploy (`web/`, `lexicons/`, the web scripts, the version), so an unrelated merge
 doesn't offer an empty update. To put an older build back, run **Web deploy** on its tag or
@@ -46,7 +47,7 @@ Worker only its own hosts, so it can't be made to name another. Signing in works
 my.atdrive.app, workers.dev and every Preview.
 
 Each URL is its own origin: its own sign-in, its own installed release, its own offline data.
-A Preview updated by a push offers the update like any release ("ATDrive … is available");
+A Preview updated by a push offers the update like any release ("An update to ATDrive is available");
 **Update** takes it. The PDS's consent page names the Preview's host, not my.atdrive.app.
 
 ## Setting it up (once, from a phone)
