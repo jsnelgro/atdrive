@@ -1,7 +1,7 @@
 # A Preview of the web client for each pull request, on Cloudflare (docs/CLOUDFLARE.md): its
 # own URL, pr-<number>-atdrive-web.<subdomain>.workers.dev, updated on each push, posted as a
-# comment on the pull request, and deleted when it closes. `main` has one too
-# (main-atdrive-web.…).
+# comment on the pull request, and deleted when it closes. (`main` is my.atdrive.app itself:
+# web-deploy.yml.)
 #
 # A pull request whose base isn't main (one stacked on another) doesn't run this; comment
 # `/preview` on it (the owner and collaborators only) to deploy it anyway. That also works for
@@ -20,18 +20,15 @@ on:
     types: [opened, synchronize, reopened, closed]
   issue_comment:
     types: [created]
-  push:
-    branches: [main]
-    paths: ["web/**", "lexicons/**", "scripts/*web*", "Sources/ATDriveCore/Version.swift", ".github/workflows/web-preview.yml"]
 
 permissions:
   contents: read
 
-# One run at a time per pull request (or main), the newest winning. A comment that isn't
+# One run at a time per pull request, the newest winning. A comment that isn't
 # `/preview` gets a group of its own, so it can't cancel a deploy.
 concurrency:
   group: >-
-    web-preview-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}${{
+    web-preview-${{ github.event.pull_request.number || github.event.issue.number }}${{
     github.event_name == 'issue_comment' && !startsWith(github.event.comment.body, '/preview') &&
     format('-comment-{0}', github.event.comment.id) || '' }}
   cancel-in-progress: true
@@ -44,7 +41,6 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && github.event.action != 'closed' &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
-      github.event_name == 'push' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        startsWith(github.event.comment.body, '/preview') &&
        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
@@ -61,15 +57,14 @@ jobs:
           echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
           [[ "$CONFIGURED" == true ]] ||
             echo "::notice::No Preview: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (docs/CLOUDFLARE.md)."
-      # The deploy files: the pull request's own (merged into its base), or main's for a comment
-      # or a push.
+      # The deploy files: the pull request's own (merged into its base), or main's for a comment.
       - uses: actions/checkout@v4
         if: steps.configured.outputs.configured == 'true'
         with:
           persist-credentials: false
-      # What's previewed: the pull request as pushed (its head), or main.
+      # What's previewed: the pull request as pushed (its head).
       - uses: actions/checkout@v4
-        if: steps.configured.outputs.configured == 'true' && env.PR != ''
+        if: steps.configured.outputs.configured == 'true'
         with:
           ref: refs/pull/${{ env.PR }}/head
           path: .pr
@@ -82,10 +77,8 @@ jobs:
         id: build
         if: steps.configured.outputs.configured == 'true'
         run: |
-          source=.
-          [[ -z "$PR" ]] || source=.pr
-          scripts/deploy-web.sh build --source "$source"
-          echo "sha=$(git -C "$source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          scripts/deploy-web.sh build --source .pr
+          echo "sha=$(git -C .pr rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: steps.configured.outputs.configured == 'true'
         with:
@@ -120,9 +113,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          name=main
-          [[ -z "$PR" ]] || name="pr-$PR"
-          scripts/deploy-web.sh preview "$name" | tee "$RUNNER_TEMP/preview.log"
+          scripts/deploy-web.sh preview "pr-$PR" | tee "$RUNNER_TEMP/preview.log"
           url=$(tail -n 1 "$RUNNER_TEMP/preview.log")
           [[ "$url" == https://* ]] || { echo "::error::No Preview URL"; exit 1; }
           echo "url=$url" >> "$GITHUB_OUTPUT"
@@ -131,7 +122,6 @@ jobs:
         run: scripts/deploy-web.sh check "${{ steps.deploy.outputs.url }}"
       # One comment per pull request, updated on each deploy.
       - name: Comment
-        if: env.PR != ''
         env:
           GH_TOKEN: ${{ github.token }}
           URL: ${{ steps.deploy.outputs.url }}

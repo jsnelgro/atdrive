@@ -7,12 +7,22 @@ Each pull request gets a **Preview** with its own URL, for trying it on a phone.
 
 | What | Where | When |
 |---|---|---|
-| Production | `https://my.atdrive.app` (and `atdrive-web.<subdomain>.workers.dev`) | each release (`v*` tag), or by hand |
+| Production | `https://my.atdrive.app` (and `atdrive-web.<subdomain>.workers.dev`) | each merge to `main` that touches the web client, or by hand |
 | A pull request | `https://pr-<number>-atdrive-web.<subdomain>.workers.dev` | each push; deleted when it closes |
-| `main` | `https://main-atdrive-web.<subdomain>.workers.dev` | each merge that touches the web client |
 
 `<subdomain>` is the account's workers.dev subdomain. A pull request's URL is posted as a
 comment on it.
+
+**my.atdrive.app follows `main`, not the version.** Version tags are releases for the desktop
+apps, the CLI and self-hosting (`atdrive-web-<version>.tar.gz`); the hosted page doesn't wait for
+one. Its footer says which commit it was built from. Each build of `main` is a new release as far
+as the browser is concerned (its `release.json` names the commit, so the fingerprint changes), so
+people with the page open are offered it like any update: "ATDrive 0.7.1 (a1b2c3d) is
+available", with a link to the commits since theirs. Built from a tag's commit, it's that release
+byte for byte, with the published fingerprint. Only merges that change what the web client is
+built from deploy (`web/`, `lexicons/`, the web scripts, the version), so an unrelated merge
+doesn't offer an empty update. To put an older build back, run **Web deploy** on its tag or
+branch.
 
 ## The files
 
@@ -22,9 +32,9 @@ comment on it.
 - `scripts/deploy-web.sh`: `build` (no credentials), then `preview <name>`, `delete <name>` or
   `production`, and `check <url>` (the page answers, and `client-metadata.json` names its host). It builds the way a release is built (`scripts/build-web-release.sh`, then the
   archive's `configure.sh`, which checks every file against `release.json` and prints the
-  fingerprint), so my.atdrive.app serves the published release byte for byte.
-- `.github/workflows/web-preview.yml` (pull requests, `main`) and `web-deploy.yml` (releases,
-  and **Run workflow** for any branch or tag).
+  fingerprint), so my.atdrive.app serves exactly what a release built from the same commit would.
+- `.github/workflows/web-preview.yml` (pull requests) and `web-deploy.yml` (`main`, and **Run
+  workflow** for any branch or tag).
 
 ## Signing in on every URL
 

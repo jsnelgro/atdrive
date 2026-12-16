@@ -858,8 +858,9 @@ release or a Tangled tag alike. The version is written down once, in
 5. **The web client** (`atdrive-web-<version>.tar.gz` and its `release.json`, whose checksum is
    the release's fingerprint) comes from `scripts/build-web-release.sh`, which both forges run
    on the tag (`.github/workflows/release.yml`, `.tangled/workflows/release-web.yml`). The build
-   is reproducible, so the two should publish the same checksums. The tag also deploys it to
-   `my.atdrive.app` (`.github/workflows/web-deploy.yml`, [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md)).
+   is reproducible, so the two should publish the same checksums. `my.atdrive.app` doesn't wait
+   for a tag: it deploys each merge to `main` that changes the web client
+   (`.github/workflows/web-deploy.yml`, [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md)).
    To put it on another host, see [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
 
 #### Publishing to GitHub and Tangled together

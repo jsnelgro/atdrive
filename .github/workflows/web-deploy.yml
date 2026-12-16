@@ -1,9 +1,12 @@
-# Deploys the web client to my.atdrive.app on Cloudflare (docs/CLOUDFLARE.md): each release's
-# (a `v<version>` tag), or any branch or tag by hand (Actions → Web deploy → Run workflow).
+# Deploys the web client to my.atdrive.app on Cloudflare (docs/CLOUDFLARE.md): `main`, on each
+# merge that changes it, or any branch or tag by hand (Actions → Web deploy → Run workflow; a
+# `v<version>` tag puts that release back).
 #
-# Built as released (scripts/build-web-release.sh) and checked by configure.sh, so my.atdrive.app
-# serves the same files, with the same fingerprint, as the published archive. People who have the
-# page open are offered the new release, and keep the one they have until they accept it.
+# my.atdrive.app follows `main`, not the version: releases (`v*` tags, release.yml) are for the
+# desktop apps, the CLI and self-hosting. The build is the same as a release's
+# (scripts/build-web-release.sh, checked by configure.sh), named by its commit; built from a
+# tag's commit, it's that release byte for byte, with the same fingerprint. People who have the
+# page open are offered each new build, and keep the one they have until they accept it.
 #
 # Needs the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. Keep this thin: the
 # deploy is scripts/deploy-web.sh.
@@ -11,12 +14,17 @@ name: Web deploy
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    # What the web client is built from. Each build is a new release for the browser (its
+    # release.json names the commit), so a merge that doesn't change it isn't deployed, which
+    # would offer people an update with nothing in it.
+    paths: ["web/**", "lexicons/**", "scripts/*web*", "Sources/ATDriveCore/Version.swift", ".github/workflows/web-deploy.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One at a time, in order; a deploy waiting behind another is replaced by a newer one.
 concurrency:
   group: web-deploy
   cancel-in-progress: false
