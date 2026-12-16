@@ -31,7 +31,8 @@ export function enableCache(on: boolean) {
 /** The last chunks read, in memory (least recently read first), and those being read: a video
  * or a PDF asks for a file a range at a time, and ranges near each other, often at once, share a
  * chunk (1 MiB on average). Without this, each fetched it again: signed out (no cache), and
- * signed in until the first was cached. */
+ * signed in until the first was cached. It holds more than a file fetches at once (`CHUNKS_AHEAD`
+ * in `files.ts`), so a chunk still on its way isn't forgotten. */
 const recent = new Map<string, Promise<Uint8Array>>()
 const RECENT_CHUNKS = 8
 
