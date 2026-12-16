@@ -53,7 +53,10 @@ the page has **Open in ATDrive app**, the `atdrive://` link, for a computer with
 
 **An encrypted drive** is read as one of its devices (docs/FORMAT.md, *Device keys and the
 keyring*). The browser makes its own X25519 key pair (the private key non-extractable, in
-IndexedDB, per account) and asks to be approved: it writes its device record, shows the request
+IndexedDB, per account) and asks to be approved. Where WebCrypto can't do that (Safari before
+18.4 has no X25519; Safari 26 loses one kept in IndexedDB, WebKit bug 328001), X25519 is
+`@noble/curves` and the private key is raw bytes, kept sealed with a non-extractable AES-GCM key
+(`src/ts/util/x25519.ts`, `device.ts`). Asking to be approved: it writes its device record, shows the request
 code, and checks every 5 seconds until a device of the drive wraps the keyring for it; then the
 person compares the approval code before it takes the keys. Or the recovery key enrolls it, as
 `atdrive encryption unlock` does. Which keyrings it takes is `Drive/Keys.elm` (`KeyTrust` in the
