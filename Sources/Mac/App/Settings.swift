@@ -334,8 +334,10 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460)
-        .fixedSize(horizontal: false, vertical: true)
+        // A grouped form scrolls, so the window can be shorter than everything in it: it opens
+        // at a height that fits on a small screen, and can be resized (`.windowResizability`
+        // on the Settings scene follows these bounds).
+        .frame(minWidth: 460, idealWidth: 460, maxWidth: 720, minHeight: 300, idealHeight: 600, maxHeight: .infinity)
         .task(id: app.signedInHandle) { await encryption.refresh() }
         .onAppear { app.reloadConfig() }
         .confirmationDialog("Sign out of ATDrive?", isPresented: $confirmingSignOut) {

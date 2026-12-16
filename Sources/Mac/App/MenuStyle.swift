@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// A row in the menu-bar window that looks and behaves like a menu item: full width, an icon,
@@ -148,6 +149,68 @@ struct StepHeader: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+}
+
+extension View {
+    /// Keeps the menu-bar window the size of this view. A `.window`-style `MenuBarExtra` grows
+    /// when its content does but doesn't shrink when it gets shorter (signing in, a device
+    /// approved, a message dismissed): the content keeps to the window's bottom edge, and above it
+    /// is an empty, see-through strip until the app restarts.
+    func fitsMenuBarWindow() -> some View {
+        modifier(FitsMenuBarWindow())
+    }
+}
+
+private struct FitsMenuBarWindow: ViewModifier {
+    @State private var size: CGSize = .zero
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            .background(WindowFitter(size: size))
+    }
+}
+
+private struct WindowFitter: NSViewRepresentable {
+    let size: CGSize
+
+    func makeNSView(context: Context) -> FitterView { FitterView() }
+
+    func updateNSView(_ view: FitterView, context: Context) {
+        view.size = size
+    }
+
+    final class FitterView: NSView {
+        var size: CGSize = .zero {
+            didSet { if size != oldValue { fitSoon() } }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            fitSoon()
+        }
+
+        // Only here to find the window: clicks go through.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        /// After this layout pass: resizing the window inside it would lay it out again.
+        private func fitSoon() {
+            DispatchQueue.main.async { [weak self] in self?.fit() }
+        }
+
+        /// The window becomes the size its content asks for, its top edge (under the menu bar)
+        /// where it was.
+        private func fit() {
+            guard let window, let content = window.contentView else { return }
+            let fitting = content.fittingSize
+            guard fitting.width > 0, fitting.height > 0 else { return }
+            let current = window.contentRect(forFrameRect: window.frame)
+            guard abs(current.width - fitting.width) > 0.5 || abs(current.height - fitting.height) > 0.5 else { return }
+            var frame = window.frameRect(forContentRect: NSRect(origin: current.origin, size: fitting))
+            frame.origin.y = window.frame.maxY - frame.height
+            window.setFrame(frame, display: true)
         }
     }
 }
