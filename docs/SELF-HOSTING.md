@@ -126,9 +126,9 @@ files there is harmless; their names don't collide.
 People already using the page don't get it right away. Their browser keeps running the release
 it installed, and checks the host for another every so often (or when they click **Check for
 updates** at the bottom of the page). When it finds one, it downloads it and checks every file
-against its `release.json`. Then it shows **ATDrive 0.8.0 is available** with the new release's
-fingerprint. Nothing changes until they click **Update**; then every tab of the site reloads
-into it.
+against its `release.json`. Then it shows **An update to ATDrive is available**, with the new
+release's version and fingerprint. Nothing changes until they click **Update**; then every tab
+of the site reloads into it.
 
 ## What this protects, and what it doesn't
 
