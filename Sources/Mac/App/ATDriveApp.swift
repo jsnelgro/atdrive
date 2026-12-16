@@ -39,6 +39,7 @@ struct ATDriveApp: App {
         Settings {
             SettingsView(app: model, encryption: encryption)
         }
+        .windowResizability(.contentSize)
     }
 }
 
@@ -108,6 +109,7 @@ struct MenuContent: View {
             .padding(6)
         }
         .frame(width: 300)
+        .fitsMenuBarWindow()
         .task { await model.pending.refresh() }
         // While the menu is open, a device asking to join shows within seconds.
         .task { await model.devices.watch() }
