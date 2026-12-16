@@ -6,7 +6,7 @@
 // Nothing per-release belongs here (no version, no file list): a release that doesn't change
 // this file's code leaves `sw.js` byte for byte the same, and the browser keeps this one.
 
-import type { PortMessage, ReconnectMessage, ToServiceWorker, ToWorker } from './fileProtocol.ts'
+import type { ClaimMessage, PortMessage, ReconnectMessage, ToServiceWorker, ToWorker } from './fileProtocol.ts'
 import * as release from './release/serviceWorker.ts'
 
 declare const self: ServiceWorkerGlobalScope
@@ -28,7 +28,9 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 
 self.addEventListener('message', (event) => {
   if (release.onMessage(event)) return
-  const data = event.data as PortMessage
+  const data = event.data as PortMessage | ClaimMessage
+  // The page's `controllerchange` follows, and it sends its port then.
+  if (data?.type === 'atdrive-claim') return event.waitUntil(self.clients.claim())
   const port = event.ports[0]
   if (data?.type !== 'atdrive-port' || !port) return
   port.onmessage = (e: MessageEvent<ToServiceWorker>) => {

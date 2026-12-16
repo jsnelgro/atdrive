@@ -418,6 +418,20 @@ try {
     expect(same(part.bytes, plain.files['big.bin']!.subarray(99990, 100010)), 'a range across two chunks matches')
   })
 
+  await check('after a hard reload, files are served at once', async () => {
+    // Shift+Reload loads the page without its service worker: files waited 15 s, then weren't served.
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Page.reload', { ignoreCache: true })
+    await cdp.detach()
+    await page.getByRole('link', { name: 'big.bin' }).waitFor({ timeout: 20_000 })
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 5_000 })
+    const start = Date.now()
+    const url = await downloadUrl(page, 'big.bin')
+    expect(Date.now() - start < 10_000, `the file took ${Date.now() - start} ms to be ready`)
+    const whole = await get(page, url)
+    expect(whole.status === 200 && same(whole.bytes, plain.files['big.bin']!), 'the whole file matches')
+  })
+
   await check('the listing sorts by size, largest first, then the other way', async () => {
     // The order once Elm has drawn it (a frame after the click).
     const order = async (want: string[]) => {

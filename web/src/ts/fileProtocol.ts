@@ -29,6 +29,10 @@ export type ToServiceWorker =
 /** From the page to the service worker: a port to a tab's worker. */
 export type PortMessage = { type: 'atdrive-port' }
 
+/** From a page the service worker doesn't control (a hard reload, Shift+Reload, skips it) to the
+ * service worker: control it, so it can serve the page's files. */
+export type ClaimMessage = { type: 'atdrive-claim' }
+
 /** From the service worker to the pages: it was stopped (the browser does that when it's idle)
  * and has lost their ports, so each page sends a new one. */
 export type ReconnectMessage = { type: 'atdrive-reconnect' }

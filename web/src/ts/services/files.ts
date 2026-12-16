@@ -1,8 +1,9 @@
 // Serving files: Elm registers a plan (chunks, sizes, digest), and the service worker asks for
 // its bytes over a port (see fileProtocol.ts). Each chunk comes from the cache, or is fetched
 // with the session's credential and cached (`cache.ts`); either way it's checked (a plain chunk
-// against its CID; an encrypted one by decrypting it), and sliced to the range asked for. A whole file is also checked against its SHA-256: if it doesn't
-// match, the stream fails, so a download never completes with the wrong bytes.
+// against its CID; an encrypted one by decrypting it), and sliced to the range asked for. Several
+// are fetched at once (`fetchedAhead`). A whole file is also checked against its SHA-256: if it
+// doesn't match, the stream fails, so a download never completes with the wrong bytes.
 
 import { sha256 } from '@noble/hashes/sha2.js'
 import type { FilesRegisterArgs, Handlers } from '../../../generated/ts/services.ts'
@@ -90,7 +91,38 @@ export function parseRange(header: string | null, size: number): { start: number
 
 // MARK: Streaming
 
-/** The bytes of `plan` from `start` to `end` (inclusive), chunk by chunk, one fetched ahead. */
+/** How many chunks are fetched at once at most. Each one fetched after another paid a whole round
+ * trip to the PDS (about 5 MiB/s with 150 ms of latency), and a few at once hide it. `cache.ts`
+ * keeps the chunks being read in memory (`RECENT_CHUNKS`): it holds more than this. */
+export const CHUNKS_AHEAD = 6
+
+/**
+ * `fetch` of each of `items`, in order, with up to `most` fetched at once. It starts with one, so
+ * the first arrives as soon as it would alone (a preview's first bytes don't share the line with
+ * the rest), and widens as they arrive. Once the reader stops, nothing more is started (those
+ * already started finish).
+ */
+export async function* fetchedAhead<I, T>(items: readonly I[], fetch: (item: I) => Promise<T>, most = CHUNKS_AHEAD): AsyncGenerator<T> {
+  const fetching: Promise<T>[] = []
+  let started = 0
+  let arrived = 0
+  const fill = () => {
+    while (started < items.length && fetching.length < Math.min(most, 1 + 2 * arrived)) {
+      const p = fetch(items[started++]!)
+      p.catch(() => {}) // surfaces when awaited
+      fetching.push(p)
+    }
+  }
+  while (arrived < items.length) {
+    fill()
+    const item = await fetching.shift()!
+    arrived++
+    fill()
+    yield item
+  }
+}
+
+/** The bytes of `plan` from `start` to `end` (inclusive), chunk by chunk, several fetched ahead. */
 async function* stream(plan: Plan, start: number, end: number): AsyncGenerator<Uint8Array> {
   if (plan.bytes) {
     yield plan.bytes.slice(start, end + 1)
@@ -104,13 +136,10 @@ async function* stream(plan: Plan, start: number, end: number): AsyncGenerator<U
     return to >= start && from <= end
   })
   // From the cache when it's there; otherwise fetched, checked and cached (`cache.ts`).
-  const fetchChunk = (i: number): Promise<Uint8Array> => getChunk(plan.session, plan.repo, plan.chunks[i]!)
-  let next = wanted.length ? fetchChunk(wanted[0]!) : undefined
-  for (let n = 0; n < wanted.length; n++) {
-    const i = wanted[n]!
-    const plain = await next!
-    next = n + 1 < wanted.length ? fetchChunk(wanted[n + 1]!) : undefined
-    next?.catch(() => {}) // surfaces when awaited
+  const chunks = fetchedAhead(wanted, (i) => getChunk(plan.session, plan.repo, plan.chunks[i]!))
+  let n = 0
+  for await (const plain of chunks) {
+    const i = wanted[n++]!
     hash?.update(plain)
     const from = plan.starts[i]!
     yield plain.subarray(Math.max(0, start - from), Math.min(plain.length, end - from + 1))

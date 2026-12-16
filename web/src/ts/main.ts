@@ -4,7 +4,7 @@
 // @ts-expect-error: compiled by vite-plugin-elm
 import { Elm } from '../elm/Main.elm'
 import { definePdfView } from './elements/pdfView.ts'
-import type { PortMessage, ReconnectMessage } from './fileProtocol.ts'
+import type { ClaimMessage, PortMessage, ReconnectMessage } from './fileProtocol.ts'
 import type { ReleaseMessage, ReleaseRequest } from './release/serviceWorker.ts'
 import { installTrustedTypesPolicy } from './trustedTypes.ts'
 import Worker from './worker.ts?worker'
@@ -190,6 +190,13 @@ if ('serviceWorker' in navigator) {
     askForRelease()
   })
   if (navigator.serviceWorker.controller) connect(navigator.serviceWorker.controller)
+  // A hard reload (Shift+Reload) loads the page without its service worker, which then serves
+  // none of its files: each waited for a port that never came, and failed. It's asked to take
+  // the page back (`controllerchange` then connects).
+  else
+    void navigator.serviceWorker.getRegistration().then((registration) =>
+      registration?.active?.postMessage({ type: 'atdrive-claim' } satisfies ClaimMessage),
+    )
 
   navigator.serviceWorker.addEventListener('message', (event: MessageEvent<ReleaseMessage | ReconnectMessage>) => {
     // The browser stopped the service worker while it was idle, and the one serving a file now
