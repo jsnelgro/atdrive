@@ -39,7 +39,8 @@ struct ATDriveApp: App {
         Settings {
             SettingsView(app: model, encryption: encryption)
         }
-        .windowResizability(.contentSize)
+        // Only a minimum: `settingsWindowFitsScreen` keeps it on the screen.
+        .windowResizability(.contentMinSize)
     }
 }
 
