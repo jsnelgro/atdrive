@@ -36,18 +36,13 @@ struct ATDriveApp: App {
             }
         }
         .menuBarExtraStyle(.window)
-        Settings {
-            SettingsView(app: model, encryption: encryption)
-        }
-        // Only a minimum: `settingsWindowFitsScreen` keeps it on the screen.
-        .windowResizability(.contentMinSize)
+        // Settings is a window of its own (`SettingsWindow`), not a `Settings` scene.
     }
 }
 
 struct MenuContent: View {
     @Bindable var model: AppModel
     var encryption: EncryptionModel
-    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -96,9 +91,7 @@ struct MenuContent: View {
             Divider()
             VStack(spacing: 0) {
                 MenuRow("Settings…", systemImage: "gearshape", shortcut: "⌘,") {
-                    // A menu-bar app isn't active, so its windows would open behind others.
-                    NSApp.activate()
-                    openSettings()
+                    SettingsWindow.show(app: model, encryption: encryption)
                 }
                 .keyboardShortcut(",")
                 MenuRow("Install Command-Line Tool…", systemImage: "terminal") {
