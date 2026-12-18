@@ -334,9 +334,8 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        // A grouped form scrolls, so the window can be shorter than everything in it.
-        .frame(minWidth: 460, idealWidth: 460, maxWidth: 720, minHeight: 300, idealHeight: 600, maxHeight: .infinity)
-        .settingsWindowFitsScreen()
+        // Fills the window (`SettingsWindow`), scrolling when it's shorter than the form.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: app.signedInHandle) { await encryption.refresh() }
         .onAppear { app.reloadConfig() }
         .confirmationDialog("Sign out of ATDrive?", isPresented: $confirmingSignOut) {
