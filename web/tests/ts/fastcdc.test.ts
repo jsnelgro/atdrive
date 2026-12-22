@@ -10,6 +10,38 @@ const SMALL: ChunkSizes = { minSize: 4 << 10, averageSize: 16 << 10, maxSize: 64
 const SEED = Uint8Array.from({ length: 32 }, (_, i) => i)
 const M64 = (1n << 64n) - 1n
 
+it('owns the unfinished tail when the caller reuses a read buffer', async () => {
+  const chunker = new Chunker(await gearTable())
+  const bytes = new Uint8Array([1, 2, 3])
+  expect(chunker.update(bytes)).toEqual([])
+  bytes.fill(4)
+  expect(chunker.finish()).toEqual(new Uint8Array([1, 2, 3]))
+})
+
+it('keeps the original sizes and bytes across several updates and chunk boundaries', async () => {
+  const sizes = { ...SMALL }
+  const data = randomData(256 << 10, 17n)
+  const gear = await gearTable()
+  const expected = new Chunker(gear, SMALL)
+  const actual = new Chunker(gear, sizes)
+  sizes.maxSize = 8
+  const buffer = Buffer.alloc(8192)
+  const chunks: Uint8Array[] = []
+  for (let offset = 0; offset < data.length; offset += buffer.length) {
+    buffer.set(data.subarray(offset, offset + buffer.length))
+    chunks.push(...actual.update(buffer))
+    buffer.fill(0)
+  }
+  const last = actual.finish()
+  if (last) chunks.push(last)
+  const reference = expected.update(data)
+  const tail = expected.finish()
+  if (tail) reference.push(tail)
+  expect(chunks.map((c) => c.length)).toEqual(reference.map((c) => c.length))
+  expect(Buffer.concat(chunks).equals(data)).toBe(true)
+  expect(Object.isFrozen(STANDARD)).toBe(true)
+})
+
 /** SplitMix64, 8 little-endian bytes per step (`ChunkerTests.randomData`). */
 function randomData(count: number, seed: bigint): Uint8Array {
   const out = new Uint8Array(count + 8)
