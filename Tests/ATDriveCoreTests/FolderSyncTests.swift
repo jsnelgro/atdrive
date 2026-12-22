@@ -445,6 +445,30 @@ import Testing
         #expect(try await driveFiles() == ["Thumbs.db"])
     }
 
+    @Test(arguments: [false, true])
+    func anEditDuringFetchSurvivesARemoteRename(remoteEdit: Bool) async throws {
+        try write("before.txt", "base")
+        let sync = try open()
+        try await sync.sync()
+        try await other.move(try await node("/before.txt"), to: nil, as: "after.txt")
+        if remoteEdit { try await put("/after.txt", "edited elsewhere") }
+
+        let file = folder.appendingPathComponent("before.txt")
+        pds.meanwhile(before: "com.atproto.space.listRepoOps") {
+            try Data("edited here".utf8).write(to: file)
+        }
+        try await sync.sync()
+        pds.onRequest = nil
+        #expect(read("before.txt") == "edited here")
+
+        try await sync.sync()
+        let contents = Set(try localFiles().compactMap { read($0) })
+        let expected: Set<String> = remoteEdit ? ["edited here", "edited elsewhere"] : ["edited here"]
+        #expect(contents == expected)
+        #expect(read("after.txt") == (remoteEdit ? "edited elsewhere" : "edited here"))
+        try await expectSettled(sync)
+    }
+
     @Test func aFileEditedDuringItsDownloadIsNotOverwritten() async throws {
         try write("busy.txt", "v1")
         let sync = try open()

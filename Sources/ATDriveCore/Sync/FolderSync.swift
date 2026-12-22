@@ -510,7 +510,14 @@ final class SyncRun {
             try JSONEncoder().encode(journal).write(to: URL(fileURLWithPath: folder.journal), options: .atomic)
             for localID in moving {
                 let to = "\(folder.staging)/\(tokens[localID]!)"
-                if LocalFS.move(currentPath(localID), to: to) {
+                let from = currentPath(localID)
+                // Moving children can change a folder's timestamps. A file, though,
+                // must still be the one we scanned before awaiting the drive.
+                if local.entries[localID]?.isFolder == false, LocalFS.status(from)?.stat != local.stats[localID] {
+                    block(mergedOf[localID]!, "it changed here since; trying again")
+                    continue
+                }
+                if LocalFS.move(from, to: to) {
                     staged[localID] = to
                 } else {
                     block(mergedOf[localID]!, "couldn't move it (\(LocalFS.errorDescription()))")
@@ -562,7 +569,23 @@ final class SyncRun {
                 staged[localID] = nil
                 localParent[localID] = parentLocal ?? nil
                 localName[localID] = entry.name
-                noteWritten(localID, at: target)
+                // A rename changes ctime, but says nothing about the bytes. Only
+                // trust a new stat for replacement after checking those bytes.
+                if entry.isFolder {
+                    stats[localID] = LocalFS.status(target)?.stat
+                } else if pending[id]?.contains(.download) == true {
+                    guard let moved = LocalFS.status(target), moved.kind == .file,
+                        let expected = local.entries[localID]?.sha256,
+                        (try? LocalFS.sha256(target)) == expected, LocalFS.status(target)?.stat == moved.stat
+                    else {
+                        block(id, "it changed here since; trying again")
+                        continue
+                    }
+                    stats[localID] = moved.stat
+                } else {
+                    // In a rename-only pass, let the next scan verify the contents.
+                    stats[localID]?.changed = 0
+                }
                 log(SyncEvent(.movedHere, "/" + local.paths[localID]!, display(id)))
             } else {
                 guard LocalFS.makeFolder(target) else {
