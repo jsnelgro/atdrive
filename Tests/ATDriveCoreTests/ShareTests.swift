@@ -134,6 +134,77 @@ import Testing
         #expect(mount.name == "photos")
     }
 
+    @Test(arguments: [false, true])
+    func retrySharesTheLatestVersionOfAnAlreadyCopiedFile(plain: Bool) async throws {
+        if plain && !TestMode.encrypted { return }
+        let (photos, _) = try await populate()
+        var expected = try await listing()
+        // Settings, mount, then four of the five descendants.
+        pds.failingAfter["com.atproto.space.applyWrites"] = 6
+        await #expect(throws: (any Error).self) { try await joined.share(photos, plain: plain) }
+        pds.failingAfter = [:]
+        let during = try await joined.update(nil)
+        let pending = try #require(during.home.tree.nodes.values.first { $0.record.transfer?.source == photos.id })
+        let partial = try #require(during.mounts[pending.id]?.snapshot)
+        let copied = try #require(partial.tree.nodes.values.first { !$0.isFolder })
+        let original = try #require(during.home.tree.nodes[copied.id])
+        let updated = try await home.upload(
+            try file("latest"), as: original.name, in: original.record.parent, replacing: original)
+        expected[during.home.tree.path(of: original).description] = "latest"
+
+        let restarted = JoinedDrive(home: home, access: pds.access())
+        let mount = try await restarted.share(photos, plain: plain)
+        let after = try await restarted.update(nil)
+        let shared = try #require(after.mounts[mount.id]?.snapshot)
+        #expect(mount.id == pending.id)
+        #expect(after.home.tree.nodes[mount.id]?.record.transfer == nil)
+        #expect(shared.tree.nodes.count == 5)
+        #expect(shared.tree.nodes[original.id]?.record.sha256 == updated.record.sha256)
+        #expect(try await listing() == expected)
+    }
+
+    @Test func interruptionBetweenTheLastDeleteBatchAndPublishingTheMount() async throws {
+        let (photos, _) = try await populate()
+        let expected = try await listing()
+        // Settings, mount, five copies and one batch retiring the descendants.
+        pds.failingAfter["com.atproto.space.applyWrites"] = 8
+        await #expect(throws: (any Error).self) { try await joined.share(photos) }
+        pds.failingAfter = [:]
+        let homeTree = try await home.tree()
+        #expect(homeTree.nodes[photos.id] != nil)
+        #expect(homeTree.descendants(of: photos.id).isEmpty)
+        let restarted = JoinedDrive(home: home, access: pds.access())
+        let mount = try await restarted.share(photos)
+        #expect(try await restarted.tree().descendants(of: mount.id).count == 5)
+        #expect(try await listing() == expected)
+    }
+
+    @Test func decoratedNamesDoNotIdentifyTransfers() async throws {
+        let (photos, _) = try await populate()
+        let other = try await home.createFolder(named: JoinedDrive.sharingName(photos.name), in: nil)
+        _ = try await home.upload(try file("different share"), as: "keep.txt", in: other.id)
+        let unrelatedMount = try await joined.share(other)
+        let sibling = try await home.createFolder(named: JoinedDrive.unmountingName(photos.name), in: nil)
+        let keep = try await home.upload(try file("ordinary folder"), as: "keep.txt", in: sibling.id)
+        let before = try await listing()
+
+        pds.failingAfter["com.atproto.space.applyWrites"] = 4
+        await #expect(throws: (any Error).self) { try await joined.share(photos) }
+        pds.failingAfter = [:]
+        let mount = try await joined.share(photos)
+        #expect(mount.id != unrelatedMount.id)
+        #expect(mount.record.mount?.space != unrelatedMount.record.mount?.space)
+        pds.failingAfter["com.atproto.space.applyWrites"] = 3
+        await #expect(throws: (any Error).self) { try await joined.unshare(mount) }
+        pds.failingAfter = [:]
+        try await JoinedDrive(home: home, access: pds.access()).unshare(mount)
+        let after = try await home.tree()
+        #expect(after.nodes[unrelatedMount.id]?.cid == unrelatedMount.cid)
+        #expect(after.nodes[sibling.id]?.cid == sibling.cid)
+        #expect(after.nodes[keep.id]?.cid == keep.cid)
+        #expect(try await listing() == before)
+    }
+
     @Test func refusesWhatCantBeShared() async throws {
         let (photos, _) = try await populate()
         let mount = try await joined.share(photos)
@@ -168,6 +239,25 @@ import Testing
         #expect(try await listing() == before)
         let file = try #require(try await joined.tree().locate(DrivePath("/notes.txt")))
         #expect(!file.isMount && !file.isFolder)
+    }
+
+    @Test func aSingleFileEditedBeforeTheFinalHomeTransactionCanBeRetried() async throws {
+        let (_, notes) = try await populate()
+        let mount = try await joined.share(notes)
+        pds.failingAfter["com.atproto.space.applyWrites"] = 1
+        await #expect(throws: (any Error).self) { try await joined.unshare(mount) }
+        pds.failingAfter = [:]
+        let during = try await home.tree()
+        let copy = try #require(during.nodes.values.first { $0.record.transfer?.source == mount.id })
+        #expect(during.nodes[mount.id] != nil)
+        _ = try await joined.upload(try file("after copy"), as: notes.name, in: nil, replacing: mount)
+        try await JoinedDrive(home: home, access: pds.access()).unshare(mount)
+        let after = try await home.tree()
+        #expect(after.nodes[mount.id] == nil)
+        #expect(after.nodes[copy.id]?.record.transfer == nil)
+        #expect(after.nodes[copy.id]?.name == notes.name)
+        #expect(after.nodes.count == during.nodes.count - 1)
+        #expect(try await listing()["/notes.txt"] == "after copy")
     }
 
     @Test(arguments: [false, true], [false, true])
@@ -226,8 +316,45 @@ import Testing
         pds.failingAfter["com.atproto.space.applyWrites"] = 3
         await #expect(throws: (any Error).self) { try await joined.unshare(mount) }
         pds.failingAfter = [:]
-        try await joined.unshare(mount)
+        let partial = try await home.tree().nodes.values.filter { $0.record.transfer != nil }
+        #expect(partial.count == 3)
+        try await JoinedDrive(home: home, access: pds.access()).unshare(mount)
+        let after = try await home.tree()
+        #expect(partial.allSatisfy { after.nodes[$0.id] != nil })
+        #expect(after.nodes.count == before.count)
         #expect(try await listing() == before)
+    }
+
+    @Test(arguments: [false, true])
+    func unshareRetryChecksBothEndsOfAPartialCopy(editDestination: Bool) async throws {
+        let (photos, _) = try await populate()
+        var expected = try await listing()
+        let mount = try await joined.share(photos)
+        let share = try #require(joined.drive(ofMount: mount.id))
+        pds.failingAfter["com.atproto.space.applyWrites"] = 5
+        await #expect(throws: (any Error).self) { try await joined.unshare(mount) }
+        pds.failingAfter = [:]
+        let during = try await home.tree()
+        let copy = try #require(during.nodes.values.first { !$0.isFolder && $0.record.transfer != nil })
+        let id = try #require(copy.record.transfer?.source)
+        let source = try await share.tree()
+        let original = try #require(source.nodes[id])
+        let restarted = JoinedDrive(home: home, access: pds.access())
+        if editDestination {
+            let edit = try await home.upload(try file("mine"), as: copy.name, in: copy.record.parent, replacing: copy)
+            await #expect(throws: ATDriveError.self) { try await restarted.unshare(mount) }
+            #expect(try await home.tree().nodes[copy.id]?.cid == edit.cid)
+            #expect(try await share.tree().nodes[id]?.cid == original.cid)
+        } else {
+            let edit = try await share.upload(
+                try file("changed"), as: original.name, in: original.record.parent, replacing: original)
+            expected["/photos" + source.path(of: original).description] = "changed"
+            try await restarted.unshare(mount)
+            let after = try await home.tree()
+            #expect(after.nodes[copy.id]?.record.sha256 == edit.record.sha256)
+            #expect(after.nodes.count == expected.count)
+            #expect(try await listing() == expected)
+        }
     }
 
     @Test func endingSharingPutsSharesBackInTheDrive() async throws {
