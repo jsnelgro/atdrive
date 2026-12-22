@@ -523,6 +523,9 @@ extension Drive {
         let device = before.identity.flatMap { snapshot.repo.cid(Lexicon.device, $0.id) }
         guard before.needsRefresh || settings != before.settingsRecord || device != before.deviceRecord else { return }
         keys.update { $0.needsRefresh = true }
+        // A wiped repo still has a revision. Return its empty snapshot so sync can
+        // recognize the missing drive, keeping writes blocked until settings return.
+        guard settings != nil else { return }
         guard let records = try await keyRecords(markers: false) else { throw DriveAccessError.noDrive }
         do {
             _ = try open(records)
