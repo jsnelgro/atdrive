@@ -1124,29 +1124,28 @@ try {
     const endpoint = pds.url + '/xrpc/com.atproto.repo.uploadBlob**'
     const names = ['cancel-a.bin', 'cancel-b.bin', 'cancel-c.bin']
     const panel = signedIn.locator('.uploads')
-    let unblock!: () => void
-    const held = new Promise<void>((resolve) => { unblock = resolve })
     let requests = 0
     await signedIn.route(endpoint, async (route) => {
-      if (route.request().method() === 'POST') {
-        requests++
-        await held
-      }
-      await route.continue()
+      if (route.request().method() !== 'POST') return route.continue()
+      // Keep the request pending. The browser aborts it when the user cancels.
+      requests++
     })
     try {
       await chooseFiles(signedIn, { files: names.map((name, i) => ({ name, contents: noise(3, i + 1) })) })
       // Both slots are occupied by one-blob files. The third is still waiting.
       for (const start = Date.now(); requests < 2 && Date.now() - start < 10_000;) await signedIn.waitForTimeout(50)
       expect(requests === 2, 'both blob requests started')
-      await panel.getByText('Waiting', { exact: true }).waitFor({ timeout: 10_000 })
-      for (const name of names) await panel.getByRole('button', { name: 'Cancel ' + name, exact: true }).click()
-      await panel.getByText('Cancelled', { exact: true }).first().waitFor({ timeout: 10_000 })
+      const waiting = panel.locator('.upload-item').filter({ hasText: 'Waiting' })
+      const queued = await waiting.locator('.upload-name').textContent({ timeout: 10_000 })
+      await waiting.locator('.cancel').click()
+      for (const name of names) {
+        if (name !== queued) await panel.getByRole('button', { name: 'Cancel ' + name, exact: true }).click()
+      }
+      await panel.getByText('Cancelled', { exact: true }).nth(2).waitFor({ timeout: 10_000 })
+      expect(requests === 2, 'the queued file never started')
     } finally {
-      unblock()
       await signedIn.unroute(endpoint)
     }
-    await panel.getByText('Cancelled', { exact: true }).nth(2).waitFor({ timeout: 10_000 })
     const nodes = await nodesByName(alice, home.space)
     expect(names.every((name) => !nodes[name]), 'no cancelled file was published')
     await panel.getByRole('button', { name: 'Close' }).click()
