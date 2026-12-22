@@ -309,7 +309,7 @@ extension Drive {
     private func deleteBatch(_ groups: [[SpaceWrite]], counting collection: String?) async throws -> Int {
         let writes = groups.flatMap { $0 }
         do {
-            try await client.applySpaceWrites(space: space, repo: owner, writes: writes)
+            try await apply(writes)
             return writes.filter { collection == nil || $0.collection == collection }.count
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             if groups.count > 1 {
