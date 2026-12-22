@@ -22,6 +22,7 @@ export const storeHandlers: Pick<
   | 'store:wantSync'
 > = {
   'store:open': guard(async ({ account }) => {
+    enableCache(false)
     await call('open', { account })
     enableCache(true)
   }),

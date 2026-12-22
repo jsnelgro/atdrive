@@ -74,12 +74,20 @@ export function wipe(sql: Sql): void {
  * whatever was written after a sign-out wiped it (a sync still under way then), which belongs
  * to no one. Says whether it wiped.
  */
-export function open(sql: Sql, account: string): { wiped: boolean } {
-  const [row] = sql.all<{ value: string }>(`SELECT value FROM meta WHERE key = 'account'`)
-  if (row?.value === account) return { wiped: false }
-  wipe(sql)
-  sql.run(`INSERT OR REPLACE INTO meta (key, value) VALUES ('account', ?)`, [account])
-  return { wiped: true }
+export function open(sql: Sql, did: string): { wiped: boolean } {
+  const wiped = account(sql) !== did
+  if (wiped) {
+    wipe(sql)
+    sql.run("INSERT INTO meta (key, value) VALUES ('account', ?)", [did])
+  }
+  // Shared by tabs and by successive database owners. Signing out clears meta, so even
+  // the same account signing back in won't inherit requests from the earlier session.
+  sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('session', ?)", [crypto.randomUUID()])
+  return { wiped }
+}
+
+export function session(sql: Sql): string | undefined {
+  return sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'session'")[0]?.value
 }
 
 export function account(sql: Sql): string | undefined {
@@ -242,16 +250,15 @@ export function chunkAdded(sql: Sql, cid: string, size: number, now = Date.now()
   sql.run(`INSERT OR REPLACE INTO chunks (cid, size, used) VALUES (?, ?, ?)`, [cid, size, now])
 }
 
-/** Marks chunks used now (one read from the cache, say). One the index lost is added back. */
-export function chunksUsed(sql: Sql, used: { cid: string; size: number }[], now = Date.now()): void {
-  sql.transaction(() => {
-    for (const { cid, size } of used)
-      sql.run(`INSERT INTO chunks (cid, size, used) VALUES (?, ?, ?) ON CONFLICT (cid) DO UPDATE SET used = excluded.used`, [
-        cid,
-        size,
-        now,
-      ])
-  })
+/** A delayed hit only updates existing entries. Return missing ones for an OPFS check. */
+export function chunksUsed(sql: Sql, used: { cid: string; size: number }[], now = Date.now()) {
+  if (!used.length) return []
+  const touched = sql.all<{ cid: string }>(
+    'UPDATE chunks SET used = ? WHERE cid IN (SELECT value FROM json_each(?)) RETURNING cid',
+    [now, JSON.stringify(used.map((c) => c.cid))],
+  )
+  const present = new Set(touched.map((c) => c.cid))
+  return used.filter((c) => !present.has(c.cid))
 }
 
 export function chunkRemoved(sql: Sql, cid: string): void {

@@ -147,6 +147,9 @@ function oauth(): OAuthClient {
 
 const accounts = store('account', (did: string) => did, (did) => did)
 
+/** Read afresh, since another tab may have signed in or out. */
+export const currentAccount = () => accounts.get('current')
+
 let current: OAuthSession | undefined
 
 /** The signed-in session, for the other services: requests to the account's PDS through it are
