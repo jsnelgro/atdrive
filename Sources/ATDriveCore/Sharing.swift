@@ -195,12 +195,20 @@ extension JoinedDrive {
         guard info.owner == owner else { throw SharingError.notYours(mount.name) }
         try await stopSharing(info)
         let snapshot = try await update(latestSnapshot)
-        guard let share = drive(ofMount: mount.id), let tree = snapshot.mounts[mount.id]?.snapshot?.tree else {
+        guard let state = snapshot.mounts[mount.id], state.problem == nil, state.space == info.space,
+            let share = drive(ofMount: mount.id), share.space == info.space, let source = state.snapshot,
+            let stored = snapshot.home.tree.nodes[mount.id]
+        else {
             throw ATDriveError.mountUnavailable(
                 path: mount.name, why: snapshot.mounts[mount.id]?.problem?.description ?? "it can't be read")
         }
-        try await unmount(
-            mount, share: share, shareTree: tree, file: snapshot.sharedFile(of: mount.id), joined: snapshot.tree)
+        guard source.verified, source.settings != nil, source.tree.unreadable.isEmpty,
+            source.settings?.file != true || snapshot.sharedFile(of: mount.id) != nil
+        else {
+            throw ATDriveError.mountUnavailable(
+                path: stored.name, why: "some records could not be verified or read. The private space was kept")
+        }
+        try await unmount(stored, share: share, source: source, snapshot: snapshot)
     }
 
     /// Nobody but its owner can read a space of this account's any more: `personalspace` (which
@@ -294,12 +302,8 @@ extension JoinedDrive {
             if state.readOnly {
                 try await home.delete([try homeNode(mount)])
             } else {
-                guard state.problem == nil, let share = drive(ofMount: id), let tree = state.snapshot?.tree else {
-                    throw ATDriveError.mountUnavailable(
-                        path: path, why: state.problem?.description ?? "it can't be read")
-                }
-                try await unmount(
-                    mount, share: share, shareTree: tree, file: snapshot.sharedFile(of: id), joined: snapshot.tree)
+                // Revoke access even if an incomplete copy has to stay private for a retry.
+                try await unshare(mount)
             }
             ended.append(path)
             snapshot = try await update(snapshot)
@@ -307,12 +311,11 @@ extension JoinedDrive {
         return ended
     }
 
-    /// Moves a share's contents back into the home drive, in the mount's place, and deletes its
-    /// space. `file`: the file a share of one file holds. What an interrupted run left half-copied
-    /// is deleted first.
-    private func unmount(_ mount: Node, share: Drive, shareTree: DriveTree, file: Node?, joined: DriveTree)
+    /// Account for every source node and recheck both sides before removing the space.
+    private func unmount(_ mount: Node, share: Drive, source: DriveSnapshot, snapshot: JoinedSnapshot)
         async throws
     {
+        let joined = snapshot.tree
         let parent = joined.parent(of: mount.id)
         let leftovers = joined.children(of: parent).filter {
             $0.name == Self.unmountingName(mount.name) && !$0.isMount
@@ -320,28 +323,44 @@ extension JoinedDrive {
         if !leftovers.isEmpty {
             try await home.delete(leftovers.flatMap { joined.descendants(of: $0.id) + [$0] })
         }
-        let top = shareTree.children(of: nil)
-        // Shares made before `DriveSettings.file`: one file of the mount's name.
-        let file =
-            file ?? top.first.flatMap { top.count == 1 && !$0.isFolder && $0.name == mount.name ? $0 : nil }
-        if let file {
-            // A shared file: it comes back as the file, copied before the mount goes.
-            let global = Node(id: NodeID.join(mount.id, file.id), cid: file.cid, record: file.record)
-            let copied = try await copy(
-                global, in: joined, from: share, to: home, parent: parent, as: Self.unmountingName(mount.name))
-            try await home.delete([try homeNode(mount)])
-            try await home.client.deleteSpace(share.space)
-            _ = try await home.move(copied, to: parent, as: mount.name)
-            return
+        let top = source.tree.children(of: nil)
+        var copies: [String: Node] = [:]
+        func copyBack(_ node: Node, into folder: String?, as name: String) async throws -> Node {
+            let global = Node(id: NodeID.join(mount.id, node.id), cid: node.cid, record: node.record)
+            return try await copy(global, in: joined, from: share, to: home, parent: folder, as: name) {
+                id, written in copies[id] = written
+            }
         }
-        let folder = try await home.createFolder(named: Self.unmountingName(mount.name), in: parent)
-        for child in shareTree.children(of: nil) {
-            let global = Node(id: NodeID.join(mount.id, child.id), cid: child.cid, record: child.record)
-            _ = try await copy(global, in: joined, from: share, to: home, parent: folder.id, as: child.name)
+        // Legacy shares of one file used the mount's name.
+        let legacy = top.first.flatMap { top.count == 1 && !$0.isFolder && $0.name == mount.name ? $0 : nil }
+        let name = Self.unmountingName(mount.name)
+        let root: Node
+        if let file = snapshot.sharedFile(of: mount.id) ?? legacy {
+            root = try await copyBack(file, into: parent, as: name)
+        } else {
+            root = try await home.createFolder(named: name, in: parent)
+            for child in top {
+                _ = try await copyBack(child, into: root.id, as: child.name)
+            }
         }
-        try await home.delete([try homeNode(mount)])
+
+        // Matching the returned CIDs also verifies the names and placement of the copies.
+        let destination = try await home.update(snapshot.home)
+        let complete = source.tree.nodes.allSatisfy { id, original in
+            guard let copy = copies[id], let saved = destination.tree.nodes[copy.id] else { return false }
+            return saved.cid == copy.cid && saved.record.kind == original.record.kind
+                && saved.record.size == original.record.size && saved.record.sha256 == original.record.sha256
+        }
+        guard complete, destination.verified, destination.tree.nodes[root.id]?.cid == root.cid,
+            destination.tree.nodes[mount.id]?.cid == mount.cid,
+            let revision = source.revision, try await share.latestRevision() == revision
+        else {
+            throw ATDriveError.mountUnavailable(
+                path: mount.name, why: "the share or its copy changed during unsharing. The private space was kept")
+        }
+        try await home.delete([mount])
         try await home.client.deleteSpace(share.space)
-        _ = try await home.move(folder, to: parent, as: mount.name)
+        _ = try await home.move(root, to: parent, as: mount.name)
     }
 
     static func unmountingName(_ name: String) -> String { "\(name) (unsharing…)" }
