@@ -120,6 +120,7 @@ struct NodePayload: Codable {
     var continuations: Int?
     var continuationsFrom: Int?
     var mount: MountInfo?
+    var transfer: NodeRecord.Transfer?
 
     init(_ record: NodeRecord) throws {
         name = record.name
@@ -135,6 +136,7 @@ struct NodePayload: Codable {
         continuations = record.hasContinuations ? record.continuations : nil
         continuationsFrom = record.hasContinuations ? record.continuationsFrom : nil
         mount = record.kind == .mount ? record.mount : nil
+        transfer = record.transfer
     }
 
     /// The record, its chunks put back together; `nil` if the blob refs beside it don't match
@@ -149,6 +151,7 @@ struct NodePayload: Codable {
         record.continuations = continuations
         record.continuationsFrom = continuationsFrom
         record.mount = kind == .mount ? mount : nil
+        record.transfer = transfer
         if kind == .mount, mount == nil { return nil }
         return record
     }

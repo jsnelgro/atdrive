@@ -545,7 +545,10 @@ public final class Drive: Sendable {
     /// written), so nothing is uploaded: only between spaces of the same mode (`copy` in
     /// `Mounts.swift` transfers the rest). `RecordAlreadyExists` if `id` is taken.
     @discardableResult
-    func writeCopy(of record: NodeRecord, id: String? = nil, in parent: String?, as name: String) async throws -> Node {
+    func writeCopy(
+        of record: NodeRecord, id: String? = nil, in parent: String?, as name: String,
+        replacing previous: Node? = nil, origin: CopyOrigin? = nil
+    ) async throws -> Node {
         try DrivePath.validate(name: name)
         var copy = NodeRecord(
             name: name, parent: parent, kind: record.kind, size: record.size, sha256: record.sha256,
@@ -553,8 +556,27 @@ public final class Drive: Sendable {
         copy.createdAt = record.createdAt
         copy.modifiedAt = record.modifiedAt
         copy.mount = record.mount
-        return try await commit(
-            change(.create, node: id ?? tids.next(), record: copy, .created, prev: nil, newContents: true))!
+        var write = change(
+            previous == nil ? .create : .update, node: previous?.id ?? id ?? tids.next(), record: copy,
+            previous == nil ? .created : .edited, prev: previous?.record.version, newContents: true)
+        write.record?.transfer = origin?.receipt(version: write.versionID)
+        return try await commit(write)!
+    }
+
+    struct CopyOrigin {
+        let operation: String
+        let source: String
+        let revision: String
+
+        init(_ node: Node, operation: String, source: String? = nil) {
+            self.operation = operation
+            self.source = source ?? node.id
+            revision = node.record.version ?? node.cid
+        }
+
+        func receipt(version: String) -> NodeRecord.Transfer {
+            NodeRecord.Transfer(operation: operation, source: source, sourceRevision: revision, writtenVersion: version)
+        }
     }
 
     /// Deletes nodes that moved to another space: recorded as `kind` (`.shared` keeps them out of

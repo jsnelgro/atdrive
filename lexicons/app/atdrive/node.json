@@ -86,8 +86,23 @@
             "type": "ref",
             "ref": "app.atdrive.defs#mount",
             "description": "Mounts: the space that appears here."
+          },
+          "transfer": {
+            "type": "ref",
+            "ref": "#transfer",
+            "description": "A sharing or unsharing operation and the revision copied. Stored alongside the other node fields, sealed on encrypted drives."
           }
         }
+      }
+    },
+    "transfer": {
+      "type": "object",
+      "required": ["operation", "source", "sourceRevision", "writtenVersion"],
+      "properties": {
+        "operation": { "type": "string", "description": "The new space key for a share or the temporary root ID for an unshare." },
+        "source": { "type": "string", "description": "The source node or mount ID." },
+        "sourceRevision": { "type": "string", "description": "The source version or, for a legacy record, its CID." },
+        "writtenVersion": { "type": "string", "description": "The destination version produced by this operation." }
       }
     }
   }

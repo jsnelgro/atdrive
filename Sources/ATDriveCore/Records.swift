@@ -116,6 +116,16 @@ public struct NodeRecord: Codable, Sendable, Equatable {
     public var continuationsFrom: Int?
     /// Mounts only: the space that appears here.
     public var mount: MountInfo?
+    /// Present on a pending transfer root and its copies. Only an active root can
+    /// authorize a retry. The destination ID is the record key.
+    var transfer: Transfer?
+
+    struct Transfer: Codable, Sendable, Equatable {
+        let operation: String
+        let source: String
+        let sourceRevision: String
+        let writtenVersion: String
+    }
 
     public init(
         name: String, parent: String?, kind: Kind, size: Int? = nil, sha256: String? = nil,
