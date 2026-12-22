@@ -170,6 +170,71 @@ import Testing
         }
     }
 
+    @Test(arguments: [true, false])
+    func syncRebasesAnEntireMovedSubtree(intoShare: Bool) async throws {
+        let (space, mount) = try await mountSpace("shared")
+        _ = try await joined.update(nil)
+        let root = try await joined.createFolder(named: "docs", in: intoShare ? nil : mount.id)
+        let sub = try await joined.createFolder(named: "sub", in: root.id)
+        let draft = try await joined.upload(try file("before"), as: "draft", in: sub.id)
+        let keep = try await joined.upload(try file("unchanged"), as: "keep", in: sub.id)
+        let obsolete = Set([root.id, sub.id, draft.id, keep.id])
+        let sync = try sync()
+        try await sync.sync()
+        let source = intoShare ? "docs" : "shared/docs"
+        let destination = intoShare ? "shared/docs" : "docs"
+        let moved = folder.appendingPathComponent(destination)
+        try FileManager.default.moveItem(at: folder.appendingPathComponent(source), to: moved)
+        try Data("after editing".utf8).write(to: moved.appendingPathComponent("sub/draft"))
+        try Data("brand new".utf8).write(to: moved.appendingPathComponent("sub/new"))
+        try await sync.sync()
+
+        let tree = try await joined.tree()
+        let target = try #require(try tree.locate(DrivePath(destination + "/sub")))
+        #expect(NodeID.split(target.id).mount == (intoShare ? mount.id : nil))
+        let children = tree.children(of: target.id)
+        #expect(children.map(\.name).sorted() == ["draft", "keep", "new"])
+        let expected = ["draft": "after editing", "keep": "unchanged", "new": "brand new"]
+        for child in children {
+            #expect(child.record.parent == target.id)
+            #expect(NodeID.split(child.id).mount == (intoShare ? mount.id : nil))
+            #expect(try await contents(child) == expected[child.name])
+        }
+        let old = try await (intoShare ? home : space).tree()
+        #expect(old.nodes.values.allSatisfy(\.isMount))
+        let saved = try #require(try StateFolder(root: sync.root).load())
+        #expect(Set(saved.items.keys) == Set(tree.nodes.keys))
+        #expect(obsolete.isDisjoint(with: saved.items.keys))
+        for (id, item) in saved.items { #expect(item.parent == tree.parent(of: id)) }
+
+        pds.resetCounts()
+        #expect(try await sync.sync().changes == 0)
+        #expect(pds.uploads == 0 && pds.downloads == 0 && pds.count("com.atproto.space.applyWrites") == 0)
+    }
+
+    @Test func aFailedChildUploadKeepsTheMovedParentsNewIdentity() async throws {
+        let (_, mount) = try await mountSpace("shared")
+        _ = try await joined.update(nil)
+        let root = try await joined.createFolder(named: "docs", in: mount.id)
+        let inside = try await joined.createFolder(named: "sub", in: root.id)
+        let sync = try sync()
+        try await sync.sync()
+        let moved = folder.appendingPathComponent("docs")
+        try FileManager.default.moveItem(at: folder.appendingPathComponent("shared/docs"), to: moved)
+        try Data("retry".utf8).write(to: moved.appendingPathComponent("sub/child"))
+        pds.failingAfter["com.atproto.repo.uploadBlob"] = 0
+        await #expect(throws: XRPCError.self) { try await sync.sync() }
+        pds.failingAfter.removeAll()
+        let saved = try #require(try StateFolder(root: sync.root).load())
+        #expect(saved.items[root.id] == nil && saved.items[inside.id] == nil)
+        let sub = try #require(try await home.tree().locate(DrivePath("/docs/sub")))
+        #expect(saved.items[sub.id]?.parent == sub.record.parent)
+        try await sync.sync()
+        let children = try await home.tree().children(of: sub.id)
+        #expect(children.map(\.name) == ["child"])
+        #expect(try await sync.sync().changes == 0)
+    }
+
     @Test func syncsAcrossMounts() async throws {
         let (space, mount) = try await mountSpace("shared")
         _ = try await joined.update(nil)
