@@ -146,7 +146,7 @@ public final class FolderSync {
     public func sync(checkRemote: Bool = true, downloading: Bool = true) async throws -> Result {
         guard LocalFS.isFolder(root) else { throw SyncError.folderMissing(root) }
         guard LocalFS.exists(folder.stateFile) else { throw SyncError.stateMissing(root) }
-        recoverStaging()
+        try folder.recoverStaging()
         try? FileManager.default.removeItem(atPath: folder.downloads)
 
         // The ignore rules come from the folder as it is now, and go for all three views alike.
@@ -210,9 +210,9 @@ public final class FolderSync {
             plan: plan, base: base, local: local, remote: view, root: root, folder: folder, drive: drive,
             snapshot: snapshot
         ) { [unowned self] in self.report($0) }
+        try run.arrangeFolder()
         var failure: Error?
         do {
-            try run.arrangeFolder()
             try await run.updateDrive()
             if downloading { try await run.download() }
         } catch {
@@ -330,28 +330,6 @@ public final class FolderSync {
                 report(SyncEvent(.unreadable, "/" + place, "it's in a folder that can't be read"))
             }
         }
-    }
-
-    /// Puts back anything left mid-move by a pass that was killed: at its old path if that's
-    /// free, else at the top as `name (recovered)`.
-    private func recoverStaging() {
-        guard let tokens = try? FileManager.default.contentsOfDirectory(atPath: folder.staging) else { return }
-        let journal =
-            (FileManager.default.contents(atPath: folder.journal)).flatMap {
-                try? JSONDecoder().decode([String: String].self, from: $0)
-            } ?? [:]
-        for token in tokens {
-            let from = "\(folder.staging)/\(token)"
-            if let original = journal[token], LocalFS.isFolder("\(root)/\(original)".parentPathAbsolute),
-                LocalFS.move(from, to: "\(root)/\(original)")
-            {
-                continue
-            }
-            let name = journal[token].map { String($0.split(separator: "/").last ?? "item") } ?? token
-            let recovered = ConflictName.make(for: name) { LocalFS.exists("\(root)/\($0)") }
-            LocalFS.move(from, to: "\(root)/\(recovered)")
-        }
-        try? FileManager.default.removeItem(atPath: folder.journal)
     }
 }
 
@@ -529,7 +507,7 @@ final class SyncRun {
                 tokens[localID] = token
                 journal[token] = local.paths[localID]
             }
-            try JSONEncoder().encode(journal).write(to: URL(fileURLWithPath: folder.journal))
+            try JSONEncoder().encode(journal).write(to: URL(fileURLWithPath: folder.journal), options: .atomic)
             for localID in moving {
                 let to = "\(folder.staging)/\(tokens[localID]!)"
                 if LocalFS.move(currentPath(localID), to: to) {
@@ -539,19 +517,6 @@ final class SyncRun {
                 }
             }
         }
-        defer {
-            // Never leave anything in staging: it would look deleted.
-            for (localID, path) in staged {
-                let original = absolute(local.paths[localID]!)
-                if LocalFS.isFolder(original.parentPathAbsolute), LocalFS.move(path, to: original) { continue }
-                let name = localName[localID]!
-                LocalFS.move(path, to: absolute(ConflictName.make(for: name) { LocalFS.exists(self.absolute($0)) }))
-            }
-            staged = [:]
-            try? FileManager.default.removeItem(atPath: folder.staging)
-            try? FileManager.default.removeItem(atPath: folder.journal)
-        }
-
         // Delete what's gone: deepest first, and only if unchanged since the folder was listed.
         let doomed = local.entries.keys.filter { mergedOf[$0] == nil && !local.frozen.contains($0) }
             .sorted { local.paths[$0]!.depth > local.paths[$1]!.depth }
@@ -613,6 +578,10 @@ final class SyncRun {
             }
             changes += 1
             finish(id, .local)
+        }
+        if !moving.isEmpty {
+            try folder.recoverStaging()
+            staged.removeAll()
         }
     }
 
@@ -859,14 +828,6 @@ final class SyncRun {
                 sha256: entry.isFolder ? nil : nodes[nodeID]?.record.sha256 ?? entry.sha256, stat: stat)
         }
         return items
-    }
-}
-
-extension String {
-    /// The folder an absolute path is in.
-    var parentPathAbsolute: String {
-        let parent = parentPath
-        return parent.isEmpty ? "/" : parent
     }
 }
 

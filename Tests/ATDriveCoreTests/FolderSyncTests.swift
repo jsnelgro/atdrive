@@ -696,6 +696,55 @@ import Testing
         try await expectSettled(sync)
     }
 
+    @Test func failedRecoveryKeepsTheJournalAndTheOnlyCopy() async throws {
+        try write("a.txt", "only copy")
+        let sync = try open()
+        try await sync.sync()
+        let state = StateFolder(root: sync.root)
+        try FileManager.default.createDirectory(atPath: state.staging, withIntermediateDirectories: true)
+        try move("a.txt", ".atdrive/staging/1")
+        let journal = try JSONEncoder().encode(["1": "a.txt"])
+        try journal.write(to: URL(fileURLWithPath: state.journal))
+
+        for _ in 0..<2 {
+            var attempts: [String] = []
+            #expect(throws: SyncError.recoveryFailed(staged: "\(state.staging)/1", destination: "\(sync.root)/a.txt")) {
+                try state.recoverStaging { _, destination in
+                    attempts.append(destination)
+                    return false
+                }
+            }
+            #expect(attempts.count == 2)
+            #expect(read(".atdrive/staging/1") == "only copy")
+            #expect(try Data(contentsOf: URL(fileURLWithPath: state.journal)) == journal)
+        }
+        // A broken journal must also stop the pass before a missing a.txt becomes a deletion.
+        try write(".atdrive/staging.json", "{")
+        let writes = pds.opCount
+        await #expect(throws: DecodingError.self) { try await sync.sync() }
+        #expect(pds.opCount == writes)
+        #expect(read(".atdrive/staging/1") == "only copy")
+        try journal.write(to: URL(fileURLWithPath: state.journal))
+        try await sync.sync()
+        #expect(read("a.txt") == "only copy")
+        #expect(!LocalFS.exists(state.staging))
+        #expect(!LocalFS.exists(state.journal))
+        try await expectSettled(sync)
+    }
+
+    @Test func restoringAMoveNeverReplacesACompetingFile() throws {
+        try write(".atdrive/staging/1", "staged")
+        let state = StateFolder(root: folder.path)
+        try JSONEncoder().encode(["1": "a.txt"]).write(to: URL(fileURLWithPath: state.journal))
+        try write("a.txt", "new arrival")
+        try state.recoverStaging()
+        #expect(read("a.txt") == "new arrival")
+        let files = try localFiles()
+        #expect(files.count == 2)
+        let recovered = try #require(files.first { $0.hasPrefix("a (conflicted copy") })
+        #expect(read(recovered) == "staged")
+    }
+
     @Test func recoversFromAKilledMove() async throws {
         try write("a.txt", "a")
         let sync = try open()
