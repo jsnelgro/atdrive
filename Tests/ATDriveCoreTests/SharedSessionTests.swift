@@ -1,11 +1,11 @@
 import Foundation
 import Testing
 
+@testable import ATDriveCore
+
 #if canImport(FoundationNetworking)
     import FoundationNetworking
 #endif
-
-@testable import ATDriveCore
 
 /// One session used by several processes (the Mac app, its Finder extension, the `atdrive`
 /// inside the app): a refresh token works only once, so they mustn't each refresh with it.
@@ -107,7 +107,9 @@ import Testing
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
             try change()
             let reply = #"{"access_token":"a","token_type":"DPoP","refresh_token":"r","sub":"did:plc:test"}"#
-            return (Data(reply.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (Data(reply.utf8), response)
         }
     }
 
@@ -126,6 +128,19 @@ import Testing
             try await manager.refresh(expiredAccessToken: session.accessJwt)
         }
         #expect(try store.load() == replacement)
+        #expect(await manager.session == session)
+    }
+
+    @Test func aLateRefreshCannotOverwriteNewerTokensForTheSameLogin() async throws {
+        var next = session
+        next.accessJwt = "already-rotated"
+        next.refreshJwt = "another-token"
+        let transport = DuringRefresh { [store, next] in try store.save(next) }
+        let manager = SessionManager(session, store: store, transport: transport)
+        await #expect(throws: ATDriveError.sessionEnded) {
+            try await manager.refresh(expiredAccessToken: session.accessJwt)
+        }
+        #expect(try store.load() == next)
         #expect(await manager.session == session)
     }
 
