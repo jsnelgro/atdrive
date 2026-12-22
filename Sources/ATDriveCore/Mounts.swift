@@ -747,6 +747,14 @@ public final class JoinedDrive: Sendable {
     /// it.
     @discardableResult
     public func move(_ node: Node, to parent: String?, as name: String) async throws -> Node {
+        try await moveWithReplacements(node, to: parent, as: name) { latest.value?.tree ?? DriveTree([]) }.node
+    }
+
+    /// A sync pass also needs the new joined ID and record of every copied descendant.
+    /// Ask for the current tree only when moving a folder between spaces.
+    func moveWithReplacements(
+        _ node: Node, to parent: String?, as name: String, currentTree: () -> DriveTree
+    ) async throws -> (node: Node, replacements: [String: Node]) {
         if node.isMount, let info = node.record.mount, info.owner != owner {
             let shown = latest.value?.tree.nodes[node.id]?.name ?? node.name
             guard name == shown else { throw SharingError.notYoursToRename(shown) }
@@ -756,17 +764,20 @@ public final class JoinedDrive: Sendable {
         if source === target {
             let moved = global(try await source.move(local, to: localParent, as: name), in: targetMount)
             if node.isMount, node.record.mount?.owner == owner { await nameShare(node.id, name) }
-            return node.isMount ? view(of: moved) : moved
+            return (node.isMount ? view(of: moved) : moved, [:])
         }
         guard !node.isMount else { throw SharingError.nested(name) }
-        let tree = latest.value?.tree ?? DriveTree([])
-        guard !tree.descendants(of: node.id).contains(where: \.isMount) else { throw SharingError.nested(name) }
-        let copied = try await copy(node, in: tree, from: source, to: target, parent: localParent, as: name)
+        let tree = node.isFolder ? currentTree() : DriveTree([node])
         let inside = node.isFolder ? tree.descendants(of: node.id) : []
+        guard !inside.contains(where: \.isMount) else { throw SharingError.nested(name) }
         let doomed = try (inside + [node]).map { try self.local($0, writing: true).1 }
+        var replacements: [String: Node] = [:]
+        let copied = try await copy(node, in: tree, from: source, to: target, parent: localParent, as: name) {
+            original, written in
+            replacements[NodeID.join(sourceMount, original)] = self.global(written, in: targetMount)
+        }
         try await source.delete(doomed)
-        _ = sourceMount
-        return global(copied, in: targetMount)
+        return (global(copied, in: targetMount), replacements)
     }
 
     /// A share of this account's gets `name` in its space too, so everyone who has it sees it
