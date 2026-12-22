@@ -225,7 +225,8 @@ extension JoinedDrive {
             throw ATDriveError.mountUnavailable(
                 path: mount.name, why: snapshot.mounts[mount.id]?.problem?.description ?? "it can't be read")
         }
-        guard source.verified, source.settings != nil, source.tree.unreadable.isEmpty,
+        guard snapshot.home.verified, snapshot.home.tree.unreadable.isEmpty,
+            source.verified, source.settings != nil, source.tree.unreadable.isEmpty,
             source.settings?.file != true || snapshot.sharedFile(of: mount.id) != nil
         else {
             throw ATDriveError.mountUnavailable(
@@ -391,7 +392,8 @@ extension JoinedDrive {
         }
 
         let destination = try await home.update(snapshot.home)
-        guard destination.verified, destination.tree.nodes[root.id]?.cid == root.cid,
+        guard destination.verified, destination.tree.unreadable.isEmpty,
+            destination.tree.nodes[root.id]?.cid == root.cid,
             destination.tree.descendants(of: root.id).count == (file == nil ? copies.count : 0),
             Self.verifiedCopies(Array(source.tree.nodes.values), copies, in: destination.tree),
             destination.tree.nodes[mount.id]?.cid == mount.cid,

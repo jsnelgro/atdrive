@@ -163,6 +163,22 @@ import Testing
         #expect(try await listing() == expected)
     }
 
+    @Test func interruptionBetweenTheLastDeleteBatchAndPublishingTheMount() async throws {
+        let (photos, _) = try await populate()
+        let expected = try await listing()
+        // Settings, mount, five copies and one batch retiring the descendants.
+        pds.failingAfter["com.atproto.space.applyWrites"] = 8
+        await #expect(throws: (any Error).self) { try await joined.share(photos) }
+        pds.failingAfter = [:]
+        let homeTree = try await home.tree()
+        #expect(homeTree.nodes[photos.id] != nil)
+        #expect(homeTree.descendants(of: photos.id).isEmpty)
+        let restarted = JoinedDrive(home: home, access: pds.access())
+        let mount = try await restarted.share(photos)
+        #expect(try await restarted.tree().descendants(of: mount.id).count == 5)
+        #expect(try await listing() == expected)
+    }
+
     @Test func decoratedNamesDoNotIdentifyTransfers() async throws {
         let (photos, _) = try await populate()
         let other = try await home.createFolder(named: JoinedDrive.sharingName(photos.name), in: nil)
@@ -223,6 +239,25 @@ import Testing
         #expect(try await listing() == before)
         let file = try #require(try await joined.tree().locate(DrivePath("/notes.txt")))
         #expect(!file.isMount && !file.isFolder)
+    }
+
+    @Test func aSingleFileEditedBeforeTheFinalHomeTransactionCanBeRetried() async throws {
+        let (_, notes) = try await populate()
+        let mount = try await joined.share(notes)
+        pds.failingAfter["com.atproto.space.applyWrites"] = 1
+        await #expect(throws: (any Error).self) { try await joined.unshare(mount) }
+        pds.failingAfter = [:]
+        let during = try await home.tree()
+        let copy = try #require(during.nodes.values.first { $0.record.transfer?.source == mount.id })
+        #expect(during.nodes[mount.id] != nil)
+        _ = try await joined.upload(try file("after copy"), as: notes.name, in: nil, replacing: mount)
+        try await JoinedDrive(home: home, access: pds.access()).unshare(mount)
+        let after = try await home.tree()
+        #expect(after.nodes[mount.id] == nil)
+        #expect(after.nodes[copy.id]?.record.transfer == nil)
+        #expect(after.nodes[copy.id]?.name == notes.name)
+        #expect(after.nodes.count == during.nodes.count - 1)
+        #expect(try await listing()["/notes.txt"] == "after copy")
     }
 
     @Test(arguments: [false, true], [false, true])
