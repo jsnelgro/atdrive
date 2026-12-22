@@ -181,6 +181,10 @@ import Testing
         let obsolete = Set([root.id, sub.id, draft.id, keep.id])
         let sync = try sync()
         try await sync.sync()
+        let from = intoShare ? home : space
+        let to = intoShare ? space : home
+        let fromBefore = try await from.update(nil)
+        let toBefore = try await to.update(nil)
         let source = intoShare ? "docs" : "shared/docs"
         let destination = intoShare ? "shared/docs" : "docs"
         let moved = folder.appendingPathComponent(destination)
@@ -200,9 +204,24 @@ import Testing
             #expect(NodeID.split(child.id).mount == (intoShare ? mount.id : nil))
             #expect(try await contents(child) == expected[child.name])
         }
-        let old = try await (intoShare ? home : space).tree()
-        let oldFiles = old.nodes.values.filter { !$0.isMount }
+        // Inspect every write, including intermediate copies later edited or removed.
+        let old = try await from.update(fromBefore)
+        for version in old.history.versions.values where fromBefore.history.versions[version.id] == nil {
+            #expect(version.record.change == .deleted)
+        }
+        let oldFiles = old.tree.nodes.values.filter { !$0.isMount }
         #expect(oldFiles.isEmpty)
+        let new = try await to.update(toBefore)
+        let docs = try #require(try tree.locate(DrivePath(destination)))
+        let newParent = NodeID.split(target.id).rkey
+        for version in new.history.versions.values where toBefore.history.versions[version.id] == nil {
+            guard let name = version.record.name else { continue }
+            switch name {
+            case "docs": #expect(version.record.parent == nil)
+            case "sub": #expect(version.record.parent == NodeID.split(docs.id).rkey)
+            default: #expect(version.record.parent == newParent)
+            }
+        }
         let saved = try #require(try StateFolder(root: sync.root).load())
         #expect(Set(saved.items.keys) == Set(tree.nodes.keys))
         #expect(obsolete.isDisjoint(with: saved.items.keys))

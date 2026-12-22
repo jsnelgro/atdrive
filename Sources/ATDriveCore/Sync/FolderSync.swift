@@ -655,13 +655,13 @@ final class SyncRun {
                 }
             }
             let node: Node
-            if let existing = nodes[id], remote.entries[id] != nil {
+            if let existing = nodes[id], let original = remote.entries[id] {
                 if !entry.isFolder, entry.sha256 != existing.record.sha256 {
                     guard let uploaded = try await upload(id, as: entry.name, in: parent, replacing: existing) else {
                         continue
                     }
                     node = uploaded
-                    if remote.entries[id]!.location != entry.location {
+                    if original.location != entry.location {
                         log(SyncEvent(.movedOnDrive, remote.tree.path(of: existing).description, display(id)))
                         changes += 1
                     }
@@ -670,8 +670,8 @@ final class SyncRun {
                     do {
                         let moved = try await drive.moveWithReplacements(existing, to: parent, as: entry.name) {
                             // Earlier steps can have moved children into or out of this subtree.
-                            wroteRemote ? DriveTree(Array(nodes.values), unreadable: Array(remote.tree.unreadable.values))
-                                : remote.tree
+                            guard wroteRemote else { return remote.tree }
+                            return DriveTree(Array(nodes.values), unreadable: Array(remote.tree.unreadable.values))
                         }
                         for (source, copy) in moved.replacements {
                             remember(copy, as: planIDs[source] ?? source)
@@ -720,25 +720,28 @@ final class SyncRun {
         }
         guard !doomed.isEmpty else { return }
         var all = doomed
-        for id in doomed where remote.entries[id]!.isFolder {
+        for id in doomed where remote.entries[id]?.isFolder == true {
             for inside in remote.tree.descendants(of: id)
             where remote.entries[inside.id] == nil && !remote.unknown.contains(inside.id) {
                 all.insert(inside.id)
             }
         }
         // Depth and log paths belong to the original tree. Delete the current IDs.
-        let paths = Dictionary(uniqueKeysWithValues: all.compactMap { id in
-            remote.tree.nodes[id].map { (id, remote.tree.path(of: $0)) }
-        })
-        let ordered = all.sorted {
-            (paths[$0]?.components.count ?? 0) > (paths[$1]?.components.count ?? 0)
-        }.compactMap { nodes[$0] }
-        try await drive.delete(ordered)
+        let deletions = try all.map { id -> (id: String, path: DrivePath, node: Node) in
+            guard let original = remote.tree.nodes[id], let current = nodes[id] else {
+                throw ATDriveError.notFound(id)
+            }
+            return (id, remote.tree.path(of: original), current)
+        }
+        let ordered = deletions.sorted { $0.path.components.count > $1.path.components.count }
+        try await drive.delete(ordered.map { $0.node })
         wroteRemote = true
         deletedThere = all
-        for id in doomed.sorted(by: { paths[$0]!.description < paths[$1]!.description }) {
-            if let parent = remote.entries[id]!.parent, doomed.contains(parent) { continue }  // reported with its folder
-            log(SyncEvent(.deletedFromDrive, paths[id]!.description))
+        let roots = deletions.filter {
+            doomed.contains($0.id) && remote.entries[$0.id]?.parent.map(doomed.contains) != true
+        }
+        for root in roots.sorted(by: { $0.path.description < $1.path.description }) {
+            log(SyncEvent(.deletedFromDrive, root.path.description))
             changes += 1
         }
     }
