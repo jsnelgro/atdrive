@@ -31,10 +31,17 @@ struct DriveKeys: Sendable {
     /// (`DriveSettings.formerKeys`).
     var former: Set<KeyID> = []
     var identity: DeviceIdentity?
-    /// The CIDs of this device's record and of the settings record when the drive was last
-    /// opened (or that was tried): when either changes, `refreshKeys` opens it again.
+    /// The record CIDs of the last resolved mode or known access problem. A failed
+    /// network read must never acknowledge a change.
     var deviceRecord: String?
     var settingsRecord: String?
+    /// Keep the last read state for the change feed, but stop writing as soon as a
+    /// settings change is observed. A successful open replaces this entire value.
+    var needsRefresh = false
+
+    func checkForWrites() throws {
+        if needsRefresh { throw DriveAccessError.notOpened }
+    }
     /// Why the last try to open the drive again failed, if it did.
     var problem: DriveAccessError?
 
@@ -434,6 +441,10 @@ extension Drive {
     public func open() async throws -> DriveMode {
         // Reading only: the settings markers aren't needed (`settingsRecord(markers:)`).
         guard let records = try await keyRecords(markers: false) else { throw DriveAccessError.noDrive }
+        return try open(records)
+    }
+
+    private func open(_ records: KeyRecords) throws -> DriveMode {
         do {
             if SealedRecord.isSealed(records.settings.value) {
                 try unlock(records)
@@ -452,6 +463,9 @@ extension Drive {
             keys.update {
                 $0.problem = error
                 $0.settingsRecord = records.settings.cid
+                let device = $0.identity.flatMap { records.devices[$0.id] }
+                $0.deviceRecord = device?.cid
+                $0.needsRefresh = false
                 // A drive that became encrypted is encrypted even if this device can't unlock it:
                 // it must stop writing plain records.
                 if $0.mode != .encrypted, SealedRecord.isSealed(records.settings.value) {
@@ -498,27 +512,23 @@ extension Drive {
 
     /// After an update: if the settings record or this device's record changed since the drive
     /// was opened (encryption turned on or off, or another device changed the keys), opens it
-    /// again. Returns whether how records are read changed. If opening fails, things stay as
-    /// they were (`accessProblem` says why): what can't be read stays unreadable, and is left
-    /// alone.
-    func refreshKeys(seeing snapshot: DriveSnapshot) async -> Bool {
+    /// again. A known access problem can be shown alongside unreadable records. An
+    /// incomplete read must propagate so the next update retries the same change.
+    func refreshKeys(seeing snapshot: DriveSnapshot) async throws {
         let before = keys.value
         // Only a drive that was opened follows changes: one told its mode or keys outright
         // (tests do that) keeps them.
-        guard before.mode != nil, before.settingsRecord != nil, snapshot.revision != nil else { return false }
+        guard before.mode != nil, before.settingsRecord != nil, snapshot.revision != nil else { return }
         let settings = snapshot.repo.cid(Lexicon.settings, Lexicon.settingsKey)
         let device = before.identity.flatMap { snapshot.repo.cid(Lexicon.device, $0.id) }
-        guard settings != before.settingsRecord || device != before.deviceRecord else { return false }
+        guard before.needsRefresh || settings != before.settingsRecord || device != before.deviceRecord else { return }
+        keys.update { $0.needsRefresh = true }
+        guard let records = try await keyRecords(markers: false) else { throw DriveAccessError.noDrive }
         do {
-            try await open()
-        } catch {
-            keys.update {
-                $0.deviceRecord = device
-                $0.settingsRecord = settings
-            }
+            _ = try open(records)
+        } catch is DriveAccessError {
+            // open recorded the access problem and the CIDs it actually inspected.
         }
-        let after = keys.value
-        return after.readState != before.readState || after.former != before.former
     }
 
     /// Believes the drive stopped being encrypted although its settings don't prove it
@@ -536,7 +546,10 @@ extension Drive {
 
     /// Why this device couldn't follow a change to the drive's mode or keys, if it couldn't: it
     /// goes on as before, and this is worth telling the user.
-    public var accessProblem: DriveAccessError? { keys.value.problem }
+    public var accessProblem: DriveAccessError? {
+        let state = keys.value
+        return state.needsRefresh ? .notOpened : state.problem
+    }
 
     /// Uses `keyring` from now on, as if unlocked with it. For tests, whose devices share one.
     func use(_ keyring: Keyring) {
