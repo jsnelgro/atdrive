@@ -428,7 +428,7 @@ update msg model =
             ( model, Cmd.none )
 
         SignOutDone _ ->
-            ( { model | account = Nothing, drive = Nothing, uploads = noUploads }, reply SignedOut )
+            ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
                 |> andThen (announce (Encode.object [ ( "type", Encode.string "signedOut" ) ]))
 
         Prepared { request, file } response ->
@@ -803,7 +803,9 @@ fromThePage toWorker model =
                 model
 
         SignOut ->
-            attempt SignOutDone (Auth.signOut {}) model
+            attempt SignOutDone
+                (Service.Upload.reset {} |> ConcurrentTask.andThen (\_ -> Auth.signOut {}))
+                (forgetAccount model)
 
         SyncNow { force } ->
             askSync force model
@@ -817,7 +819,7 @@ fromThePage toWorker model =
                     model.uploads
 
                 finished item =
-                    item.state /= Protocol.Queued && item.state /= Protocol.Sending
+                    item.state /= Protocol.Queued && item.state /= Protocol.Sending && item.state /= Protocol.Committing
 
                 items =
                     Dict.filter (\_ item -> not (finished item)) u.items
@@ -1048,16 +1050,16 @@ fromTheServices value model =
                     ( model, Cmd.none )
 
         Ok "uploading" ->
-            case Decode.decodeValue (Decode.map2 Tuple.pair (Decode.field "file" Decode.string) (Decode.field "done" Decode.int)) value of
-                Ok ( file, done ) ->
+            case Decode.decodeValue uploadProgress value of
+                Ok ( file, done, state ) ->
                     let
                         u =
                             model.uploads
                     in
                     case Dict.get file u.items of
                         Just item ->
-                            if item.state == Protocol.Sending then
-                                reportUploads { model | uploads = { u | items = Dict.insert file { item | done = done } u.items } }
+                            if item.state == Protocol.Sending || item.state == Protocol.Committing then
+                                reportUploads { model | uploads = { u | items = Dict.insert file { item | done = done, state = state } u.items } }
 
                             else
                                 ( model, Cmd.none )
@@ -1104,7 +1106,8 @@ fromTheServices value model =
 
                 Ok "signedOut" ->
                     -- In another tab: so here too.
-                    ( { model | account = Nothing, drive = Nothing, uploads = noUploads }, reply SignedOut )
+                    ( forgetAccount model, reply SignedOut )
+                        |> andThen (attempt Done (Service.Upload.reset {}))
 
                 Ok "status" ->
                     case ( model.drive, Decode.decodeValue (Decode.field "event" statusDecoder) value ) of
@@ -1293,8 +1296,11 @@ uploadReady batch response model =
         ( Just b, ConcurrentTask.UnexpectedError error ) ->
             failBatch batch b (unexpected error) model
 
+        ( Nothing, ConcurrentTask.Success ( handle, _ ) ) ->
+            -- The last file was cancelled or the account signed out while preparing.
+            attempt Done (Service.Upload.finish { upload = handle }) model
+
         ( Nothing, _ ) ->
-            -- Signed out meanwhile.
             ( model, Cmd.none )
 
 
@@ -1402,33 +1408,18 @@ fileUploaded batch file response model =
             let
                 after =
                     { b | running = b.running - 1 }
-
-                finished =
-                    List.isEmpty after.queue && after.running <= 0
             in
             ( { model
                 | uploads =
                     { u
                         | items = items
-                        , batches =
-                            if finished then
-                                Dict.remove batch u.batches
-
-                            else
-                                Dict.insert batch after u.batches
+                        , batches = Dict.insert batch after u.batches
                     }
               }
             , Cmd.none
             )
                 |> andThen (releaseFiles [ file ])
-                |> andThen
-                    (case ( finished, b.handle ) of
-                        ( True, Just handle ) ->
-                            attempt Done (Service.Upload.finish { upload = handle })
-
-                        _ ->
-                            \m -> ( m, Cmd.none )
-                    )
+                |> andThen finishIdleBatches
                 |> andThen
                     (if state == Protocol.Uploaded then
                         askSync True
@@ -1463,6 +1454,7 @@ cancelUpload id model =
             , Cmd.none
             )
                 |> andThen (releaseFiles [ id ])
+                |> andThen finishIdleBatches
                 |> andThen reportUploads
 
         Just Protocol.Sending ->
@@ -1481,6 +1473,49 @@ releaseFiles ids model =
 
     else
         attempt Done (Service.Upload.release { files = ids }) model
+
+
+{-| A batch can run out of files through cancellations alone. Drop it immediately,
+even when preparation hasn't returned its handle yet.
+-}
+finishIdleBatches : Model -> ( Model, Cmd Msg )
+finishIdleBatches model =
+    let
+        u =
+            model.uploads
+
+        ( idle, active ) =
+            Dict.partition (\_ b -> List.isEmpty b.queue && b.running == 0) u.batches
+    in
+    Dict.values idle
+        |> List.filterMap .handle
+        |> List.foldl
+            (\handle -> andThen (attempt Done (Service.Upload.finish { upload = handle })))
+            ( { model | uploads = { u | batches = active } }, Cmd.none )
+
+
+forgetAccount : Model -> Model
+forgetAccount model =
+    -- Late replies must never match a new account's batches.
+    { model | account = Nothing, drive = Nothing, uploads = { noUploads | next = model.uploads.next } }
+
+
+uploadProgress : Decode.Decoder ( String, Int, Protocol.UploadState )
+uploadProgress =
+    Decode.map3
+        (\file done committing ->
+            ( file
+            , done
+            , if committing then
+                Protocol.Committing
+
+              else
+                Protocol.Sending
+            )
+        )
+        (Decode.field "file" Decode.string)
+        (Decode.field "done" Decode.int)
+        (Decode.oneOf [ Decode.field "committing" Decode.bool, Decode.succeed False ])
 
 
 reportUploads : Model -> ( Model, Cmd Msg )

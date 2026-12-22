@@ -104,7 +104,7 @@ function expiry(token: string): number {
 
 /** A request to the signed-in account's own PDS, authenticated with its OAuth session. A body
  * of bytes is sent as it is (with the `content-type` in `headers`); any other, as JSON. */
-export async function ownCall(method: string, { params, body, headers }: Call = {}): Promise<Response> {
+export async function ownCall(method: string, { params, body, headers, signal }: Call & { signal?: AbortSignal } = {}): Promise<Response> {
   const url = new URL(`/xrpc/${method}`, 'http://pds')
   for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v)
   let response: Response
@@ -112,6 +112,7 @@ export async function ownCall(method: string, { params, body, headers }: Call = 
     const s = await signedIn()
     const raw = body instanceof Uint8Array
     response = await s.fetchHandler(url.pathname + url.search, {
+      signal,
       method: body === undefined ? 'GET' : 'POST',
       headers: { ...(body === undefined || raw ? {} : { 'content-type': 'application/json' }), ...headers },
       body: body === undefined ? undefined : raw ? (body.slice().buffer as ArrayBuffer) : JSON.stringify(body),

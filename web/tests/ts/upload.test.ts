@@ -7,7 +7,7 @@ import { cidForRawBytes } from '@atproto/lex-data'
 import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { chunkSealing, cryptoHandlers, decryptChunk } from '../../src/ts/services/crypto.ts'
-import { choose, network, store, uploadHandlers } from '../../src/ts/services/upload.ts'
+import { choose, network, reportUploading, store, uploadHandlers } from '../../src/ts/services/upload.ts'
 import { fromBase64 } from '../../src/ts/util/bytes.ts'
 import { Chunker, gearTable } from '../../src/ts/util/fastcdc.ts'
 
@@ -28,7 +28,9 @@ const never = new AbortController().signal
 
 let blobs: Map<string, Uint8Array>
 let sent: number
-beforeEach(() => {
+beforeEach(async () => {
+  await uploadHandlers['upload:reset']({})
+  reportUploading(() => {})
   blobs = new Map()
   sent = 0
   network.uploadBlob = async (bytes) => {
@@ -37,6 +39,75 @@ beforeEach(() => {
     blobs.set(cid, bytes.slice())
     return { cid, size: bytes.length }
   }
+})
+
+async function selectFile(size = 3) {
+  const [chosen] = choose([{ file: file(contents(size)), path: 'a.bin' }])
+  const prepared = await uploadHandlers['upload:prepare']({ known: [] })
+  if ('error' in prepared) throw new Error(prepared.error)
+  return { upload: prepared.upload, file: chosen!.id }
+}
+
+describe('the lifetime of a chosen file', () => {
+  const cancelled = { error: { kind: 'cancelled' } }
+  const gone = { error: { kind: 'gone' } }
+
+  it.each(['cancel', 'sign out'])('stops during the last blob even if the transport completes after %s', async (action) => {
+    const args = await selectFile()
+    const send = network.uploadBlob
+    let unblock!: () => void
+    const blocked = new Promise<void>((resolve) => { unblock = resolve })
+    let started!: (signal: AbortSignal | undefined) => void
+    const request = new Promise<AbortSignal | undefined>((resolve) => { started = resolve })
+    network.uploadBlob = async (bytes, signal) => {
+      started(signal)
+      await blocked
+      return send(bytes)
+    }
+    const pending = uploadHandlers['upload:store'](args)
+    const signal = await request
+    if (action === 'cancel') await uploadHandlers['upload:cancel'](args)
+    else await uploadHandlers['upload:reset']({})
+    unblock()
+    expect(await pending).toEqual(cancelled)
+    expect(signal?.aborted).toBe(true)
+    expect(await uploadHandlers['upload:beforeWrite']({ ...args, final: true })).toEqual(action === 'cancel' ? cancelled : gone)
+    if (action === 'sign out') {
+      const other = await selectFile()
+      expect(await uploadHandlers['upload:store']({ ...args, file: other.file })).toEqual(gone)
+    }
+  })
+
+  it('keeps a queued cancellation through an empty store and retry', async () => {
+    const args = await selectFile(0)
+    await uploadHandlers['upload:cancel'](args)
+    expect(await uploadHandlers['upload:store'](args)).toEqual(cancelled)
+    expect(await uploadHandlers['upload:store']({ ...args, forget: ['missing'] })).toEqual(cancelled)
+    expect(sent).toBe(0)
+  })
+
+  it('can stop after storing or writing continuations, before publishing the file', async () => {
+    const args = await selectFile()
+    expect(await uploadHandlers['upload:store'](args)).toMatchObject({ size: 3 })
+    expect(await uploadHandlers['upload:beforeWrite']({ ...args, final: false })).toBeUndefined()
+    await uploadHandlers['upload:cancel'](args)
+    expect(await uploadHandlers['upload:beforeWrite']({ ...args, final: true })).toEqual(cancelled)
+    await uploadHandlers['upload:release']({ files: [args.file] })
+    expect(await uploadHandlers['upload:beforeWrite']({ ...args, final: true })).toEqual(gone)
+  })
+
+  it('hands off to the final write, then allows cancellation again on a missing-blob retry', async () => {
+    const args = await selectFile()
+    const events: unknown[] = []
+    reportUploading((event) => events.push(event))
+    expect(await uploadHandlers['upload:store'](args)).toMatchObject({ size: 3 })
+    expect(await uploadHandlers['upload:beforeWrite']({ ...args, final: true })).toBeUndefined()
+    expect(events.at(-1)).toMatchObject({ file: args.file, committing: true })
+    await uploadHandlers['upload:cancel'](args)
+    expect(await uploadHandlers['upload:store']({ ...args, forget: ['missing'] })).toMatchObject({ size: 3 })
+    await uploadHandlers['upload:cancel'](args)
+    expect(await uploadHandlers['upload:beforeWrite']({ ...args, final: true })).toEqual(cancelled)
+  })
 })
 
 describe('storing a file', () => {
