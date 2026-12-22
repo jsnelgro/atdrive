@@ -27,7 +27,7 @@ public struct IgnoreSettings: Sendable, Equatable, Codable {
         "~$*",  // Microsoft Office lock files
     ]
 
-    /// Nothing ignored (but `SyncIgnore`'s): what `--include-ignored` asks for.
+    /// No global patterns or git rules. A local .atdriveignore still applies when read.
     public static let none = IgnoreSettings(respectGitignore: false, patterns: [])
 }
 
@@ -73,20 +73,28 @@ public struct IgnoreRules: Sendable {
 
     /// Reads a folder's ignore files from disk: `folder` relative to `root`. `names`: what's in
     /// the folder, if already listed (saves looking for files that aren't there).
-    public mutating func read(folder: String, in root: String, names: Set<String>? = nil) {
+    /// A listed rule file that disappears or can't be read stops the walk. Continuing
+    /// without its exclusions could upload private files.
+    public mutating func read(folder: String, in root: String, names: Set<String>? = nil) throws {
         let absolute = folder.isEmpty ? root : "\(root)/\(folder)"
-        func text(_ name: String) -> String? {
+        func text(_ name: String) throws -> String? {
             if let names, !names.contains(name) { return nil }
             let path = "\(absolute)/\(name)"
+            guard let (kind, stat) = try LocalFS.lookup(path) else {
+                if names == nil { return nil }
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
+            }
             // Regular files only, like git (which doesn't follow a symlinked .gitignore).
-            guard let (kind, stat) = LocalFS.status(path), kind == .file, stat.size <= Self.maximumFileSize,
-                let data = FileManager.default.contents(atPath: path)
-            else { return nil }
+            guard kind == .file, stat.size <= Self.maximumFileSize else { return nil }
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            guard data.count == stat.size, try LocalFS.lookup(path)?.stat == stat else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN), userInfo: [NSFilePathErrorKey: path])
+            }
             return String(decoding: data, as: UTF8.self)
         }
         add(
-            folder: folder, atdriveignore: text(Self.fileName),
-            gitignore: settings.respectGitignore ? text(Self.gitFileName) : nil)
+            folder: folder, atdriveignore: try text(Self.fileName),
+            gitignore: settings.respectGitignore ? try text(Self.gitFileName) : nil)
     }
 
     /// Whether something is ignored by its own path, its folders taken as not ignored: what a
