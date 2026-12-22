@@ -3,6 +3,10 @@ import Testing
 
 @testable import ATDriveCore
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 /// One session used by several processes (the Mac app, its Finder extension, the `atdrive`
 /// inside the app): a refresh token works only once, so they mustn't each refresh with it.
 @Suite struct SharedSessionTests {
@@ -86,20 +90,106 @@ import Testing
         other.did = "did:plc:someone-else"
         other.refreshJwt = "their-refresh"
         try store.save(other)
-        let transport = ScriptedTransport([
-            Self.expired,
-            (
-                200,
-                #"{"access_token":"new-access","token_type":"DPoP","refresh_token":"new-refresh","sub":"did:plc:test"}"#,
-                [:]
-            ),
-            Self.ok,
-        ])
+        let transport = ScriptedTransport([Self.expired, Self.expired])
         let manager = SessionManager(session, store: store, transport: transport)
-        let _: Output = try await XRPCClient(service: session.service, session: manager, transport: transport)
-            .query("com.example.thing")
-        let form = String(decoding: transport.requests[1].httpBody ?? Data(), as: UTF8.self)
-        #expect(form.contains("refresh_token=old-refresh"))
+        await #expect(throws: ATDriveError.sessionEnded) {
+            let _: Output = try await XRPCClient(service: session.service, session: manager, transport: transport)
+                .query("com.example.thing")
+        }
+        #expect(transport.requests.count == 1)
+        #expect(try store.load() == other)
+    }
+
+    /// Finish a local account change after refresh starts but before the server replies.
+    struct DuringRefresh: HTTPTransport {
+        let change: @Sendable () throws -> Void
+
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            try change()
+            let reply = #"{"access_token":"a","token_type":"DPoP","refresh_token":"r","sub":"did:plc:test"}"#
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (Data(reply.utf8), response)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func aLateRefreshCannotUndoLogoutOrANewLogin(signInAgain: Bool) async throws {
+        var next = session
+        next.oauth.dpopKey = DPoPKey().rawRepresentation
+        next.refreshJwt = "new-login"
+        let replacement = signInAgain ? next : nil
+        let transport = DuringRefresh { [store] in
+            _ = try store.takeForLogout()
+            if let replacement { try store.save(replacement) }
+        }
+        let manager = SessionManager(session, store: store, transport: transport)
+        await #expect(throws: ATDriveError.sessionEnded) {
+            try await manager.refresh(expiredAccessToken: session.accessJwt)
+        }
+        #expect(try store.load() == replacement)
+        #expect(await manager.session == session)
+    }
+
+    @Test func aLateRefreshCannotOverwriteNewerTokensForTheSameLogin() async throws {
+        var next = session
+        next.accessJwt = "already-rotated"
+        next.refreshJwt = "another-token"
+        let transport = DuringRefresh { [store, next] in try store.save(next) }
+        let manager = SessionManager(session, store: store, transport: transport)
+        await #expect(throws: ATDriveError.sessionEnded) {
+            try await manager.refresh(expiredAccessToken: session.accessJwt)
+        }
+        #expect(try store.load() == next)
+        #expect(await manager.session == session)
+    }
+
+    @Test func aFreshLoginForTheSameAccountIsNotARefresh() async throws {
+        var next = session
+        next.oauth.dpopKey = DPoPKey().rawRepresentation
+        try store.save(next)
+        let manager = SessionManager(session, store: store, transport: DuringRefresh { Issue.record("stale refresh") })
+        await #expect(throws: ATDriveError.sessionEnded) {
+            try await manager.refresh(expiredAccessToken: session.accessJwt)
+        }
+        #expect(try store.load() == next)
+    }
+
+    @Test func lockFailureNeverRunsTheBody() async throws {
+        try await store.storage.withLock {
+            await #expect(throws: POSIXError(.ETIMEDOUT)) {
+                try await store.storage.withLock(timeout: .zero) { Issue.record("ran without the lock") }
+            }
+        }
+        let bad = SecretStorage.directory(try #require(store.storage.directory).appendingPathComponent("session.json"))
+        await #expect(throws: (any Error).self) {
+            try await bad.withLock { Issue.record("ran without a lock file") }
+        }
+    }
+
+    struct BrokenStore: SecretBackend {
+        let base: any SecretBackend
+        let failRead: Bool
+        var lockFile: URL { base.lockFile }
+        var description: String { "failed test storage" }
+        func read(_ name: String) throws -> Data? {
+            if failRead { throw POSIXError(.EIO) }
+            return try base.read(name)
+        }
+        func write(_ data: Data, as name: String) throws { throw POSIXError(.ENOSPC) }
+        func delete(_ name: String) throws { throw POSIXError(.EIO) }
+    }
+
+    @Test(arguments: [true, false])
+    func storageErrorsPreventPublishingTokens(failRead: Bool) async throws {
+        let backend = BrokenStore(base: store.storage.backend, failRead: failRead)
+        let broken = SessionStore(storage: SecretStorage(backend: backend))
+        let transport = DuringRefresh { if failRead { Issue.record("refreshed without reading storage") } }
+        let manager = SessionManager(session, store: broken, transport: transport)
+        let expected = failRead ? POSIXError(.EIO) : POSIXError(.ENOSPC)
+        await #expect(throws: expected) { try await manager.refresh(expiredAccessToken: session.accessJwt) }
+        #expect(try store.load() == session)
+        #expect(await manager.session == session)
     }
 
     @Test func theCommandInsideTheAppFindsItsGroup() throws {
