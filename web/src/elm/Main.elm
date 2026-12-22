@@ -1434,7 +1434,7 @@ fromTheWorker fromWorkerMessage model =
         ( SignedOut, _ ) ->
             let
                 signedOut =
-                    { model | account = Out, profile = Nothing, panel = Nothing, pending = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty, spacesShown = False }
+                    { model | account = Out, profile = Nothing, panel = Nothing, pending = [], uploads = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty, spacesShown = False }
             in
             case model.page of
                 Viewing viewer ->
@@ -3007,7 +3007,7 @@ dropOverlay model viewer =
 
 isUploading : UploadItem -> Bool
 isUploading item =
-    item.state == Queued || item.state == Sending
+    item.state == Queued || item.state == Sending || item.state == Committing
 
 
 {-| What's being uploaded from this tab, and what was: at the bottom right, until cleared.
@@ -3078,6 +3078,9 @@ uploadsPanel model =
                             Sending ->
                                 span [ class "muted" ] [ text (String.fromInt (percent i) ++ "%") ]
 
+                            Committing ->
+                                span [ class "muted" ] [ text "Finalizing" ]
+
                             Uploaded ->
                                 span [ class "done" ] [ text "Uploaded" ]
 
@@ -3086,7 +3089,7 @@ uploadsPanel model =
 
                             UploadCancelled ->
                                 span [ class "muted" ] [ text "Cancelled" ]
-                        , if isUploading i then
+                        , if i.state == Queued || i.state == Sending then
                             button [ class "link cancel", onClick (CancelUpload i.id), Attr.attribute "aria-label" ("Cancel " ++ i.name) ] [ text "Cancel" ]
 
                           else

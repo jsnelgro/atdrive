@@ -74,8 +74,14 @@
       "returns": { "ref": "Stored" },
       "errors": { "ref": "Error" }
     },
+    "beforeWrite": {
+      "description": "Checks a file is still wanted before writing records. The final transaction publishes the file. Once it starts its actual result wins over cancellation.",
+      "args": { "properties": { "file": { "type": "string" }, "final": { "type": "boolean" } } },
+      "returns": { "type": "unit" },
+      "errors": { "ref": "Error" }
+    },
     "cancel": {
-      "description": "Stops storing a file, if it's being stored: what's uploaded stays (the PDS drops blobs no record refers to).",
+      "description": "Stops a file until its final record write starts. Unreferenced blobs expire on the PDS.",
       "args": { "properties": { "file": { "type": "string" } } },
       "returns": { "type": "unit" }
     },
@@ -87,6 +93,11 @@
     "finish": {
       "description": "Drops a `prepare` handle.",
       "args": { "properties": { "upload": { "type": "string" } } },
+      "returns": { "type": "unit" }
+    },
+    "reset": {
+      "description": "Aborts outstanding stores and forgets every chosen file and preparation on sign-out.",
+      "args": { "properties": {} },
       "returns": { "type": "unit" }
     },
     "stamp": {

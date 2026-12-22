@@ -74,6 +74,7 @@ type alias UploadItem =
 type UploadState
     = Queued
     | Sending
+    | Committing
     | Uploaded
     | UploadFailed String
     | UploadCancelled
@@ -633,6 +634,9 @@ encodeUploadItem item =
                     Sending ->
                         "sending"
 
+                    Committing ->
+                        "committing"
+
                     Uploaded ->
                         "uploaded"
 
@@ -671,6 +675,9 @@ uploadItemDecoder =
 
                         "sending" ->
                             Sending
+
+                        "committing" ->
+                            Committing
 
                         "uploaded" ->
                             Uploaded

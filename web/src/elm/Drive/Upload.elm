@@ -801,8 +801,8 @@ utf8Length =
 chunk list is in `chunks` records writes them first (until its version exists nothing names
 them, so an interrupted upload leaves the drive as it was).
 -}
-commit : Target -> List Change -> ConcurrentTask Problem ()
-commit into changes =
+commit : Target -> Maybe String -> List Change -> ConcurrentTask Problem ()
+commit into file changes =
     let
         together =
             List.concatMap (\c -> [ c.node, c.version ]) changes
@@ -813,7 +813,10 @@ commit into changes =
     ConcurrentTask.map2 Tuple.pair (storedAs into continued) (storedAs into together)
         |> ConcurrentTask.andThen
             (\( first, then_ ) ->
-                sequence (List.map (apply into) (transactions first ++ pairs then_))
+                sequence
+                    (List.map (apply into file False) (transactions first)
+                        ++ List.map (apply into file True) (pairs then_)
+                    )
             )
 
 
@@ -861,11 +864,26 @@ groupsOfTwo list =
             [ rest ]
 
 
-apply : Target -> List Space.Write -> ConcurrentTask Problem ()
-apply into writes =
-    Space.applyWrites { space = into.space, writes = writes }
-        |> ConcurrentTask.mapError Refused
-        |> ConcurrentTask.map (\_ -> ())
+apply : Target -> Maybe String -> Bool -> List Space.Write -> ConcurrentTask Problem ()
+apply into file final writes =
+    let
+        -- Check after sealing records, and again after each continuation. Only the
+        -- transaction with the node and version makes the file visible.
+        beforeWrite =
+            case file of
+                Just id ->
+                    Upload.beforeWrite { file = id, final = final } |> ConcurrentTask.mapError NotStored
+
+                Nothing ->
+                    ConcurrentTask.succeed ()
+    in
+    beforeWrite
+        |> ConcurrentTask.andThen
+            (\_ ->
+                Space.applyWrites { space = into.space, writes = writes }
+                    |> ConcurrentTask.mapError Refused
+                    |> ConcurrentTask.map (\_ -> ())
+            )
 
 
 sequence : List (ConcurrentTask x ()) -> ConcurrentTask x ()
@@ -945,7 +963,7 @@ makeFolders into folders =
                                 )
                                 folders
                     in
-                    commit into changes |> ConcurrentTask.map (\_ -> keys)
+                    commit into Nothing changes |> ConcurrentTask.map (\_ -> keys)
                 )
 
 
@@ -1005,7 +1023,7 @@ storeFile into upload made file =
                                                         , chunkKey = into.keys.keyring |> Maybe.andThen (.ids >> List.head) |> Maybe.andThen (onlyIf into.keys.encrypted)
                                                         }
                                             in
-                                            commit into [ change ]
+                                            commit into (Just file.chosen.id) [ change ]
                                                 |> ConcurrentTask.map (\_ -> id)
                                                 |> ConcurrentTask.mapError (\problem -> ( problem, contents.reused ))
 
