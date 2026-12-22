@@ -170,6 +170,54 @@ import Testing
         #expect(!file.isMount && !file.isFolder)
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func anUnreadableShareStaysPrivateAndCanBeRecovered(singleFile: Bool, endAll: Bool) async throws {
+        let (photos, notes) = try await populate()
+        let before = try await listing()
+        let mount = try await joined.share(singleFile ? notes : photos)
+        let space = try #require(mount.record.mount?.space)
+        let share = try #require(joined.drive(ofMount: mount.id))
+        let path = singleFile ? "/notes.txt" : "/2026/trip/a.jpg"
+        let original = try #require(try await share.tree().locate(DrivePath(path)))
+        let record = try #require(pds.rawRecord(rkey: original.id, space: space))
+        let member = pds.addAccount("reader")
+        try await home.client.putMembers(space, [SpaceMember(did: member)])
+        pds.insertRawRecord(rkey: original.id, space: space, ["$type": Lexicon.node, "kind": "future"])
+
+        if endAll {
+            await #expect(throws: ATDriveError.self) { try await joined.endSharing() }
+        } else {
+            await #expect(throws: ATDriveError.self) { try await joined.unshare(mount) }
+        }
+        #expect(pds.exists(space))
+        #expect(pds.policy(of: space)?.policy == .personal)
+        #expect(pds.policy(of: space)?.members == [])
+        #expect(try await home.tree().nodes[mount.id]?.isMount == true)
+        #expect(pds.cid(of: original.id, space: space) != nil)
+
+        pds.insertRawRecord(rkey: original.id, space: space, record)
+        try await joined.unshare(mount)
+        #expect(try await listing() == before)
+        #expect(!pds.exists(space))
+    }
+
+    @Test func anEditDuringUnsharingKeepsTheSourceForRetry() async throws {
+        let (photos, _) = try await populate()
+        let mount = try await joined.share(photos)
+        let share = try #require(joined.drive(ofMount: mount.id))
+        let file = try file("arrived during the copy")
+        pds.meanwhile {
+            _ = try await share.upload(file, as: "new.txt", in: nil)
+        }
+        await #expect(throws: ATDriveError.self) { try await joined.unshare(mount) }
+        pds.onRequest = nil
+        #expect(pds.exists(share.space))
+        #expect(try await home.tree().nodes[mount.id]?.isMount == true)
+        try await joined.unshare(mount)
+        #expect(try await listing()["/photos/new.txt"] == "arrived during the copy")
+        #expect(!pds.exists(share.space))
+    }
+
     /// Cut off partway through copying back, unsharing again finishes it, with nothing doubled.
     @Test func anInterruptedUnshareFinishesWhenRunAgain() async throws {
         let (photos, _) = try await populate()
