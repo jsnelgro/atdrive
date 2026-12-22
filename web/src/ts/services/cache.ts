@@ -21,10 +21,16 @@ import { NetworkError } from './xrpc.ts'
 export type Chunk = { readonly cid: string; readonly size: number; readonly id?: string }
 
 let enabled = false
+let generation = 0
 
 /** Caching on (signed in, the database open) or off (signed out). */
 export function enableCache(on: boolean) {
   enabled = on
+  generation++
+  clearTimeout(flushing)
+  clearTimeout(announcing)
+  flushing = announcing = undefined
+  uses.clear()
   recent.clear()
 }
 
@@ -69,11 +75,12 @@ async function fetchChunk(sessionId: string, repo: string, chunk: Chunk): Promis
 /** A cached chunk's plaintext, if it's cached and checks out. */
 async function cached(chunk: Chunk): Promise<Uint8Array | undefined> {
   if (!enabled) return undefined
+  const started = generation
   const bytes = await chunks.read(chunk.cid)
   if (!bytes) return undefined
   try {
     const plain = await openChunk(chunk, bytes)
-    used(chunk.cid, bytes.length)
+    if (enabled && generation === started) used(chunk.cid, bytes.length)
     return plain
   } catch {
     // Cut short or changed: fetched again, and written over.
@@ -102,25 +109,33 @@ export function getChunk(sessionId: string, repo: string, chunk: Chunk): Promise
 }
 
 async function readChunk(sessionId: string, repo: string, chunk: Chunk): Promise<Uint8Array> {
+  const started = generation
   const hit = await cached(chunk)
   if (hit) return hit
   const bytes = await fetchChunk(sessionId, repo, chunk)
   const plain = await openChunk(chunk, bytes)
-  if (enabled) void keepChunk(chunk.cid, bytes).catch(() => {})
+  if (enabled && generation === started) void keepChunk(chunk.cid, bytes, started).catch(() => {})
   return plain
 }
 
 /** Caches a chunk, making room once if the browser says there's none. */
-async function keepChunk(cid: string, bytes: Uint8Array): Promise<void> {
+async function keepChunk(cid: string, bytes: Uint8Array, started: number): Promise<void> {
+  function checkSession() {
+    if (!enabled || generation !== started) throw new Error('The cache session changed')
+  }
+  checkSession()
   try {
     await chunks.write(cid, bytes)
   } catch (e) {
     if (!chunks.isQuotaError(e)) throw e
+    checkSession()
     await call('makeRoom', { bytes: bytes.length * 4 + 1024 * 1024 })
+    checkSession()
     await chunks.write(cid, bytes)
   }
+  checkSession()
   await call('chunkAdded', { cid, size: bytes.length })
-  changed()
+  if (generation === started) changed()
 }
 
 // Uses are noted in batches, and "something was cached" said once things settle.
@@ -182,13 +197,15 @@ export const cacheHandlers: Pick<Handlers, 'cache:usage' | 'cache:configure' | '
   'cache:download': async ({ session: sessionId, repo, chunks: wanted }) => {
     try {
       if (!enabled) throw new Error('not signed in')
+      const started = generation
       const present = new Set(await call('cachedAmong', { cids: wanted.map((c) => c.cid) }))
       let fetched = 0
       for (const chunk of wanted) {
+        if (started !== generation) throw new Error('The cache session changed')
         if (present.has(chunk.cid) && (await cached(chunk))) continue
         const bytes = await fetchChunk(sessionId, repo, chunk)
         await openChunk(chunk, bytes)
-        await keepChunk(chunk.cid, bytes)
+        await keepChunk(chunk.cid, bytes, started)
         fetched += bytes.length
       }
       return { fetched }

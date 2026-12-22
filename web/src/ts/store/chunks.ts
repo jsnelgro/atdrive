@@ -28,6 +28,13 @@ export async function read(cid: string): Promise<Uint8Array | undefined> {
   }
 }
 
+/** Checks an unindexed hit without reading the whole file again. */
+export async function fileSize(cid: string): Promise<number | undefined> {
+  if (!safe(cid)) return undefined
+  const handle = await (await dir()).getFileHandle(cid)
+  return (await handle.getFile()).size
+}
+
 /** The browser refused a write for want of space. */
 export function isQuotaError(e: unknown): boolean {
   return e instanceof DOMException && (e.name === 'QuotaExceededError' || e.code === 22)

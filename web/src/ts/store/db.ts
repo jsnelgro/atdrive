@@ -78,17 +78,34 @@ const handlers = {
   search: (sql: Sql, a: { query: string; limit: number }) => (indexing ? [] : ops.search(sql, a.query, a.limit)),
   cachedAmong: (sql: Sql, a: { cids: readonly string[] }) => ops.cachedAmong(sql, a.cids),
   totals: (sql: Sql) => ops.totals(sql),
-  chunksUsed: (sql: Sql, a: { used: { cid: string; size: number }[] }) => ops.chunksUsed(sql, a.used),
-  chunkAdded: async (sql: Sql, a: { cid: string; size: number }) => {
-    ops.chunkAdded(sql, a.cid, a.size)
-    await evict(sql, 0)
-  },
-  makeRoom: async (sql: Sql, a: { bytes: number }) => evict(sql, a.bytes),
-  configure: async (sql: Sql, a: { keep: readonly string[]; total: number; recent: number }) => {
-    limits = { total: a.total, recent: a.recent }
-    ops.keep(sql, a.keep)
-    return { evicted: await evict(sql, 0) }
-  },
+  chunksUsed: (sql: Sql, a: { used: { cid: string; size: number }[] }) =>
+    writeForSession(sql, async () => {
+      // Eviction removes the row before it removes the file. Stay on the writer queue
+      // until both have finished before deciding whether a missing row needs repair.
+      let repaired = false
+      for (const { cid, size } of ops.chunksUsed(sql, a.used)) {
+        try {
+          if (await chunks.fileSize(cid) !== size) continue
+        } catch {
+          continue  // gone or unreadable
+        }
+        ops.chunkAdded(sql, cid, size)
+        repaired = true
+      }
+      if (repaired) await evict(sql, 0)
+    }),
+  chunkAdded: (sql: Sql, a: { cid: string; size: number }) =>
+    writeForSession(sql, async () => {
+      ops.chunkAdded(sql, a.cid, a.size)
+      await evict(sql, 0)
+    }),
+  makeRoom: (sql: Sql, a: { bytes: number }) => writeForSession(sql, () => evict(sql, a.bytes)),
+  configure: (sql: Sql, a: { keep: readonly string[]; total: number; recent: number }) =>
+    writeForSession(sql, async () => {
+      limits = { total: a.total, recent: a.recent }
+      ops.keep(sql, a.keep)
+      return { evicted: await evict(sql, 0) }
+    }),
   wipe: (sql: Sql) =>
     writeForSession(sql, async () => {
       const previous = ops.session(sql)
@@ -147,6 +164,7 @@ let database: Sql | undefined
 let failure: Error | undefined
 let leader = false
 let signedInAccount: (() => Promise<string | undefined>) | undefined
+let onInvalidated: () => void = () => {}
 // This tab's view, separate from the account whose database we may own for other tabs.
 let current: string | undefined
 let generation = 0
@@ -155,6 +173,7 @@ function forget(session: string) {
   if (session === current) {
     current = undefined
     generation++
+    onInvalidated()
   }
 }
 
@@ -290,9 +309,10 @@ export function cacheChanged() {
 }
 
 /** Starts: asks for the lock (granted at once if no other tab has it), and listens. */
-export function start(onEvent: (event: StoreEvent) => void, account: () => Promise<string | undefined>) {
+export function start(onEvent: (event: StoreEvent) => void, account: () => Promise<string | undefined>, invalidateCache: () => void) {
   emit = onEvent
   signedInAccount = account
+  onInvalidated = invalidateCache
   channel = new BroadcastChannel(CHANNEL)
   channel.onmessage = (e: MessageEvent<Message>) => {
     const m = e.data

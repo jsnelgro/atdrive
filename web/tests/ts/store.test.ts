@@ -1,11 +1,16 @@
 import init from '@sqlite.org/sqlite-wasm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { execute } from '../../src/ts/store/db.ts'
+import * as chunks from '../../src/ts/store/chunks.ts'
 import * as ops from '../../src/ts/store/ops.ts'
 import type { Sql } from '../../src/ts/store/ops.ts'
 import { sqlOf } from '../../src/ts/store/sql.ts'
 
-vi.mock('../../src/ts/store/chunks.ts', () => ({ removeAll: async () => {} }))
+vi.mock('../../src/ts/store/chunks.ts', () => ({
+  removeAll: async () => {},
+  remove: vi.fn(async () => {}),
+  fileSize: vi.fn(),
+}))
 
 // The same queries the worker runs on its database in OPFS, on one in memory.
 const sqlite3 = await init()
@@ -283,11 +288,34 @@ describe('the chunk cache', () => {
     expect(ops.evict(sql, limits, MiB + 1)).toEqual(['a', 'b'])
   })
 
-  it('adds back a chunk the index lost when it is used', async () => {
-    ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 10)
+  it('repairs a lost row only when the backing file still has the expected size', async () => {
+    const session = await execute(sql, 'open', { account: 'did:plc:a' })
+    const used = [{ cid: 'lost', size: 7 }, { cid: 'short', size: 10 }, { cid: 'gone', size: 1 }]
+    vi.mocked(chunks.fileSize).mockResolvedValueOnce(7).mockResolvedValueOnce(3).mockRejectedValueOnce(new Error('missing'))
+    await execute(sql, 'chunksUsed', { used }, session)
     ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 20)
     expect(sql.all('SELECT cid, size, used FROM chunks')).toEqual([{ cid: 'lost', size: 7, used: 20 }])
     ops.chunkRemoved(sql, 'lost')
+    expect(ops.allChunks(sql)).toEqual([])
+  })
+
+  it('finishes eviction before checking a delayed hit and ignores a previous account’s hits', async () => {
+    const a = await execute(sql, 'open', { account: 'did:plc:a' })
+    const chunk = { cid: 'old', size: 1024 }
+    ops.chunkAdded(sql, chunk.cid, chunk.size)
+    let present = true
+    vi.mocked(chunks.remove).mockImplementationOnce(async () => {
+      await Promise.resolve()
+      present = false
+    })
+    vi.mocked(chunks.fileSize).mockImplementationOnce(async () => present ? chunk.size : undefined)
+    const eviction = execute(sql, 'makeRoom', { bytes: 1 }, a)
+    const hit = execute(sql, 'chunksUsed', { used: [chunk] }, a)
+    await Promise.all([eviction, hit])
+    expect(ops.cachedAmong(sql, [chunk.cid])).toEqual([])
+    expect(ops.totals(sql)).toEqual({ cached: 0, kept: 0 })
+    await execute(sql, 'open', { account: 'did:plc:b' })
+    await expect(execute(sql, 'chunksUsed', { used: [chunk] }, a)).rejects.toThrow(/session changed/)
     expect(ops.allChunks(sql)).toEqual([])
   })
 })

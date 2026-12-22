@@ -5,7 +5,7 @@ import type { Handlers } from '../../generated/ts/services.ts'
 // @ts-expect-error: compiled by vite-plugin-elm
 import { Elm } from '../elm/Worker.elm'
 import { authHandlers, currentAccount } from './services/auth.ts'
-import { cacheHandlers } from './services/cache.ts'
+import { cacheHandlers, enableCache } from './services/cache.ts'
 import { cryptoHandlers } from './services/crypto.ts'
 import { deviceHandlers } from './services/device.ts'
 import { filesHandlers, servePort } from './services/files.ts'
@@ -48,7 +48,7 @@ app.ports.toPage.subscribe((value) => self.postMessage({ type: 'elm', value }))
 // What happens on its own, for Worker.elm: this tab now owns the local database (and syncs),
 // another tab's news, a sync asked for, chunks cached, the network back, how far reading a whole
 // repo has got, files chosen to upload, and how far storing one has got.
-startStore((event) => app.ports.fromServices.send(event), currentAccount)
+startStore((event) => app.ports.fromServices.send(event), currentAccount, () => enableCache(false))
 self.addEventListener('online', () => app.ports.fromServices.send({ type: 'online' }))
 reportReading((event) => app.ports.fromServices.send(event))
 reportUploading((event) => app.ports.fromServices.send(event))

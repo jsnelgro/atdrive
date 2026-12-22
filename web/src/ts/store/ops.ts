@@ -250,16 +250,15 @@ export function chunkAdded(sql: Sql, cid: string, size: number, now = Date.now()
   sql.run(`INSERT OR REPLACE INTO chunks (cid, size, used) VALUES (?, ?, ?)`, [cid, size, now])
 }
 
-/** Marks chunks used now (one read from the cache, say). One the index lost is added back. */
-export function chunksUsed(sql: Sql, used: { cid: string; size: number }[], now = Date.now()): void {
-  sql.transaction(() => {
-    for (const { cid, size } of used)
-      sql.run(`INSERT INTO chunks (cid, size, used) VALUES (?, ?, ?) ON CONFLICT (cid) DO UPDATE SET used = excluded.used`, [
-        cid,
-        size,
-        now,
-      ])
-  })
+/** A delayed hit only updates existing entries. Return missing ones for an OPFS check. */
+export function chunksUsed(sql: Sql, used: { cid: string; size: number }[], now = Date.now()) {
+  if (!used.length) return []
+  const touched = sql.all<{ cid: string }>(
+    'UPDATE chunks SET used = ? WHERE cid IN (SELECT value FROM json_each(?)) RETURNING cid',
+    [now, JSON.stringify(used.map((c) => c.cid))],
+  )
+  const present = new Set(touched.map((c) => c.cid))
+  return used.filter((c) => !present.has(c.cid))
 }
 
 export function chunkRemoved(sql: Sql, cid: string): void {
