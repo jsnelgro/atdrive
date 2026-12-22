@@ -1,8 +1,11 @@
 import init from '@sqlite.org/sqlite-wasm'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { execute } from '../../src/ts/store/db.ts'
 import * as ops from '../../src/ts/store/ops.ts'
 import type { Sql } from '../../src/ts/store/ops.ts'
 import { sqlOf } from '../../src/ts/store/sql.ts'
+
+vi.mock('../../src/ts/store/chunks.ts', () => ({ removeAll: async () => {} }))
 
 // The same queries the worker runs on its database in OPFS, on one in memory.
 const sqlite3 = await init()
@@ -47,6 +50,50 @@ describe('the database', () => {
     ops.setPin(sql, 'late', true)
     expect(ops.open(sql, 'did:plc:a')).toEqual({ wiped: true })
     expect(ops.pins(sql)).toEqual([])
+  })
+})
+
+describe('store ownership', () => {
+  const alice = { account: 'did:plc:a' }
+  const bob = { account: 'did:plc:b' }
+  const space = 'at://did:plc:a/space/app.atdrive.drive/self'
+  const many = Array.from({ length: ops.PART + 1 }, (_, i) => record('document' + i, 'c' + i))
+  const save = { space, repo: alice.account, rev: 'r1', state: 's1', replace: true, put: many, delete: [] }
+
+  it.each(['save', 'index'])('serializes opening B during A’s multi-part %s', async (op) => {
+    const a = await execute(sql, 'open', alice)
+    const work = op === 'save'
+      ? execute(sql, 'saveSpace', save, a)
+      : execute(sql, 'indexNames', { space, names: many.map(({ rkey }) => ({ id: rkey, name: rkey })) }, a)
+    // Let the writer reach its first pause.
+    await Promise.resolve()
+    const [, b] = await Promise.all([work, execute(sql, 'open', bob)])
+    expect(ops.account(sql)).toBe(bob.account)
+    expect(await execute(sql, 'spaces', undefined, b)).toEqual([])
+    expect(await execute(sql, 'search', { query: 'document', limit: 50 }, b)).toEqual([])
+  })
+
+  it('checks ownership when a queued writer starts and when another tab replays a request', async () => {
+    const a = await execute(sql, 'open', alice)
+    const switching = execute(sql, 'open', bob)
+    const queued = execute(sql, 'saveSpace', save, a)
+    const b = await switching
+    await expect(queued).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'setPin', { id: 'late', on: true }, a)).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'spaces', undefined, a)).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'wipe', undefined, a)).rejects.toThrow(/session changed/)
+    expect(await execute(sql, 'pins', undefined, b)).toEqual([])
+    expect(await execute(sql, 'spaces', undefined, b)).toEqual([])
+  })
+
+  it('keeps a session across leadership changes and rotates it on sign-out', async () => {
+    const first = await execute(sql, 'open', alice)
+    expect(await execute(sql, 'open', alice)).toBe(first)
+    await execute(sql, 'wipe', undefined, first)
+    const second = await execute(sql, 'open', alice)
+    expect(second).not.toBe(first)
+    await expect(execute(sql, 'put', { key: 'old', value: 1 }, first)).rejects.toThrow(/session changed/)
+    expect(await execute(sql, 'get', { key: 'old' }, second)).toBeNull()
   })
 })
 

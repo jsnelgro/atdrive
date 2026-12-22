@@ -31,7 +31,8 @@ export type StoreEvent =
   | { type: 'cacheChanged' }
 
 type Message =
-  | { kind: 'call'; id: number; from: string; op: Op; args: unknown }
+  | { kind: 'call'; id: number; from: string; op: Op; args: unknown; session?: string }
+  | { kind: 'invalidate'; session: string }
   | { kind: 'reply'; id: number; to: string; ok: true; result: unknown }
   | { kind: 'reply'; id: number; to: string; ok: false; message: string }
   | { kind: 'leader' }
@@ -44,20 +45,27 @@ let limits: Limits = { total: 512 * 1024 * 1024, recent: 256 * 1024 * 1024 }
 
 /** What the owner does, by name: each runs on its database. */
 const handlers = {
-  open: async (sql: Sql, a: { account: string }) => {
-    const { wiped } = ops.open(sql, a.account)
-    // Done before `open` is: caching starts once it is, and a chunk cached meanwhile went too.
-    if (wiped) await chunks.removeAll()
-  },
+  open: (sql: Sql, a: { account: string }) =>
+    writing(async () => {
+      // An open replayed after a leader change must not evict a later login.
+      if (signedInAccount && (await signedInAccount()) !== a.account) throw stale()
+      const previous = ops.session(sql)
+      const { wiped } = ops.open(sql, a.account)
+      if (wiped) {
+        invalidate(previous)
+        await chunks.removeAll()
+      }
+      return ops.session(sql)!
+    }),
   spaces: (sql: Sql) => ops.spaces(sql),
-  saveSpace: (sql: Sql, a: Parameters<typeof ops.saveSpace>[1]) => writing(() => ops.saveSpace(sql, a, Date.now(), pause)),
-  forgetSpace: (sql: Sql, a: { space: string }) => writing(() => ops.forgetSpace(sql, a.space)),
+  saveSpace: (sql: Sql, a: Parameters<typeof ops.saveSpace>[1]) => writeForSession(sql, () => ops.saveSpace(sql, a, Date.now(), pause)),
+  forgetSpace: (sql: Sql, a: { space: string }) => writeForSession(sql, () => ops.forgetSpace(sql, a.space)),
   get: (sql: Sql, a: { key: string }) => ops.get(sql, a.key),
   put: (sql: Sql, a: { key: string; value: unknown }) => ops.put(sql, a.key, a.value),
   pins: (sql: Sql) => ops.pins(sql),
   setPin: (sql: Sql, a: { id: string; on: boolean }) => ops.setPin(sql, a.id, a.on),
   indexNames: (sql: Sql, a: { space: string; names: readonly StoreName[] }) =>
-    writing(async () => {
+    writeForSession(sql, async () => {
       indexing++
       try {
         await ops.indexNames(sql, a.space, a.names, pause)
@@ -82,8 +90,10 @@ const handlers = {
     return { evicted: await evict(sql, 0) }
   },
   wipe: (sql: Sql) =>
-    writing(async () => {
+    writeForSession(sql, async () => {
+      const previous = ops.session(sql)
       ops.wipe(sql)
+      invalidate(previous)
       await chunks.removeAll()
     }),
 }
@@ -98,6 +108,17 @@ function writing<T>(f: () => T | Promise<T>): Promise<T> {
   const done = writes.then(f)
   writes = done.catch(() => {})
   return done
+}
+
+const stale = () => new Error('The local database session changed. Reopen the drive.')
+
+/** A switch may already be queued ahead of this writer. Check again at the front. */
+function writeForSession<T>(sql: Sql, f: () => T | Promise<T>): Promise<T> {
+  const session = ops.session(sql)
+  return writing(() => {
+    if (!session || ops.session(sql) !== session) throw stale()
+    return f()
+  })
 }
 
 /** Lets other calls (and the worker's Elm) run, between parts of a long write. */
@@ -125,6 +146,23 @@ let emit: (event: StoreEvent) => void = () => {}
 let database: Sql | undefined
 let failure: Error | undefined
 let leader = false
+let signedInAccount: (() => Promise<string | undefined>) | undefined
+// This tab's view, separate from the account whose database we may own for other tabs.
+let current: string | undefined
+let generation = 0
+
+function forget(session: string) {
+  if (session === current) {
+    current = undefined
+    generation++
+  }
+}
+
+function invalidate(session: string | undefined) {
+  if (!session) return
+  forget(session)
+  channel?.postMessage({ kind: 'invalidate', session } satisfies Message)
+}
 
 /** Opens the database in OPFS. */
 async function openDatabase(): Promise<Sql> {
@@ -169,33 +207,55 @@ async function becomeLeader() {
   for (const [id, p] of pending) {
     pending.delete(id)
     clearTimeout(p.timer)
-    run(p.op, p.args as never).then(p.resolve as (v: unknown) => void, p.reject)
+    run(p.op, p.args as never, p.session).then(p.resolve as (v: unknown) => void, p.reject)
   }
   emit({ type: 'leader' })
 }
 
-async function run<O extends Op>(op: O, args: Args<O>): Promise<Result<O>> {
+async function run<O extends Op>(op: O, args: Args<O>, session?: string): Promise<Result<O>> {
   if (failure) throw failure
   if (!database) throw new Error('the database isn\'t open')
-  return (await (handlers[op] as (sql: Sql, a: Args<O>) => unknown)(database, args)) as Result<O>
+  return execute(database, op, args, session)
+}
+
+/** The same checks apply locally, across tabs and on replay after a leader change. */
+export async function execute<O extends Op>(sql: Sql, op: O, args: Args<O>, session?: string): Promise<Result<O>> {
+  if (op !== 'open' && (!session || ops.session(sql) !== session)) throw stale()
+  const result = await (handlers[op] as (sql: Sql, a: Args<O>) => unknown)(sql, args)
+  if (op !== 'wipe' && ops.session(sql) !== (op === 'open' ? result : session)) throw stale()
+  return result as Result<O>
 }
 
 // MARK: Reaching it
 
-type Pending = { op: Op; args: unknown; resolve: (v: never) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+type Pending = { session?: string; op: Op; args: unknown; resolve: (v: never) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
 const pending = new Map<number, Pending>()
 let nextId = 1
 
 function send(id: number, p: Pending) {
-  channel?.postMessage({ kind: 'call', id, from: tab, op: p.op, args: p.args } satisfies Message)
+  channel?.postMessage({ kind: 'call', id, from: tab, op: p.op, args: p.args, session: p.session } satisfies Message)
 }
 
 /** Runs `op` on the database, wherever it is. */
-export function call<O extends Op>(op: O, args: Args<O>): Promise<Result<O>> {
-  if (leader) return run(op, args)
+export async function call<O extends Op>(op: O, args: Args<O>): Promise<Result<O>> {
+  const session = current
+  if (op === 'open' || op === 'wipe') {
+    current = undefined
+    generation++
+  }
+  const started = generation
+  const result = await request(op, args, session)
+  if (started !== generation) throw stale()
+  if (op === 'open') current = result as string
+  return result
+}
+
+function request<O extends Op>(op: O, args: Args<O>, session?: string): Promise<Result<O>> {
+  if (leader) return run(op, args, session)
   return new Promise((resolve, reject) => {
     const id = nextId++
     const p: Pending = {
+      session,
       op,
       args,
       resolve: resolve as (v: never) => void,
@@ -230,15 +290,19 @@ export function cacheChanged() {
 }
 
 /** Starts: asks for the lock (granted at once if no other tab has it), and listens. */
-export function start(onEvent: (event: StoreEvent) => void) {
+export function start(onEvent: (event: StoreEvent) => void, account: () => Promise<string | undefined>) {
   emit = onEvent
+  signedInAccount = account
   channel = new BroadcastChannel(CHANNEL)
   channel.onmessage = (e: MessageEvent<Message>) => {
     const m = e.data
     switch (m.kind) {
+      case 'invalidate':
+        forget(m.session)
+        return
       case 'call':
         if (!leader) return
-        run(m.op, m.args as never).then(
+        run(m.op, m.args as never, m.session).then(
           (result) => channel?.postMessage({ kind: 'reply', id: m.id, to: m.from, ok: true, result } satisfies Message),
           (error: unknown) =>
             channel?.postMessage({

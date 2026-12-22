@@ -74,12 +74,20 @@ export function wipe(sql: Sql): void {
  * whatever was written after a sign-out wiped it (a sync still under way then), which belongs
  * to no one. Says whether it wiped.
  */
-export function open(sql: Sql, account: string): { wiped: boolean } {
-  const [row] = sql.all<{ value: string }>(`SELECT value FROM meta WHERE key = 'account'`)
-  if (row?.value === account) return { wiped: false }
-  wipe(sql)
-  sql.run(`INSERT OR REPLACE INTO meta (key, value) VALUES ('account', ?)`, [account])
-  return { wiped: true }
+export function open(sql: Sql, did: string): { wiped: boolean } {
+  const wiped = account(sql) !== did
+  if (wiped) {
+    wipe(sql)
+    sql.run("INSERT INTO meta (key, value) VALUES ('account', ?)", [did])
+  }
+  // Shared by tabs and by successive database owners. Signing out clears meta, so even
+  // the same account signing back in won't inherit requests from the earlier session.
+  sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('session', ?)", [crypto.randomUUID()])
+  return { wiped }
+}
+
+export function session(sql: Sql): string | undefined {
+  return sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'session'")[0]?.value
 }
 
 export function account(sql: Sql): string | undefined {
