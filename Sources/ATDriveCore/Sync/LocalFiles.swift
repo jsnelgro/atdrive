@@ -1,3 +1,4 @@
+import CFileMoves
 import Foundation
 
 /// What `lstat` says about a file: enough to tell, without reading it, whether it may have
@@ -38,8 +39,17 @@ enum LocalFS {
     enum Kind { case file, folder, other }
 
     static func status(_ path: String) -> (kind: Kind, stat: FileStat)? {
+        try? lookup(path)
+    }
+
+    /// Only a missing entry is nil. Callers deciding what disappeared must see other errors.
+    static func lookup(_ path: String) throws -> (kind: Kind, stat: FileStat)? {
         var info = stat()
-        guard lstat(path, &info) == 0 else { return nil }
+        guard lstat(path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: path])
+        }
         #if canImport(Darwin)
             let modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
             let changed = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
@@ -70,8 +80,7 @@ enum LocalFS {
     /// Renames `from` to `to`, unless something is already at `to`.
     @discardableResult
     static func move(_ from: String, to: String) -> Bool {
-        guard !exists(to) else { return false }
-        return rename(from, to) == 0
+        atdrive_move_exclusive(from, to) == 0
     }
 
     @discardableResult

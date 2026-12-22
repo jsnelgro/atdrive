@@ -42,6 +42,8 @@ public final class FolderSync {
     /// Skips already reported, so a file that can't be synced isn't reported on every pass.
     private var reported: Set<String> = []
     private var state: SyncState
+    /// A pass may already have changed files on both sides when saving fails.
+    private var pendingCheckpoint: SyncState?
     private var lockDescriptor: Int32
     /// The drive as last fetched.
     private var remote: JoinedSnapshot?
@@ -146,7 +148,8 @@ public final class FolderSync {
     public func sync(checkRemote: Bool = true, downloading: Bool = true) async throws -> Result {
         guard LocalFS.isFolder(root) else { throw SyncError.folderMissing(root) }
         guard LocalFS.exists(folder.stateFile) else { throw SyncError.stateMissing(root) }
-        recoverStaging()
+        if let pendingCheckpoint { try checkpoint(pendingCheckpoint) }
+        try folder.recoverStaging()
         try? FileManager.default.removeItem(atPath: folder.downloads)
 
         // The ignore rules come from the folder as it is now, and go for all three views alike.
@@ -210,9 +213,9 @@ public final class FolderSync {
             plan: plan, base: base, local: local, remote: view, root: root, folder: folder, drive: drive,
             snapshot: snapshot
         ) { [unowned self] in self.report($0) }
+        try run.arrangeFolder()
         var failure: Error?
         do {
-            try run.arrangeFolder()
             try await run.updateDrive()
             if downloading { try await run.download() }
         } catch {
@@ -221,11 +224,20 @@ public final class FolderSync {
         if run.wroteRemote { remoteIsStale = true }
         let items = run.agreedItems()
         if items != state.items {
-            state.items = items
-            try folder.save(state)
+            var next = state
+            next.items = items
+            try checkpoint(next)
         }
         if let failure { throw failure }
         return Result(changes: run.changes, checkedRemote: checked, waiting: local.waiting, folders: local.folders)
+    }
+
+    /// Retry the exact checkpoint before another scan, even if no file has changed since.
+    private func checkpoint(_ next: SyncState) throws {
+        pendingCheckpoint = next
+        try folder.save(next)
+        state = next
+        pendingCheckpoint = nil
     }
 
     /// Brings the drive as last fetched up to date, and saves it now and then.
@@ -254,8 +266,9 @@ public final class FolderSync {
         if let known = state.driveID {
             guard id == known else { throw SyncError.driveMissing(root) }
         } else if let id {
-            state.driveID = id
-            try folder.save(state)
+            var next = state
+            next.driveID = id
+            try checkpoint(next)
         }
     }
 
@@ -263,8 +276,9 @@ public final class FolderSync {
     private func pruneIfDue() async {
         let now = Date()
         if let last = state.pruned, last <= now, now.timeIntervalSince(last) < Self.pruneInterval { return }
-        state.pruned = now
-        try? folder.save(state)
+        var next = state
+        next.pruned = now
+        try? checkpoint(next)
         do {
             if try await drive.prune(remote!, now: now) > 0 { remoteIsStale = true }
         } catch {
@@ -330,28 +344,6 @@ public final class FolderSync {
                 report(SyncEvent(.unreadable, "/" + place, "it's in a folder that can't be read"))
             }
         }
-    }
-
-    /// Puts back anything left mid-move by a pass that was killed: at its old path if that's
-    /// free, else at the top as `name (recovered)`.
-    private func recoverStaging() {
-        guard let tokens = try? FileManager.default.contentsOfDirectory(atPath: folder.staging) else { return }
-        let journal =
-            (FileManager.default.contents(atPath: folder.journal)).flatMap {
-                try? JSONDecoder().decode([String: String].self, from: $0)
-            } ?? [:]
-        for token in tokens {
-            let from = "\(folder.staging)/\(token)"
-            if let original = journal[token], LocalFS.isFolder("\(root)/\(original)".parentPathAbsolute),
-                LocalFS.move(from, to: "\(root)/\(original)")
-            {
-                continue
-            }
-            let name = journal[token].map { String($0.split(separator: "/").last ?? "item") } ?? token
-            let recovered = ConflictName.make(for: name) { LocalFS.exists("\(root)/\($0)") }
-            LocalFS.move(from, to: "\(root)/\(recovered)")
-        }
-        try? FileManager.default.removeItem(atPath: folder.journal)
     }
 }
 
@@ -529,29 +521,23 @@ final class SyncRun {
                 tokens[localID] = token
                 journal[token] = local.paths[localID]
             }
-            try JSONEncoder().encode(journal).write(to: URL(fileURLWithPath: folder.journal))
+            try JSONEncoder().encode(journal).write(to: URL(fileURLWithPath: folder.journal), options: .atomic)
             for localID in moving {
                 let to = "\(folder.staging)/\(tokens[localID]!)"
-                if LocalFS.move(currentPath(localID), to: to) {
+                let from = currentPath(localID)
+                // Moving children can change a folder's timestamps. A file, though,
+                // must still be the one we scanned before awaiting the drive.
+                if local.entries[localID]?.isFolder == false, LocalFS.status(from)?.stat != local.stats[localID] {
+                    block(mergedOf[localID]!, "it changed here since; trying again")
+                    continue
+                }
+                if LocalFS.move(from, to: to) {
                     staged[localID] = to
                 } else {
                     block(mergedOf[localID]!, "couldn't move it (\(LocalFS.errorDescription()))")
                 }
             }
         }
-        defer {
-            // Never leave anything in staging: it would look deleted.
-            for (localID, path) in staged {
-                let original = absolute(local.paths[localID]!)
-                if LocalFS.isFolder(original.parentPathAbsolute), LocalFS.move(path, to: original) { continue }
-                let name = localName[localID]!
-                LocalFS.move(path, to: absolute(ConflictName.make(for: name) { LocalFS.exists(self.absolute($0)) }))
-            }
-            staged = [:]
-            try? FileManager.default.removeItem(atPath: folder.staging)
-            try? FileManager.default.removeItem(atPath: folder.journal)
-        }
-
         // Delete what's gone: deepest first, and only if unchanged since the folder was listed.
         let doomed = local.entries.keys.filter { mergedOf[$0] == nil && !local.frozen.contains($0) }
             .sorted { local.paths[$0]!.depth > local.paths[$1]!.depth }
@@ -597,7 +583,23 @@ final class SyncRun {
                 staged[localID] = nil
                 localParent[localID] = parentLocal ?? nil
                 localName[localID] = entry.name
-                noteWritten(localID, at: target)
+                // A rename changes ctime, but says nothing about the bytes. Only
+                // trust a new stat for replacement after checking those bytes.
+                if entry.isFolder {
+                    stats[localID] = LocalFS.status(target)?.stat
+                } else if pending[id]?.contains(.download) == true {
+                    guard let moved = LocalFS.status(target), moved.kind == .file,
+                        let expected = local.entries[localID]?.sha256,
+                        (try? LocalFS.sha256(target)) == expected, LocalFS.status(target)?.stat == moved.stat
+                    else {
+                        block(id, "it changed here since; trying again")
+                        continue
+                    }
+                    stats[localID] = moved.stat
+                } else {
+                    // In a rename-only pass, let the next scan verify the contents.
+                    stats[localID]?.changed = 0
+                }
                 log(SyncEvent(.movedHere, "/" + local.paths[localID]!, display(id)))
             } else {
                 guard LocalFS.makeFolder(target) else {
@@ -613,6 +615,10 @@ final class SyncRun {
             }
             changes += 1
             finish(id, .local)
+        }
+        if !moving.isEmpty {
+            try folder.recoverStaging()
+            staged.removeAll()
         }
     }
 
@@ -859,14 +865,6 @@ final class SyncRun {
                 sha256: entry.isFolder ? nil : nodes[nodeID]?.record.sha256 ?? entry.sha256, stat: stat)
         }
         return items
-    }
-}
-
-extension String {
-    /// The folder an absolute path is in.
-    var parentPathAbsolute: String {
-        let parent = parentPath
-        return parent.isEmpty ? "/" : parent
     }
 }
 
