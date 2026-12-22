@@ -69,12 +69,11 @@ struct Logout: AsyncParsableCommand {
 
     func run() async throws {
         let store = SessionStore()
-        guard let session = try store.load() else {
+        guard let session = try store.takeForLogout() else {
             print("Not logged in.")
             return
         }
         await Auth.logout(session)
-        try store.delete()
         print("Logged out @\(session.handle).")
     }
 }
