@@ -42,6 +42,8 @@ public final class FolderSync {
     /// Skips already reported, so a file that can't be synced isn't reported on every pass.
     private var reported: Set<String> = []
     private var state: SyncState
+    /// A pass may already have changed files on both sides when saving fails.
+    private var pendingCheckpoint: SyncState?
     private var lockDescriptor: Int32
     /// The drive as last fetched.
     private var remote: JoinedSnapshot?
@@ -146,6 +148,7 @@ public final class FolderSync {
     public func sync(checkRemote: Bool = true, downloading: Bool = true) async throws -> Result {
         guard LocalFS.isFolder(root) else { throw SyncError.folderMissing(root) }
         guard LocalFS.exists(folder.stateFile) else { throw SyncError.stateMissing(root) }
+        if let pendingCheckpoint { try checkpoint(pendingCheckpoint) }
         try folder.recoverStaging()
         try? FileManager.default.removeItem(atPath: folder.downloads)
 
@@ -221,11 +224,20 @@ public final class FolderSync {
         if run.wroteRemote { remoteIsStale = true }
         let items = run.agreedItems()
         if items != state.items {
-            state.items = items
-            try folder.save(state)
+            var next = state
+            next.items = items
+            try checkpoint(next)
         }
         if let failure { throw failure }
         return Result(changes: run.changes, checkedRemote: checked, waiting: local.waiting, folders: local.folders)
+    }
+
+    /// Retry the exact checkpoint before another scan, even if no file has changed since.
+    private func checkpoint(_ next: SyncState) throws {
+        pendingCheckpoint = next
+        try folder.save(next)
+        state = next
+        pendingCheckpoint = nil
     }
 
     /// Brings the drive as last fetched up to date, and saves it now and then.
@@ -254,8 +266,9 @@ public final class FolderSync {
         if let known = state.driveID {
             guard id == known else { throw SyncError.driveMissing(root) }
         } else if let id {
-            state.driveID = id
-            try folder.save(state)
+            var next = state
+            next.driveID = id
+            try checkpoint(next)
         }
     }
 
@@ -263,8 +276,9 @@ public final class FolderSync {
     private func pruneIfDue() async {
         let now = Date()
         if let last = state.pruned, last <= now, now.timeIntervalSince(last) < Self.pruneInterval { return }
-        state.pruned = now
-        try? folder.save(state)
+        var next = state
+        next.pruned = now
+        try? checkpoint(next)
         do {
             if try await drive.prune(remote!, now: now) > 0 { remoteIsStale = true }
         } catch {

@@ -197,7 +197,8 @@ struct StateFolder {
     }
 
     func load() throws -> SyncState? {
-        guard let data = FileManager.default.contents(atPath: stateFile) else { return nil }
+        guard try LocalFS.lookup(stateFile) != nil else { return nil }
+        let data = try Data(contentsOf: URL(fileURLWithPath: stateFile))
         return try JSONDecoder().decode(SyncState.self, from: data)
     }
 
