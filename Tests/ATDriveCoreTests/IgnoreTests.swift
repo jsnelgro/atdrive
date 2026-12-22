@@ -211,14 +211,39 @@ import Testing
         try Data("*.a\n".utf8).write(to: root.appendingPathComponent(".gitignore"))
         try Data("*.b\n".utf8).write(to: root.appendingPathComponent("sub/.atdriveignore"))
         var rules = IgnoreRules(IgnoreSettings())
-        rules.read(folder: "", in: root.path)
-        rules.read(folder: "sub", in: root.path)
+        try rules.read(folder: "", in: root.path)
+        try rules.read(folder: "sub", in: root.path)
         #expect(rules.matches("x.a", isFolder: false))
         #expect(rules.matches("sub/x.b", isFolder: false))
         #expect(!rules.matches("x.b", isFolder: false))
         // Told what's in the folder, it doesn't look for anything else.
         var told = IgnoreRules(IgnoreSettings())
-        told.read(folder: "", in: root.path, names: ["sub"])
+        try told.read(folder: "", in: root.path, names: ["sub"])
         #expect(!told.matches("x.a", isFolder: false))
+    }
+
+    @Test(arguments: [".atdriveignore", ".gitignore"])
+    func aListedIgnoreFileThatDisappearsStopsTheWalk(_ name: String) throws {
+        let root = try temporaryDirectory()
+        var rules = IgnoreRules(IgnoreSettings())
+        // Missing before listing is fine. Missing after listing means the walk is stale.
+        try rules.read(folder: "", in: root.path)
+        #expect(throws: CocoaError.self) {
+            try rules.read(folder: "", in: root.path, names: [name])
+        }
+        try Data("secret\n".utf8).write(to: root.appendingPathComponent(name))
+        try rules.read(folder: "", in: root.path, names: [name])
+        #expect(rules.matches("secret", isFolder: false))
+    }
+
+    @Test func disabledGitRulesDoNotRequireAccessToGitignore() throws {
+        let root = try temporaryDirectory()
+        var rules = IgnoreRules(.none)
+        try rules.read(folder: "", in: root.path, names: [".gitignore"])
+        #expect(rules.isEmpty)
+        // Turning off git and global patterns alone must still honor .atdriveignore.
+        try Data("secret\n".utf8).write(to: root.appendingPathComponent(".atdriveignore"))
+        try rules.read(folder: "", in: root.path)
+        #expect(rules.matches("secret", isFolder: false))
     }
 }

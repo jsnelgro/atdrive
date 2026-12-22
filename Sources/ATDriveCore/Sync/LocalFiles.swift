@@ -138,7 +138,10 @@ struct FolderScan {
     /// What they ignore: the outermost things only (an ignored folder, not what's in it).
     var ignored: [(path: String, isFolder: Bool)] = []
 
-    init(root: String, ignore settings: IgnoreSettings = IgnoreSettings()) throws {
+    init(
+        root: String, ignore settings: IgnoreSettings = IgnoreSettings(),
+        lookup: (String) throws -> (kind: LocalFS.Kind, stat: FileStat)? = LocalFS.lookup
+    ) throws {
         guard LocalFS.isFolder(root) else { throw SyncError.folderMissing(root) }
         ignore = IgnoreRules(settings)
         var stack = [""]
@@ -153,10 +156,12 @@ struct FolderScan {
                 continue
             }
             // Before anything in the folder is looked at: its own ignore files apply to it.
-            ignore.read(folder: folder, in: root, names: Set(names))
+            try ignore.read(folder: folder, in: root, names: Set(names))
             for name in names where !SyncIgnore.isIgnored(name, atTop: folder.isEmpty) {
                 let path = folder.isEmpty ? name : "\(folder)/\(name)"
-                guard (try? DrivePath.validate(name: name)) != nil, let (kind, stat) = LocalFS.status("\(root)/\(path)")
+                // Omitting a tracked path can delete it from the drive. If we can't tell
+                // whether it's still here, stop before planning any changes.
+                guard (try? DrivePath.validate(name: name)) != nil, let (kind, stat) = try lookup("\(root)/\(path)")
                 else { continue }
                 if kind != .other, ignore.matches(path, isFolder: kind == .folder) {
                     ignored.append((path, kind == .folder))

@@ -9,6 +9,48 @@ extension FolderSyncTests {
         try FolderSync(folder: folder, drive: drive, settle: 0, ignore: ignore) { log?.add($0) }
     }
 
+    @Test(arguments: ["docs", "docs/draft"])
+    func aFailedLookupAfterListingStopsTheScan(_ path: String) async throws {
+        try write("docs/draft", "only copy")
+        let sync = try open()
+        try await sync.sync()
+        let failed = "\(sync.root)/\(path)"
+        let failure = POSIXError(.EIO)
+        #expect(throws: failure) {
+            try FolderScan(root: sync.root) { entry in
+                if entry == failed { throw failure }
+                return try LocalFS.lookup(entry)
+            }
+        }
+        #expect(read("docs/draft") == "only copy")
+        #expect(try await driveContents("/docs/draft") == "only copy")
+        #expect(try await sync.sync().changes == 0)
+        // A real deletion is still propagated.
+        try remove("docs/draft")
+        try await sync.sync()
+        #expect(try await driveFiles() == ["docs/"])
+    }
+
+    @Test(arguments: [".atdriveignore", ".gitignore"])
+    func unreadableExclusionsPreventUploadAndCanBeRetried(_ name: String) async throws {
+        try write("sub/\(name)", "secret\n")
+        try write("sub/secret", "private")
+        let sync = try open()
+        let path = folder.appendingPathComponent("sub/\(name)").path
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path) }
+        // Root in a Linux build container can read mode 000 files.
+        if !fm.isReadableFile(atPath: path) {
+            await #expect(throws: CocoaError.self) { try await sync.sync() }
+            #expect(try await driveFiles().isEmpty)
+        }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try await sync.sync()
+        #expect(try await driveFiles() == ["sub/", "sub/\(name)"])
+        #expect(read("sub/secret") == "private")
+    }
+
     @Test func ignoredThingsArentUploaded() async throws {
         try write(".atdriveignore", "*.log\nbuild/\n")
         try write("a.txt", "a")
