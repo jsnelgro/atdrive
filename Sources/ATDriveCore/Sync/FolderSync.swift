@@ -726,16 +726,19 @@ final class SyncRun {
                 all.insert(inside.id)
             }
         }
-        let ordered = all.compactMap { nodes[$0] }.sorted {
-            remote.tree.path(of: $0).components.count > remote.tree.path(of: $1).components.count
-        }
+        // Depth and log paths belong to the original tree. Delete the current IDs.
+        let paths = Dictionary(uniqueKeysWithValues: all.compactMap { id in
+            remote.tree.nodes[id].map { (id, remote.tree.path(of: $0)) }
+        })
+        let ordered = all.sorted {
+            (paths[$0]?.components.count ?? 0) > (paths[$1]?.components.count ?? 0)
+        }.compactMap { nodes[$0] }
         try await drive.delete(ordered)
         wroteRemote = true
         deletedThere = all
-        let paths = Dictionary(uniqueKeysWithValues: doomed.map { ($0, remote.tree.path(of: nodes[$0]!).description) })
-        for id in doomed.sorted(by: { paths[$0]! < paths[$1]! }) {
-            if let parent = remote.entries[id]!.parent, paths[parent] != nil { continue }  // reported with its folder
-            log(SyncEvent(.deletedFromDrive, paths[id]!))
+        for id in doomed.sorted(by: { paths[$0]!.description < paths[$1]!.description }) {
+            if let parent = remote.entries[id]!.parent, doomed.contains(parent) { continue }  // reported with its folder
+            log(SyncEvent(.deletedFromDrive, paths[id]!.description))
             changes += 1
         }
     }

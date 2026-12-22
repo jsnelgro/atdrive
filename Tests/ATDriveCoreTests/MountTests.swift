@@ -201,7 +201,8 @@ import Testing
             #expect(try await contents(child) == expected[child.name])
         }
         let old = try await (intoShare ? home : space).tree()
-        #expect(old.nodes.values.allSatisfy(\.isMount))
+        let oldFiles = old.nodes.values.filter { !$0.isMount }
+        #expect(oldFiles.isEmpty)
         let saved = try #require(try StateFolder(root: sync.root).load())
         #expect(Set(saved.items.keys) == Set(tree.nodes.keys))
         #expect(obsolete.isDisjoint(with: saved.items.keys))
