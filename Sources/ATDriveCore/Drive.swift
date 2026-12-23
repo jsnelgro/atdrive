@@ -50,7 +50,7 @@ public final class Drive: Sendable {
             client: client, owner: owner,
             space: XRPCClient.spaceURI(authority: owner, type: Lexicon.driveSpace, key: key), transfers: transfers,
             device: device, tids: tids,
-            keys: DriveKeys(mode: keyring == nil ? mode : .encrypted, keyring: keyring, identity: identity),
+            keys: DriveKeys(mode: mode, keyring: keyring, identity: identity),
             saveIdentity: saveIdentity)
     }
 
@@ -64,7 +64,7 @@ public final class Drive: Sendable {
     ) {
         self.init(
             client: client, owner: owner, space: space, transfers: transfers, device: device, tids: tids,
-            keys: DriveKeys(mode: keyring == nil ? mode : .encrypted, keyring: keyring, identity: identity),
+            keys: DriveKeys(mode: mode, keyring: keyring, identity: identity),
             saveIdentity: nil)
     }
 
@@ -466,18 +466,19 @@ public final class Drive: Sendable {
             chunks: contents.chunks, modifiedAt: modified)
         guard let existing else {
             return try await commit(
-                change(.create, node: tids.next(), record: record, .created, prev: nil, newContents: true))!
+                change(.create, node: tids.next(), record: record, .created, prev: nil, newContents: true),
+                using: contents.access)!
         }
         record.createdAt = existing.record.createdAt
         var edit = change(
             .update, node: existing.id, record: record, .edited, prev: existing.record.version, newContents: true)
         do {
-            return try await commit(edit)!
+            return try await commit(edit, using: contents.access)!
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             // Deleted elsewhere meanwhile: an edit outlives a delete (`ConflictRules`), so it's
             // written back under its own ID. The delete's version lost the race.
             edit.write = .create
-            return try await commit(edit)!
+            return try await commit(edit, using: contents.access)!
         }
     }
 
@@ -585,12 +586,18 @@ public final class Drive: Sendable {
     /// A change's writes, sealed: the node record (or its deletion), its version, then the
     /// `chunks` records the version's chunk list continues in.
     func writes(for change: NodeChange) throws -> [SpaceWrite] {
+        try writes(for: change, using: keys.value.writable())
+    }
+
+    private func writes(for change: NodeChange, using access: WritableDrive) throws -> [SpaceWrite] {
         let nodeWrite: SpaceWrite
         switch (change.write, change.record) {
         case (.create, let record?):
-            nodeWrite = .create(collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node))
+            nodeWrite = .create(
+                collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node, using: access))
         case (.update, let record?):
-            nodeWrite = .update(collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node))
+            nodeWrite = .update(
+                collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node, using: access))
         default:
             nodeWrite = .delete(collection: Lexicon.node, rkey: change.node)
         }
@@ -598,11 +605,12 @@ public final class Drive: Sendable {
             nodeWrite,
             .create(
                 collection: Lexicon.version, rkey: change.versionID,
-                value: try stored(change.version, id: change.versionID)),
+                value: try stored(change.version, id: change.versionID, using: access)),
         ]
         for (index, part) in change.continuations.enumerated() {
             let key = Lexicon.continuationKey(of: change.versionID, index + 1)
-            writes.append(.create(collection: Lexicon.chunks, rkey: key, value: try stored(part, key: key)))
+            writes.append(
+                .create(collection: Lexicon.chunks, rkey: key, value: try stored(part, key: key, using: access)))
         }
         return writes
     }
@@ -648,18 +656,22 @@ public final class Drive: Sendable {
     /// leaves the drive as it was (and records that pruning deletes, see `orphanedContinuations`).
     @discardableResult
     func commit(_ change: NodeChange) async throws -> Node? {
-        let writes = try writes(for: change)
+        try await commit(change, using: keys.value.writable())
+    }
+
+    private func commit(_ change: NodeChange, using access: WritableDrive) async throws -> Node? {
+        let writes = try writes(for: change, using: access)
         let together = fits(writes)
         if !together {
             for batch in transactions(Array(writes.dropFirst(2))) {
                 do {
-                    try await apply(batch)
+                    try await apply(batch, using: access)
                 } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
                     // Written by an earlier try of this same change: their keys are its version's.
                 }
             }
         }
-        let cids = try await apply(together ? writes : Array(writes.prefix(2)))
+        let cids = try await apply(together ? writes : Array(writes.prefix(2)), using: access)
         return change.record.map { Node(id: change.node, cid: cids[0] ?? "", record: $0) }
     }
 
@@ -668,6 +680,7 @@ public final class Drive: Sendable {
     /// time; the changes that fail that way on their own are left out (another device got
     /// there first) and returned as `skipped`.
     func commit(_ changes: [NodeChange]) async throws -> (written: [Node], skipped: [NodeChange]) {
+        let access = try keys.value.writable()
         var written: [Node] = []
         var skipped: [NodeChange] = []
         var batch: [(change: NodeChange, writes: [SpaceWrite])] = []
@@ -679,7 +692,7 @@ public final class Drive: Sendable {
             }
             if batch.count > 1 {
                 do {
-                    let cids = try await apply(batch.flatMap(\.writes))
+                    let cids = try await apply(batch.flatMap(\.writes), using: access)
                     var offset = 0
                     for (change, writes) in batch {
                         if let record = change.record {
@@ -692,14 +705,14 @@ public final class Drive: Sendable {
             }
             for (change, _) in batch {
                 do {
-                    if let node = try await commit(change) { written.append(node) }
+                    if let node = try await commit(change, using: access) { written.append(node) }
                 } catch let error as XRPCError where Self.isRace(error) {
                     skipped.append(change)
                 }
             }
         }
         for change in changes {
-            let writes = try writes(for: change)
+            let writes = try writes(for: change, using: access)
             let size = Self.size(of: writes)
             let count = batch.reduce(writes.count) { $0 + $1.writes.count }
             if !batch.isEmpty, count > XRPCClient.maxWrites || batchSize + size > transfers.transactionLimit {
@@ -769,7 +782,23 @@ public final class Drive: Sendable {
     /// `DriveKeys.swift`).
     @discardableResult
     func apply(_ writes: [SpaceWrite]) async throws -> [String?] {
-        try keys.value.checkForWrites()
+        // Device approval and settings changes can run before the drive is unlocked.
+        // Data writes (including deletions) always require resolved access.
+        let state = keys.value
+        if state.needsRefresh { throw DriveAccessError.notOpened }
+        if writes.contains(where: { [Lexicon.node, Lexicon.version, Lexicon.chunks].contains($0.collection) }) {
+            return try await apply(writes, using: state.writable())
+        }
+        return try await submit(writes)
+    }
+
+    @discardableResult
+    func apply(_ writes: [SpaceWrite], using access: WritableDrive) async throws -> [String?] {
+        try keys.value.validate(access)
+        return try await submit(writes)
+    }
+
+    private func submit(_ writes: [SpaceWrite]) async throws -> [String?] {
         do {
             return try await client.applySpaceWrites(space: space, repo: owner, writes: writes)
         } catch let error as XRPCError where error.error == "SpaceNotFound" {

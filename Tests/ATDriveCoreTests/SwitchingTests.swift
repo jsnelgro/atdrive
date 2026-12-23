@@ -123,6 +123,38 @@ import Testing
 
     // MARK: Turning encryption on
 
+    @Test func readingRetainedKeysDoesNotAuthorizeWriting() throws {
+        let ring = Keyring(DriveKey())
+        var keys = DriveKeys(keyring: ring)
+        let prepared = try keys.writable()
+        #expect(prepared.format == .encrypted(ring))
+        keys.beginRefresh()
+        #expect(keys.keyring == ring)
+        #expect(throws: DriveAccessError.notOpened) { try keys.validate(prepared) }
+        keys.reject(.settingsRolledBack, sealed: true, settings: "replayed", device: nil)
+        #expect(keys.keyring == ring)
+        #expect(throws: DriveAccessError.locked) { try keys.writable() }
+        keys.openedPlain(DriveSettings(), as: nil, cid: "plain")
+        #expect(try keys.writable().format == .plain)
+        #expect(throws: DriveAccessError.settingsChanged) { try keys.validate(prepared) }
+    }
+
+    @Test(arguments: [true, false])
+    func aChangeDuringUploadCannotPublishOldChunks(encrypted: Bool) async throws {
+        _ = try await laptop.create(encrypted: encrypted)
+        pds.resetCounts()
+        // The first blob is in flight when the drive switches to a new keyring.
+        pds.meanwhile(before: "com.atproto.repo.uploadBlob") { [laptop] in
+            laptop.use(Keyring(DriveKey()))
+        }
+        let input = try file("one chunk")
+        await #expect(throws: DriveAccessError.settingsChanged) {
+            try await laptop.upload(input, as: "stale", in: nil)
+        }
+        #expect(pds.count("com.atproto.space.applyWrites") == 0)
+        #expect(try await laptop.tree().nodes.isEmpty)
+    }
+
     @Test(arguments: [true, false])
     func incompleteRefreshBlocksWritesUntilTheSameChangeIsRetried(turnOn: Bool) async throws {
         let recovery = try await laptop.create(encrypted: !turnOn)
