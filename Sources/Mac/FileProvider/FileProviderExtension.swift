@@ -23,6 +23,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     func invalidate() {
+        Task { await index.invalidateRefresh() }
         logger.info("invalidated")
     }
 
@@ -37,17 +38,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             defer { progress.completedUnitCount = 1 }
             if identifier == .rootContainer { return completionHandler(Item.root, nil) }
             do {
-                let tree = try await index.refresh().tree
+                let view = try await index.refresh()
+                let tree = view.tree
                 guard let node = tree.nodes[identifier.rawValue] else {
                     // On the drive, but this Mac can't read it now: as it was last seen. Never
                     // "no such item", which Finder would take for gone.
                     guard tree.unreadable[identifier.rawValue] != nil else { throw NSFileProviderError(.noSuchItem) }
-                    guard let held = await index.heldNode(identifier.rawValue) else {
+                    guard let held = view.held[identifier.rawValue] else {
                         throw NSFileProviderError(.serverUnreachable)
                     }
-                    return completionHandler(Item(node: held, parentID: held.record.parent), nil)
+                    return completionHandler(view.item(held, parentID: held.record.parent), nil)
                 }
-                completionHandler(Item(node, in: tree), nil)
+                completionHandler(view.item(node), nil)
             } catch {
                 completionHandler(nil, fail("item", error))
             }
@@ -73,8 +75,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let progress = Progress(totalUnitCount: 100)
         Task {
             do {
-                let drive = try await index.drive()
-                let tree = try await index.refresh().tree
+                let view = try await index.refresh()
+                let tree = view.tree
+                let drive = view.drive
                 // Can't be read now: tried again later, never taken for gone.
                 if tree.unreadable[itemIdentifier.rawValue] != nil { throw NSFileProviderError(.serverUnreachable) }
                 guard let node = tree.nodes[itemIdentifier.rawValue], !node.isFolder else {
@@ -85,7 +88,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 try await drive.download(node, to: destination) { done, _ in
                     progress.completedUnitCount = Int64(done)
                 }
-                completionHandler(destination, Item(node, in: tree), nil)
+                completionHandler(destination, view.item(node), nil)
             } catch {
                 completionHandler(nil, nil, fail("fetchContents", error))
             }
@@ -106,9 +109,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let progress = Progress(totalUnitCount: 100)
         Task {
             do {
-                let drive = try await index.drive()
-                let tree = try await index.refresh().tree
-                let parent = try await folderID(itemTemplate.parentItemIdentifier, in: tree, drive: drive)
+                let view = try await index.refresh()
+                let tree = view.tree
+                let drive = view.drive
+                let parent = try await folderID(itemTemplate.parentItemIdentifier, in: view)
                 var name = itemTemplate.filename
                 let type = (itemTemplate.contentType ?? nil) ?? .data
                 if type.conforms(to: .symbolicLink) || type.conforms(to: .aliasFile) {
@@ -126,7 +130,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
                 // Ignored (.atdriveignore, .gitignore, config.toml): it stays on this Mac only,
                 // and so does anything put in it. Things already in the drive aren't affected.
-                if try await index.isIgnored(name, isFolder: isFolder, in: parent, tree: tree) {
+                if try await index.isIgnored(name, isFolder: isFolder, in: parent, view: view) {
                     logger.info("ignored, so kept on this Mac only")
                     return completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
                 }
@@ -144,10 +148,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                     // The same thing: pair them up, unless this Mac already has the drive's one
                     // under another name (e.g. renamed on the drive, not caught up yet).
-                    let seenHere = await index.seenNode(existing.id) != nil
+                    let seenHere = await index.seenNode(existing.id, in: view) != nil
                     if identical, options.contains(.mayAlreadyExist) || !seenHere {
-                        await index.noteSeen(existing, parent: parent)
-                        return completionHandler(Item(existing, in: tree), [], false, nil)
+                        await index.noteSeen(existing, parent: parent, in: view)
+                        return completionHandler(view.item(existing), [], false, nil)
                     }
                     // Different things with one name: the newcomer is renamed.
                     name = Self.conflictName(for: name, in: parent, tree: tree)
@@ -156,15 +160,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
                 let node: Node
                 if isFolder {
-                    node = try await drive.createFolder(named: name, in: parent)
+                    node = try await index.write(view) { try await drive.createFolder(named: name, in: parent) }
                 } else {
                     let modified = (itemTemplate.contentModificationDate ?? nil)
-                    node = try await drive.upload(
-                        try url ?? emptyFile(), as: name, in: parent, modified: modified,
-                        known: tree.chunkCIDs, progress: Self.report(to: progress))
+                    node = try await index.write(view) {
+                        try await drive.upload(
+                            try url ?? emptyFile(), as: name, in: parent, modified: modified,
+                            known: tree.chunkCIDs, progress: Self.report(to: progress))
+                    }
                 }
-                await index.noteSeen(node, parent: parent)
-                completionHandler(Item(node: node, parentID: parent), [], false, nil)
+                await index.noteSeen(node, parent: parent, in: view)
+                completionHandler(view.item(node, parentID: parent), [], false, nil)
                 signalChanges()
             } catch {
                 completionHandler(nil, [], false, fail("createItem", error))
@@ -182,8 +188,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let progress = Progress(totalUnitCount: 100)
         Task {
             do {
-                let drive = try await index.drive()
-                let tree = try await index.refresh().tree
+                let view = try await index.refresh()
+                let tree = view.tree
+                let drive = view.drive
                 let modified = (item.contentModificationDate ?? nil)
                 let edited = changedFields.contains(.contents) ? newContents : nil
                 let editedSHA = try edited.map(Drive.sha256(of:))
@@ -198,7 +205,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     // Deleted on the drive. Kept if it was edited here; otherwise the delete stands.
                     guard let edited, let editedSHA, !ConflictRules.deleteStands(base: baseSHA, other: editedSHA)
                     else { throw NSFileProviderError(.noSuchItem) }
-                    let parent = (try? await folderID(item.parentItemIdentifier, in: tree, drive: drive)) ?? nil
+                    let parent = (try? await folderID(item.parentItemIdentifier, in: view)) ?? nil
                     var name = item.filename
                     if tree.child(named: name, in: parent) != nil {
                         name = Self.conflictName(for: name, in: parent, tree: tree)
@@ -206,14 +213,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     // Back under its own ID, so this Mac's item and the drive's stay one thing. Its
                     // history goes on from the version this Mac last saw.
                     var record = NodeRecord(name: name, parent: parent, kind: .file)
-                    record.version = await index.seenNode(item.itemIdentifier.rawValue)?.record.version
+                    record.version = await index.seenNode(item.itemIdentifier.rawValue, in: view)?.record.version
                     let gone = Node(id: item.itemIdentifier.rawValue, cid: "", record: record)
-                    let restored = try await drive.upload(
-                        edited, as: name, in: parent, replacing: gone, modified: modified,
-                        known: tree.chunkCIDs, progress: Self.report(to: progress))
+                    let restored = try await index.write(view) {
+                        try await drive.upload(
+                            edited, as: name, in: parent, replacing: gone, modified: modified,
+                            known: tree.chunkCIDs, progress: Self.report(to: progress))
+                    }
                     logger.notice("\(gone.id, privacy: .public) was deleted on the drive but edited here: kept")
-                    await index.noteSeen(restored, parent: parent)
-                    completionHandler(Item(node: restored, parentID: parent), [], false, nil)
+                    await index.noteSeen(restored, parent: parent, in: view)
+                    completionHandler(view.item(restored, parentID: parent), [], false, nil)
                     signalChanges()
                     return
                 }
@@ -223,13 +232,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let before = Item.location(in: version) ?? there  // versions from before it was recorded
                 var here = before
                 if changedFields.contains(.parentItemIdentifier) {
-                    here.parent = try await folderID(item.parentItemIdentifier, in: tree, drive: drive)
+                    here.parent = try await folderID(item.parentItemIdentifier, in: view)
                 }
                 if changedFields.contains(.filename) { here.name = item.filename }
                 // Shared with you: its name is its owner's. Renamed here anyway (Finder doesn't
                 // offer it), it's named back; moved beside something of that name, the drive
                 // numbers it.
-                let ownersName = SharingRole.of(node, in: tree, account: Item.account) == .other
+                let ownersName = SharingRole.of(node, in: tree, account: drive.owner) == .other
                 if ownersName { here.name = there.name }
                 var target = ConflictRules.location(base: before, local: here, remote: there)
                 if target != here {
@@ -246,43 +255,49 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let relocating = target != there
                 func placed() async throws -> Node {
                     guard relocating else { return node }
-                    return try await drive.move(node, to: target.parent, as: target.name)
+                    return try await index.write(view) {
+                        try await drive.move(node, to: target.parent, as: target.name)
+                    }
                 }
 
                 if let edited, let editedSHA, !node.isFolder {
                     switch ConflictRules.contents(base: baseSHA, local: editedSHA, remote: node.record.sha256) {
                     case .local:
-                        let updated = try await drive.upload(
-                            edited, as: target.name, in: target.parent, replacing: node, modified: modified,
-                            known: tree.chunkCIDs, progress: Self.report(to: progress))
-                        await index.noteSeen(updated, parent: target.parent)
-                        completionHandler(Item(node: updated, parentID: target.parent), [], false, nil)
+                        let updated = try await index.write(view) {
+                            try await drive.upload(
+                                edited, as: target.name, in: target.parent, replacing: node, modified: modified,
+                                known: tree.chunkCIDs, progress: Self.report(to: progress))
+                        }
+                        await index.noteSeen(updated, parent: target.parent, in: view)
+                        completionHandler(view.item(updated, parentID: target.parent), [], false, nil)
                     case .remote:
                         // Nothing new to upload: the drive has these contents, or this "edit"
                         // didn't change them. Fetch the drive's version if it differs.
                         let kept = try await placed()
-                        await index.noteSeen(kept, parent: target.parent)
+                        await index.noteSeen(kept, parent: target.parent, in: view)
                         completionHandler(
-                            Item(node: kept, parentID: target.parent), [], editedSHA != node.record.sha256, nil)
+                            view.item(kept, parentID: target.parent), [], editedSHA != node.record.sha256, nil)
                     case .conflict:
                         // Edited on both sides: the drive's version keeps the name, and this
                         // edit is saved beside it as a conflicted copy.
                         let copy = Self.conflictName(for: target.name, in: target.parent, tree: tree)
-                        _ = try await drive.upload(
-                            edited, as: copy, in: target.parent, modified: modified,
-                            known: tree.chunkCIDs, progress: Self.report(to: progress))
+                        _ = try await index.write(view) {
+                            try await drive.upload(
+                                edited, as: copy, in: target.parent, modified: modified,
+                                known: tree.chunkCIDs, progress: Self.report(to: progress))
+                        }
                         let kept = try await placed()
                         logger.notice("conflict on \(node.id, privacy: .public): saved local edit as a copy")
-                        await index.noteSeen(kept, parent: target.parent)
-                        completionHandler(Item(node: kept, parentID: target.parent), [], true, nil)
+                        await index.noteSeen(kept, parent: target.parent, in: view)
+                        completionHandler(view.item(kept, parentID: target.parent), [], true, nil)
                     }
                 } else if relocating {
                     let moved = try await placed()
-                    await index.noteSeen(moved, parent: target.parent)
-                    completionHandler(Item(node: moved, parentID: target.parent), [], false, nil)
+                    await index.noteSeen(moved, parent: target.parent, in: view)
+                    completionHandler(view.item(moved, parentID: target.parent), [], false, nil)
                 } else {
                     // Nothing the drive stores changed (tags, xattrs, dates), or the drive's move won.
-                    completionHandler(Item(node, in: tree), [], false, nil)
+                    completionHandler(view.item(node), [], false, nil)
                 }
                 signalChanges()
             } catch {
@@ -301,8 +316,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         Task {
             defer { progress.completedUnitCount = 1 }
             do {
-                let drive = try await index.drive()
-                let tree = try await index.refresh().tree
+                let view = try await index.refresh()
+                let tree = view.tree
+                let drive = view.drive
                 // On the drive, but this Mac can't read it now: not deleted. The delete is tried
                 // again later, and settled once it can be read (an edit elsewhere is kept).
                 if tree.unreadable[identifier.rawValue] != nil { throw NSFileProviderError(.serverUnreachable) }
@@ -320,7 +336,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                     // Until the system has been given the whole drive, nothing inside counts as
                     // seen. What can't be read now keeps the folders it was last seen in.
-                    let seen = await index.seenTree() ?? DriveTree([])
+                    let seen = await index.seenTree(in: view) ?? DriveTree([])
                     kept = ConflictRules.keptWhenDeleting(folder: node.id, now: tree, seen: seen)
                     doomed = (inside + [node]).filter { !kept.contains($0.id) }
                 } else if !ConflictRules.deleteStands(base: Item.sha256(in: version), other: node.record.sha256) {
@@ -329,10 +345,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 } else {
                     kept = []
                 }
-                if !doomed.isEmpty { try await drive.delete(doomed) }
+                if !doomed.isEmpty { try await index.write(view) { try await drive.delete(doomed) } }
                 if !kept.isEmpty {
                     logger.notice("delete of \(node.id, privacy: .public): kept \(kept.count) changed on the drive")
-                    await index.resendNextTime(kept)
+                    await index.resendNextTime(kept, in: view)
                 }
                 completionHandler(nil)
                 signalChanges()
@@ -348,9 +364,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     /// The drive folder ID for a File Provider parent identifier (`nil` = top level). A folder
     /// deleted on the drive that something is going into here is put back, since a folder is
     /// kept if anything kept is inside it (`ConflictRules`).
-    private func folderID(_ identifier: NSFileProviderItemIdentifier, in tree: DriveTree, drive: JoinedDrive)
+    private func folderID(_ identifier: NSFileProviderItemIdentifier, in view: DriveIndex.View)
         async throws -> String?
     {
+        let tree = view.tree
+        let drive = view.drive
         switch identifier {
         case .rootContainer: return nil
         case .trashContainer: throw CocoaError(.featureUnsupported)
@@ -361,13 +379,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             }
             // Still there, but unreadable here now: used as it is, never put back over.
             if tree.unreadable[identifier.rawValue] != nil { return identifier.rawValue }
-            guard let gone = await index.seenNode(identifier.rawValue), gone.isFolder else {
+            guard let gone = await index.seenNode(identifier.rawValue, in: view), gone.isFolder else {
                 throw NSFileProviderError(.noSuchItem)
             }
             var record = gone.record
             let parent = gone.record.parent.map { NSFileProviderItemIdentifier($0) } ?? .rootContainer
-            record.parent = (try? await folderID(parent, in: tree, drive: drive)) ?? nil
-            try await drive.restore(Node(id: gone.id, cid: gone.cid, record: record))
+            record.parent = (try? await folderID(parent, in: view)) ?? nil
+            let restored = Node(id: gone.id, cid: gone.cid, record: record)
+            _ = try await index.write(view) { try await drive.restore(restored) }
             logger.notice("\(gone.id, privacy: .public) was deleted on the drive but used here: put back")
             return gone.id
         }
