@@ -12,10 +12,10 @@ import Foundation
 /// device writing a drive must use the same ones.
 public struct Chunker: Sendable {
     public struct Configuration: Sendable, Equatable {
-        public var minSize: Int
+        public let minSize: Int
         /// A power of two.
-        public var averageSize: Int
-        public var maxSize: Int
+        public let averageSize: Int
+        public let maxSize: Int
 
         /// What the drive uses. The maximum stays under self-hosted PDSes' 5 MB blob limit.
         public static let standard = Configuration(minSize: 256 << 10, averageSize: 1 << 20, maxSize: 4 << 20)
