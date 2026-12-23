@@ -385,7 +385,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             var record = gone.record
             let parent = gone.record.parent.map { NSFileProviderItemIdentifier($0) } ?? .rootContainer
             record.parent = (try? await folderID(parent, in: view)) ?? nil
-            _ = try await index.write(view) { try await drive.restore(Node(id: gone.id, cid: gone.cid, record: record)) }
+            let restored = Node(id: gone.id, cid: gone.cid, record: record)
+            _ = try await index.write(view) { try await drive.restore(restored) }
             logger.notice("\(gone.id, privacy: .public) was deleted on the drive but used here: put back")
             return gone.id
         }

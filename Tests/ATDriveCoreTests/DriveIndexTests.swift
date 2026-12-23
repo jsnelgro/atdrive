@@ -28,19 +28,21 @@
             let source = Locked(input("did:plc:first"))
             let calls = Locked(0)
             let (waiting, signal) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
-            let index = DriveIndex(load: { source.value }) { drive, _ in
-                let call = calls.update {
-                    $0 += 1
-                    return $0
-                }
-                if call == 2 {
-                    // Ignore cancellation, as a transport can still deliver its old response.
-                    await withCheckedContinuation { continuation in
-                        signal.yield(continuation)
+            let index = DriveIndex(
+                load: { source.value },
+                update: { drive, _ in
+                    let call = calls.update {
+                        $0 += 1
+                        return $0
                     }
-                }
-                return try Self.listing("revision-\(call)", drive: drive)
-            }
+                    if call == 2 {
+                        // Ignore cancellation, as a transport can still deliver its old response.
+                        await withCheckedContinuation { continuation in
+                            signal.yield(continuation)
+                        }
+                    }
+                    return try Self.listing("revision-\(call)", drive: drive)
+                })
             let first = try await index.refresh()
             let slow = try await index.refreshTask()
             var iterator = waiting.makeAsyncIterator()
@@ -67,13 +69,15 @@
 
         @Test func logoutWhileWaitingWithoutAnotherRefresh() async throws {
             let account = Locked<DriveIndex.Input?>(input("did:plc:first"))
-            let index = DriveIndex(load: {
-                guard let input = account.value else { throw CocoaError(.fileReadNoSuchFile) }
-                return input
-            }) { drive, _ in
-                account.update { $0 = nil }
-                return try Self.listing("stale", drive: drive)
-            }
+            let index = DriveIndex(
+                load: {
+                    guard let input = account.value else { throw CocoaError(.fileReadNoSuchFile) }
+                    return input
+                },
+                update: { drive, _ in
+                    account.update { $0 = nil }
+                    return try Self.listing("stale", drive: drive)
+                })
             await #expect(throws: CocoaError.self) { _ = try await index.refresh() }
             let view = await index.current
             #expect(view == nil)
@@ -81,9 +85,11 @@
 
         @Test func retainedItemKeepsItsSpotlightAttributesAndMetadata() async throws {
             let source = Locked(input("did:plc:first"))
-            let index = DriveIndex(load: { source.value }) { drive, _ in
-                try Self.listing("same", drive: drive)
-            }
+            let index = DriveIndex(
+                load: { source.value },
+                update: { drive, _ in
+                    try Self.listing("same", drive: drive)
+                })
             let spaces = Node(
                 id: SpacesFolder.id, cid: "spaces", record: NodeRecord(name: "Spaces", parent: nil, kind: .folder))
             let original = try await index.refresh().item(spaces)
