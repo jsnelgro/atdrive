@@ -299,6 +299,50 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: file.url.path))
     }
 
+    @Test func interveningWriterWinsWithoutLosingCommentsOrUnknownKeys() throws {
+        let original = "# heading\n[sync]\ninterval  =  30 # seconds\n[other]\nkeep = 'me'\n"
+        let file = try configFile(original)
+        let other = ConfigFile(url: file.url)
+        var nested: Result<Void, Error>?
+        let error = try thrown(ConfigError.self) {
+            try file.update { config in
+                config.syncFolder = "~/second"
+                nested = Result { try other.update { $0.syncInterval = 90 } }
+            }
+        }
+        try #require(nested).get()
+        #expect(error.message.contains("retry"))
+        let expected = original.replacingOccurrences(of: "30", with: "90")
+        #expect(try text(file) == expected)
+        try file.update { $0.syncInterval = 90 }
+        #expect(try text(file) == expected)
+        try file.update { $0.syncFolder = "~/second" }
+        let saved = try file.load()
+        #expect(saved.syncInterval == 90)
+        #expect(saved.syncFolder == "~/second")
+    }
+
+    @Test func missingFileAndEmptyFileAreDistinctDuringAnEdit() throws {
+        let file = try configFile()
+        try FileManager.default.createDirectory(
+            at: file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #expect(throws: ConfigError.self) {
+            try file.update { config in
+                config.syncInterval = 90
+                #expect(FileManager.default.createFile(atPath: file.url.path, contents: Data()))
+            }
+        }
+        #expect(try Data(contentsOf: file.url).isEmpty)
+    }
+
+    @Test func invalidUTF8IsNotReplaced() throws {
+        let file = try configFile("")
+        let invalid = Data([0xff, 0xfe, 0x80])
+        try invalid.write(to: file.url)
+        #expect(throws: ConfigError.self) { try file.update { $0.syncInterval = 90 } }
+        #expect(try Data(contentsOf: file.url) == invalid)
+    }
+
     @Test func savingChangesOnlyTheValue() throws {
         let original = """
             # my settings
