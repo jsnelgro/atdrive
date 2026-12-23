@@ -252,11 +252,18 @@ import Testing
 
     // MARK: A few at a time
 
+    #if compiler(>=6.2)
+        @Test func invalidTransferLimitsAreRejected() async {
+            await #expect(processExitsWith: .failure) { _ = TransferOptions(parallel: 0) }
+            await #expect(processExitsWith: .failure) { _ = TransferOptions(chunkListLimit: -1) }
+            await #expect(processExitsWith: .failure) { _ = TransferOptions(transactionLimit: 0) }
+        }
+    #endif
+
     @Test func parallelTransfersGiveTheSameBytes() async throws {
         pds.latency = .milliseconds(2)
         let data = Self.noise(250_000, seed: 11)
-        var oneAtATime = Self.small
-        oneAtATime.parallel = 1
+        let oneAtATime = TransferOptions(chunking: Self.small.chunking, parallel: 1)
         let one = device("one at a time", oneAtATime)
         let four = device("four at a time")
 
@@ -279,8 +286,10 @@ import Testing
         try await four.download(b, to: parallel) { done, _ in progress.update { $0.append(done) } }
         #expect((2...4).contains(pds.mostAtOnce))
         #expect(Self.isMonotonic(progress.value, to: data.count))
+        pds.resetCounts()
         let sequential = directory.appendingPathComponent("sequential")
         try await one.download(a, to: sequential)
+        #expect(pds.mostAtOnce == 1)
         #expect(try Data(contentsOf: parallel) == data && Data(contentsOf: sequential) == data)
     }
 
@@ -415,8 +424,10 @@ import Testing
     /// pruning deletes once they're older than the retention.
     @Test func chunksRecordsTooBigForOneTransactionGoFirst() async throws {
         let clock = TestClock(HistoryTests.start)
-        var options = Self.tiny
-        options.transactionLimit = TestMode.encrypted ? 2_500 : 1_500  // a few chunks records to a transaction
+        // A few chunks records to a transaction.
+        let options = TransferOptions(
+            chunking: Self.tiny.chunking, chunkListLimit: Self.tiny.chunkListLimit,
+            transactionLimit: TestMode.encrypted ? 2_500 : 1_500)
         let drive = device("tiny transactions", options, clock: clock)
         pds.requestLimit = options.transactionLimit + 500
 
