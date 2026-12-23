@@ -61,9 +61,8 @@ extension Drive {
         try DrivePath.validate(name: name)
         var record = NodeRecord(name: name, parent: parent, kind: .mount)
         record.mount = info
-        var write = change(.create, node: tids.next(), record: record, .created, prev: nil)
-        write.record?.transfer = origin?.receipt(version: write.versionID)
-        return try await commit(write)!
+        let write = change(.create, node: tids.next(), record: record, prev: nil, origin: origin)
+        return try await commit(write)
     }
 
     /// Retire the old root and publish the new one in one home-space transaction.
@@ -78,10 +77,11 @@ extension Drive {
         record.parent = parent
         record.name = old.name
         record.transfer = nil
-        let remove = change(
-            .delete, node: old.id, record: nil, old.isMount ? .deleted : .shared, prev: old.record.version)
-        let publish = change(.update, node: new.id, record: record, .moved, prev: new.record.version)
-        try await apply(writes(for: remove) + writes(for: publish))
+        let remove = removal(of: old, recordedAs: old.isMount ? .deleted : .shared)
+        let publish = change(.move, node: new.id, record: record, prev: new.record.version)
+        let access = try keys.value.writable()
+        let records = try writes(for: remove, using: access) + writes(for: .write(publish), using: access)
+        try await apply(records, using: access)
     }
 
     /// Changes what a mount holds (a new keyring, say), keeping its place and name.
@@ -89,7 +89,7 @@ extension Drive {
     func updateMount(_ node: Node, _ info: MountInfo) async throws -> Node {
         var record = node.record
         record.mount = info
-        return try await commit(change(.update, node: node.id, record: record, .edited, prev: node.record.version))!
+        return try await commit(change(.edit, node: node.id, record: record, prev: node.record.version))
     }
 }
 

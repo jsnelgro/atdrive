@@ -420,7 +420,7 @@ public final class Drive: Sendable {
     public func createFolder(named name: String, in parent: String?) async throws -> Node {
         try DrivePath.validate(name: name)
         let folder = NodeRecord(name: name, parent: parent, kind: .folder)
-        return try await commit(change(.create, node: tids.next(), record: folder, .created, prev: nil))!
+        return try await commit(change(.create, node: tids.next(), record: folder, prev: nil))
     }
 
     /// Uploads a local file as `name` inside `parent`. Pass `replacing` to overwrite an existing
@@ -466,19 +466,18 @@ public final class Drive: Sendable {
             chunks: contents.chunks, modifiedAt: modified)
         guard let existing else {
             return try await commit(
-                change(.create, node: tids.next(), record: record, .created, prev: nil, newContents: true),
-                using: contents.access)!
+                change(.create, node: tids.next(), record: record, prev: nil, newContents: true),
+                using: contents.access)
         }
         record.createdAt = existing.record.createdAt
-        var edit = change(
-            .update, node: existing.id, record: record, .edited, prev: existing.record.version, newContents: true)
+        let edit = change(
+            .edit, node: existing.id, record: record, prev: existing.record.version, newContents: true)
         do {
-            return try await commit(edit, using: contents.access)!
+            return try await commit(edit, using: contents.access)
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             // Deleted elsewhere meanwhile: an edit outlives a delete (`ConflictRules`), so it's
             // written back under its own ID. The delete's version lost the race.
-            edit.write = .create
-            return try await commit(edit, using: contents.access)!
+            return try await commit(edit.retrying(as: .create), using: contents.access)
         }
     }
 
@@ -509,7 +508,7 @@ public final class Drive: Sendable {
         record.parent = parent
         record.name = name
         do {
-            return try await commit(change(.update, node: node.id, record: record, .moved, prev: node.record.version))!
+            return try await commit(change(.move, node: node.id, record: record, prev: node.record.version))
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             throw ATDriveError.notFound(node.name)
         }
@@ -520,12 +519,11 @@ public final class Drive: Sendable {
     @discardableResult
     public func restore(_ node: Node) async throws -> Node {
         try DrivePath.validate(name: node.name)
-        var restore = change(.create, node: node.id, record: node.record, .restored, prev: node.record.version)
+        let restore = change(.restore(.create), node: node.id, record: node.record, prev: node.record.version)
         do {
-            return try await commit(restore)!
+            return try await commit(restore)
         } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
-            restore.write = .update
-            return try await commit(restore)!
+            return try await commit(restore.retrying(as: .update))
         }
     }
 
@@ -534,8 +532,7 @@ public final class Drive: Sendable {
     /// interrupted delete leaves no orphans. Anything already deleted elsewhere is skipped.
     public func delete(_ nodes: [Node]) async throws {
         // All the versions first: one delete happens at one moment (see `DriveHistory.sameDeletion`).
-        let changes = nodes.map { change(.delete, node: $0.id, record: nil, .deleted, prev: $0.record.version) }
-        _ = try await commit(changes)
+        try await delete(nodes, recordedAs: .deleted)
     }
 
     var spaceKey: String { String(space.split(separator: "/").last!) }
@@ -552,20 +549,18 @@ public final class Drive: Sendable {
         copy.createdAt = record.createdAt
         copy.modifiedAt = record.modifiedAt
         copy.mount = record.mount
-        var write: NodeChange
+        let write: NodeWrite
         switch destination {
         case .fresh:
-            write = change(.create, node: tids.next(), record: copy, .created, prev: nil, newContents: true)
+            write = change(.create, node: tids.next(), record: copy, prev: nil, newContents: true)
         case .create(let id, let origin):
-            write = change(.create, node: id, record: copy, .created, prev: nil, newContents: true)
-            write.record?.transfer = origin.receipt(version: write.versionID)
+            write = change(.create, node: id, record: copy, prev: nil, newContents: true, origin: origin)
         case .replace(let prior):
             write = change(
-                .update, node: prior.node.id, record: copy, .edited, prev: prior.node.record.version, newContents: true)
-            write.record?.transfer = prior.origin.receipt(version: write.versionID)
+                .edit, node: prior.node.id, record: copy, prev: prior.node.record.version, newContents: true,
+                origin: prior.origin)
         }
-        guard let written = try await commit(write) else { throw ATDriveError.integrity("missing copy") }
-        return written
+        return try await commit(write)
     }
 
     struct CopyOrigin {
@@ -586,107 +581,147 @@ public final class Drive: Sendable {
 
     /// Deletes nodes that moved to another space: recorded as `kind` (`.shared` keeps them out of
     /// the trash), everything else as `delete` does.
-    func delete(_ nodes: [Node], recordedAs kind: VersionRecord.Change) async throws {
-        let changes = nodes.map { change(.delete, node: $0.id, record: nil, kind, prev: $0.record.version) }
+    func delete(_ nodes: [Node], recordedAs kind: Removal) async throws {
+        let changes = nodes.map { removal(of: $0, recordedAs: kind) }
         _ = try await commit(changes)
     }
 
     // MARK: Writing with history
 
-    /// A change to one node as it's written: the node record (or its deletion), and the version
-    /// that records the change, in the same transaction.
-    struct NodeChange: Sendable {
-        enum Write: Sendable { case create, update, delete }
+    /// Create/update always carry a record. A retry can change the required
+    /// existence of the node without changing the version or the history event.
+    struct NodeWrite: Sendable {
+        enum Method: Sendable { case create, update }
 
-        var write: Write
-        var node: String
-        /// The node as written, its `version` (and `contentsFrom`) filled in; `nil` for a delete.
-        var record: NodeRecord?
-        var versionID: String
-        var version: VersionRecord
-        /// The version's chunk list in `chunks` records, when it holds new contents too long for
-        /// one record: each record's part, in order. Empty otherwise.
-        var continuations: [[ChunkRef]] = []
-    }
+        enum Intent {
+            case create, edit, move
+            case restore(Method)
 
-    /// A change's writes, sealed: the node record (or its deletion), its version, then the
-    /// `chunks` records the version's chunk list continues in.
-    func writes(for change: NodeChange) throws -> [SpaceWrite] {
-        try writes(for: change, using: keys.value.writable())
-    }
-
-    private func writes(for change: NodeChange, using access: WritableDrive) throws -> [SpaceWrite] {
-        let nodeWrite: SpaceWrite
-        switch (change.write, change.record) {
-        case (.create, let record?):
-            nodeWrite = .create(
-                collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node, using: access))
-        case (.update, let record?):
-            nodeWrite = .update(
-                collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node, using: access))
-        default:
-            nodeWrite = .delete(collection: Lexicon.node, rkey: change.node)
-        }
-        var writes: [SpaceWrite] = [
-            nodeWrite,
-            .create(
-                collection: Lexicon.version, rkey: change.versionID,
-                value: try stored(change.version, id: change.versionID, using: access)),
-        ]
-        for (index, part) in change.continuations.enumerated() {
-            let key = Lexicon.continuationKey(of: change.versionID, index + 1)
-            writes.append(
-                .create(collection: Lexicon.chunks, rkey: key, value: try stored(part, key: key, using: access)))
-        }
-        return writes
-    }
-
-    /// Stamps a change to `node` with a new version: it becomes `record` (`nil`: deleted), based
-    /// on `prev`. A file's version holds the chunk list if `newContents`; otherwise it points to
-    /// the version that does (`record.contentsFrom`), so a rename or move copies no chunks. A
-    /// chunk list too long for a record (`transfers.chunkListLimit`) goes in `chunks` records
-    /// of the version's, which the node points to as well (`NodeRecord.continuations`).
-    func change(
-        _ write: NodeChange.Write, node: String, record: NodeRecord?, _ kind: VersionRecord.Change, prev: String?,
-        newContents: Bool = false
-    ) -> NodeChange {
-        let versionID = tids.next()
-        var stamped = record
-        stamped?.version = versionID
-        var continuations: [[ChunkRef]] = []
-        if let state = stamped {
-            if state.kind != .file {
-                stamped?.contentsFrom = nil
-                stamped?.continuations = nil
-                stamped?.continuationsFrom = nil
-            } else if newContents || state.contentsFrom == nil {
-                stamped?.contentsFrom = versionID
-                continuations = Self.continuationParts(of: state.chunks ?? [], limit: transfers.chunkListLimit)
-                stamped?.continuations = continuations.isEmpty ? nil : continuations.count
-                stamped?.continuationsFrom = nil
+            var operation: (Method, VersionRecord.Change) {
+                switch self {
+                case .create: return (.create, .created)
+                case .edit: return (.update, .edited)
+                case .move: return (.update, .moved)
+                case .restore(let method): return (method, .restored)
+                }
             }
         }
-        let version = VersionRecord(
-            node: node, change: kind, device: device, prev: prev, state: stamped,
-            holdsContents: stamped?.contentsFrom == versionID)
-        return NodeChange(
-            write: write, node: node, record: stamped, versionID: versionID, version: version,
-            continuations: continuations)
+
+        fileprivate let method: Method
+        let record: NodeRecord
+        let versionID: String
+        let version: VersionRecord
+        let continuations: [[ChunkRef]]
+        var node: String { version.node }
+
+        fileprivate func retrying(as method: Method) -> Self {
+            Self(method: method, record: record, versionID: versionID, version: version, continuations: continuations)
+        }
+
+        fileprivate func saved(cid: String?) throws -> Node {
+            guard let cid else { throw ATDriveError.integrity("missing CID for written node") }
+            return Node(id: node, cid: cid, record: record)
+        }
     }
 
-    /// Writes one change. Returns the node as written (`nil` for a delete).
+    enum Removal: Sendable { case deleted, shared }
+
+    enum NodeChange: Sendable {
+        case write(NodeWrite)
+        case remove(node: String, versionID: String, previous: String?, reason: Removal)
+
+        var node: String {
+            switch self {
+            case .write(let write): return write.node
+            case .remove(let id, _, _, _): return id
+            }
+        }
+    }
+
+    func removal(of node: Node, recordedAs reason: Removal) -> NodeChange {
+        .remove(node: node.id, versionID: tids.next(), previous: node.record.version, reason: reason)
+    }
+
+    /// The node and its history entry are always submitted together. Only the
+    /// explicit removal case can produce a delete.
+    func writes(for change: NodeChange, using access: WritableDrive) throws -> [SpaceWrite] {
+        switch change {
+        case .remove(let id, let versionID, let previous, let reason):
+            let version = VersionRecord(
+                node: id, change: reason == .shared ? .shared : .deleted, device: device, prev: previous,
+                state: nil, holdsContents: false)
+            return [
+                .delete(collection: Lexicon.node, rkey: id),
+                .create(
+                    collection: Lexicon.version, rkey: versionID,
+                    value: try stored(version, id: versionID, using: access)),
+            ]
+        case .write(let write):
+            let record = try stored(write.record, id: write.node, using: access)
+            let node: SpaceWrite
+            switch write.method {
+            case .create: node = .create(collection: Lexicon.node, rkey: write.node, value: record)
+            case .update: node = .update(collection: Lexicon.node, rkey: write.node, value: record)
+            }
+            var writes: [SpaceWrite] = [
+                node,
+                .create(
+                    collection: Lexicon.version, rkey: write.versionID,
+                    value: try stored(write.version, id: write.versionID, using: access)),
+            ]
+            for (index, part) in write.continuations.enumerated() {
+                let key = Lexicon.continuationKey(of: write.versionID, index + 1)
+                writes.append(
+                    .create(
+                        collection: Lexicon.chunks, rkey: key,
+                        value: try stored(part, key: key, using: access)))
+            }
+            return writes
+        }
+    }
+
+    /// Stamp live content once, including any transfer receipt. Moves and
+    /// restores keep the existing pointer to the version holding the chunks.
+    func change(
+        _ intent: NodeWrite.Intent, node: String, record: NodeRecord, prev: String?,
+        newContents: Bool = false, origin: CopyOrigin? = nil
+    ) -> NodeWrite {
+        let versionID = tids.next()
+        var stamped = record
+        stamped.version = versionID
+        if let origin { stamped.transfer = origin.receipt(version: versionID) }
+        var continuations: [[ChunkRef]] = []
+        if stamped.kind != .file {
+            stamped.contentsFrom = nil
+            stamped.continuations = nil
+            stamped.continuationsFrom = nil
+        } else if newContents || stamped.contentsFrom == nil {
+            stamped.contentsFrom = versionID
+            continuations = Self.continuationParts(of: stamped.chunks ?? [], limit: transfers.chunkListLimit)
+            stamped.continuations = continuations.isEmpty ? nil : continuations.count
+            stamped.continuationsFrom = nil
+        }
+        let (method, kind) = intent.operation
+        let version = VersionRecord(
+            node: node, change: kind, device: device, prev: prev, state: stamped,
+            holdsContents: stamped.contentsFrom == versionID)
+        return NodeWrite(
+            method: method, record: stamped, versionID: versionID, version: version, continuations: continuations)
+    }
+
+    /// Writes a live node and returns it with its committed CID.
     ///
     /// Its records go in one transaction if they fit (`transfers.transactionLimit`). If they
     /// don't, the `chunks` records go first, a transaction at a time, then the node and version
     /// together: until the version exists nothing names those records, so an interrupted change
     /// leaves the drive as it was (and records that pruning deletes, see `orphanedContinuations`).
     @discardableResult
-    func commit(_ change: NodeChange) async throws -> Node? {
+    func commit(_ change: NodeWrite) async throws -> Node {
         try await commit(change, using: keys.value.writable())
     }
 
-    private func commit(_ change: NodeChange, using access: WritableDrive) async throws -> Node? {
-        let writes = try writes(for: change, using: access)
+    private func commit(_ change: NodeWrite, using access: WritableDrive) async throws -> Node {
+        let writes = try writes(for: .write(change), using: access)
         let together = fits(writes)
         if !together {
             for batch in transactions(Array(writes.dropFirst(2))) {
@@ -698,7 +733,7 @@ public final class Drive: Sendable {
             }
         }
         let cids = try await apply(together ? writes : Array(writes.prefix(2)), using: access)
-        return change.record.map { Node(id: change.node, cid: cids[0] ?? "", record: $0) }
+        return try change.saved(cid: cids.first ?? nil)
     }
 
     /// Writes changes in order, as many to a transaction as fit (`fits`). A transaction that
@@ -721,17 +756,20 @@ public final class Drive: Sendable {
                     let cids = try await apply(batch.flatMap(\.writes), using: access)
                     var offset = 0
                     for (change, writes) in batch {
-                        if let record = change.record {
-                            written.append(Node(id: change.node, cid: cids[offset] ?? "", record: record))
+                        if case .write(let write) = change {
+                            written.append(try write.saved(cid: cids[offset]))
                         }
                         offset += writes.count
                     }
                     return
                 } catch let error as XRPCError where Self.isRace(error) {}
             }
-            for (change, _) in batch {
+            for (change, records) in batch {
                 do {
-                    if let node = try await commit(change, using: access) { written.append(node) }
+                    switch change {
+                    case .write(let write): written.append(try await commit(write, using: access))
+                    case .remove: try await apply(records, using: access)
+                    }
                 } catch let error as XRPCError where Self.isRace(error) {
                     skipped.append(change)
                 }
