@@ -25,8 +25,8 @@ struct SyncIdentities {
         let value: String
 
         init?(_ value: String) {
-            // SyncPlan uses +path for local additions and SyncRun uses =id
-            // for local copies. Neither is a node ID in the joined drive.
+            // Reject both temporary plan keys (+path) and the former
+            // local-only copy keys (=id). Neither is a drive node ID.
             guard !value.isEmpty, !value.hasPrefix("+"), !value.hasPrefix("=") else { return nil }
             self.value = value
         }
