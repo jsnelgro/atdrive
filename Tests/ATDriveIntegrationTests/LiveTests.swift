@@ -7,11 +7,17 @@ import Testing
     import FoundationNetworking
 #endif
 
+func temporaryDirectory() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("atdrive-live-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
 /// End-to-end against a real spaces-enabled PDS, as an account signed in with `atdrive login`
 /// into a folder of its own (spaces take OAuth only, so tests reuse a saved session):
 ///
 ///     ATDRIVE_STATE_DIR=~/.atdrive-live-a atdrive login you.example.com
-///     ATDRIVE_LIVE_STATE=~/.atdrive-live-a scripts/test.sh --filter Live
+///     ATDRIVE_LIVE_STATE=~/.atdrive-live-a scripts/test-live.sh --filter roundTrip
 ///
 /// Everything happens inside a uniquely named folder that is deleted at the end.
 @Suite(.enabled(if: LiveAccount.load() != nil, "set ATDRIVE_LIVE_STATE to a folder `atdrive login` saved to"))
@@ -30,6 +36,7 @@ struct LiveTests {
         var created = [folder]
         do {
             let directory = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
             let source = directory.appendingPathComponent("random.bin")
             var bytes = [UInt8](repeating: 0, count: 200_000)
             for index in bytes.indices { bytes[index] = UInt8.random(in: 0...255) }
@@ -85,7 +92,8 @@ struct LiveAccount: Sendable {
             client: client, owner: session.did, transfers: transfers,
             identity: try devices.loadOrCreate(name: "atdrive live test"), saveIdentity: { try? devices.save($0) })
         do {
-            _ = try await drive.create(encrypted: TestMode.encrypted)
+            let encrypted = ProcessInfo.processInfo.environment["ATDRIVE_TEST_MODE"] == "encrypted"
+            _ = try await drive.create(encrypted: encrypted)
         } catch DriveAccessError.driveExists {
             if (try? await drive.open()) != nil { return drive }
             let text = try #require(
@@ -100,7 +108,7 @@ struct LiveAccount: Sendable {
 /// Starts a real OAuth sign-in against the account's PDS, up to the point where a person would
 /// approve it in the browser. Needs only a handle, no password:
 ///
-///     ATDRIVE_LIVE_HANDLE=you.example.com scripts/test.sh --filter OAuthLiveTests
+///     ATDRIVE_LIVE_HANDLE=you.example.com scripts/test-live.sh --filter OAuthLiveTests
 @Suite(.enabled(if: liveHandle() != nil, "set ATDRIVE_LIVE_HANDLE"))
 struct OAuthLiveTests {
     @Test func serverAcceptsOurAuthorizationRequest() async throws {

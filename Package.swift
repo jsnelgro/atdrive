@@ -24,7 +24,8 @@ var targets: [Target] = [
         ]
     ),
     .testTarget(
-        name: "ATDriveCoreTests",
+        // Select exactly one suite so even an unfiltered swift test stays offline.
+        name: Context.environment["ATDRIVE_TEST_SUITE"] == "live" ? "ATDriveIntegrationTests" : "ATDriveCoreTests",
         dependencies: ["ATDriveCore"]
     ),
 ]

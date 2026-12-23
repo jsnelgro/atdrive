@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test
         run: scripts/test.sh
+      - name: Compile and list live tests without running them
+        run: scripts/test-live.sh list
       - name: Build
         run: scripts/build.sh
 

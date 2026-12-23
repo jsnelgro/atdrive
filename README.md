@@ -779,7 +779,8 @@ device settles it the same way. The Mac app and `atdrive sync` share these rules
 ## Development
 
 ```bash
-scripts/test.sh                       # unit tests (no network)
+scripts/test.sh                       # offline tests on plain and encrypted drives
+swift test                            # offline tests in one mode (default plain)
 ```
 
 On Linux, Nix gives you everything needed (Swift 6.4, swift-format, secret-tool) without
@@ -794,25 +795,36 @@ nix run .# -- --help                  # or just run atdrive
 scripts/format.sh
 ```
 
-Live tests against a real spaces PDS:
+The regular Swift suite uses an in-memory PDS and fake services. Setting live account
+variables alone never enables the integration tests.
+
+### Live integration tests
+
+Use `scripts/test-live.sh list` to build and list the separate integration suite without
+running it. `scripts/test-live.sh` runs it once, serially. Only tests with their prerequisites
+configured will run. Pass `--filter` to narrow the selection.
+
+Use dedicated test accounts. These tests can create a drive, write and delete files, and
+change sharing settings. The OAuth check only needs a handle and stops before approval.
 
 ```bash
-ATDRIVE_LIVE_HANDLE=you.spaces-alpha.bsky.network scripts/test.sh --filter OAuthLiveTests
+ATDRIVE_LIVE_HANDLE=you.example.com scripts/test-live.sh --filter OAuthLiveTests
+
+ATDRIVE_STATE_DIR=~/.atdrive-live-a atdrive login you.example.com
+ATDRIVE_LIVE_STATE=~/.atdrive-live-a scripts/test-live.sh --filter 'roundTrip|followsTheDriveWithoutListingItAgain'
+
+ATDRIVE_STATE_DIR=~/.atdrive-live-b atdrive login other.example.com
+ATDRIVE_LIVE_STATE=~/.atdrive-live-a ATDRIVE_LIVE_STATE_B=~/.atdrive-live-b \
+    scripts/test-live.sh --filter LiveSharingTests
 ```
 
-```bash
-ATDRIVE_STATE_DIR=~/.atdrive-live-a atdrive login you.spaces-alpha.bsky.network
-ATDRIVE_LIVE_STATE=~/.atdrive-live-a scripts/test.sh --filter Live
-```
+`LiveTests` checks upload and download. `LiveChangeFeedTests` follows the change feed.
+`LiveSharingTests` uses two accounts to check sharing and revocation. If a test device
+cannot open an encrypted drive, `ATDRIVE_LIVE_RECOVERY_KEY` lets it join the drive.
 
-- `OAuthLiveTests` starts a real OAuth sign-in and checks the server accepts it, up to the point
-  where a person would approve it.
-- The other live tests use the session `atdrive login` saved in `ATDRIVE_LIVE_STATE` (sign in
-  into a folder of its own with `ATDRIVE_STATE_DIR`, as above). `LiveTests` runs a full
-  upload/download round trip, and `LiveChangeFeedTests` follows the change feed. Both clean up
-  after themselves. It creates the account's drive if there's none (plain); for an account whose drive
-  is encrypted, set `ATDRIVE_LIVE_RECOVERY_KEY` to its recovery key (each run then adds a device
-  to the drive).
+On Linux with an unlocked Secret Service and `secret-tool`, run the keyring check with
+`ATDRIVE_SECRET_SERVICE_TESTS=1 scripts/test-live.sh --filter LiveSecretServiceTests`.
+It uses a dedicated service name.
 
 The schemas in `lexicons/` are published, so PDSes can look them up:
 `atdrive dev lexicons publish` the first time; `scripts/lexicons.sh lint`, `breaking` and `check`
