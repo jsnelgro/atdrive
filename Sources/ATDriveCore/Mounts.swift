@@ -784,49 +784,20 @@ public final class JoinedDrive: Sendable {
         }
     }
 
-    /// The private space key identifies a share in progress. For a copy back home
-    /// the temporary root ID identifies the operation and every child gets a fresh ID.
-    struct CopyPlan {
-        let operation: String
-        let keepIDs: Bool
-        let previous: [String: Node]
-
-        init(operation: String, keepIDs: Bool, existing: [Node]) throws {
-            self.operation = operation
-            self.keepIDs = keepIDs
-            var bySource: [String: Node] = [:]
-            for node in existing {
-                guard let receipt = node.record.transfer, receipt.operation == operation,
-                    receipt.writtenVersion == node.record.version, bySource[receipt.source] == nil,
-                    !keepIDs || receipt.source == node.id
-                else {
-                    throw ATDriveError.mountUnavailable(
-                        path: node.name, why: "an unfinished copy was edited or contains unrelated items")
-                }
-                bySource[receipt.source] = node
-            }
-            previous = bySource
-        }
-    }
-
     /// Copies a node (with everything in it) into another of the account's spaces, as new nodes.
     /// Chunks are reused between spaces of the same mode; between an encrypted and a plain one,
     /// files are downloaded and uploaded again in the target's form.
     func copy(
         _ node: Node, in tree: DriveTree, from source: Drive, to target: Drive, parent: String?, as name: String,
-        plan: CopyPlan? = nil, fileMount: String? = nil,
+        plan: CopyPlan = .move,
         copied: (String, Node) -> Void = { _, _ in }
     ) async throws -> Node {
         let local = try self.local(node, writing: false).1
-        let origin = plan.map { Drive.CopyOrigin(local, operation: $0.operation, source: fileMount) }
-        let previous = plan?.previous[fileMount ?? local.id]
         let written: Node
-        if let previous, let origin, previous.record.transfer?.sourceRevision == origin.revision,
-            previous.record.kind == local.record.kind, previous.record.parent == parent, previous.name == name,
-            previous.record.size == local.record.size, previous.record.sha256 == local.record.sha256
-        {
+        switch try plan.decide(local, in: parent, as: name, nextID: { target.tids.next() }) {
+        case .reuse(let previous):
             written = previous
-        } else {
+        case .write(let destination):
             var record = local.record
             if !node.isFolder, source.mode != target.mode {
                 let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -838,9 +809,7 @@ public final class JoinedDrive: Sendable {
                 record.sha256 = contents.sha256
                 record.size = contents.size
             }
-            let id = plan?.keepIDs == true ? local.id : (fileMount == nil ? nil : plan?.operation)
-            written = try await target.writeCopy(
-                of: record, id: id, in: parent, as: name, replacing: previous, origin: origin)
+            written = try await target.writeCopy(of: record, in: parent, as: name, to: destination)
         }
         if node.isFolder {
             for child in tree.children(of: node.id) {

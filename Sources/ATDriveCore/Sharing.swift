@@ -56,12 +56,12 @@ extension Drive {
     /// Writes a mount node: `info`'s space appears as `name` in `parent`.
     @discardableResult
     func createMount(
-        _ info: MountInfo, named name: String, in parent: String?, id: String? = nil, origin: CopyOrigin? = nil
+        _ info: MountInfo, named name: String, in parent: String?, origin: CopyOrigin? = nil
     ) async throws -> Node {
         try DrivePath.validate(name: name)
         var record = NodeRecord(name: name, parent: parent, kind: .mount)
         record.mount = info
-        var write = change(.create, node: id ?? tids.next(), record: record, .created, prev: nil)
+        var write = change(.create, node: tids.next(), record: record, .created, prev: nil)
         write.record?.transfer = origin?.receipt(version: write.versionID)
         return try await commit(write)!
     }
@@ -69,15 +69,17 @@ extension Drive {
     /// Retire the old root and publish the new one in one home-space transaction.
     /// Clearing the root receipt ends the operation. Descendant receipts alone can
     /// never start a retry.
-    func finishTransfer(removing old: Node, publishing new: Node, in parent: String?, as name: String, sharing: Bool)
-        async throws
-    {
+    func finishTransfer(removing old: Node, publishing new: Node, in parent: String?) async throws {
+        let operation = old.isMount ? new.id : new.record.mount.flatMap { XRPCClient.spaceParts($0.space)?.key }
+        guard old.isMount != new.isMount, let receipt = new.record.transfer, receipt.source == old.id,
+            receipt.writtenVersion == new.record.version, receipt.operation == operation
+        else { throw ATDriveError.mountUnavailable(path: old.name, why: "the transfer root changed") }
         var record = new.record
         record.parent = parent
-        record.name = name
+        record.name = old.name
         record.transfer = nil
         let remove = change(
-            .delete, node: old.id, record: nil, sharing ? .shared : .deleted, prev: old.record.version)
+            .delete, node: old.id, record: nil, old.isMount ? .deleted : .shared, prev: old.record.version)
         let publish = change(.update, node: new.id, record: record, .moved, prev: new.record.version)
         try await apply(writes(for: remove) + writes(for: publish))
     }
@@ -150,7 +152,7 @@ extension JoinedDrive {
                 device: home.device, tids: home.tids)
             mount = try await home.createMount(
                 MountInfo(space: space.space, keyring: space.keyring), named: Self.sharingName(node.name), in: parent,
-                origin: Drive.CopyOrigin(node, operation: space.spaceKey))
+                origin: Drive.CopyOrigin(node, operation: space.spaceKey, source: node.id))
             snapshot = try await update(snapshot)
         }
         guard let target = drive(ofMount: mount.id), let state = snapshot.mounts[mount.id], state.problem == nil,
@@ -168,7 +170,7 @@ extension JoinedDrive {
             throw ATDriveError.mountUnavailable(path: path, why: "the source changed or couldn't be read")
         }
         let plan = try CopyPlan(
-            operation: target.spaceKey, keepIDs: true, existing: Array(destination.tree.nodes.values))
+            .share(spaceKey: target.spaceKey), existing: Array(destination.tree.nodes.values))
         // A delete batch may have succeeded just before an interruption. Keep
         // those exact copies, but never publish a stale copy of a moved/deleted file.
         let live = Set(originals.map(\.id))
@@ -196,7 +198,7 @@ extension JoinedDrive {
             throw ATDriveError.mountUnavailable(path: path, why: "the source or its copy changed while sharing")
         }
         if node.isFolder { try await home.delete(originals, recordedAs: .shared) }
-        try await home.finishTransfer(removing: node, publishing: mount, in: parent, as: node.name, sharing: true)
+        try await home.finishTransfer(removing: node, publishing: mount, in: parent)
         return try await current(mount)
     }
 
@@ -362,17 +364,20 @@ extension JoinedDrive {
                 throw ATDriveError.mountUnavailable(path: mount.name, why: "the unfinished copy changed")
             }
         }
-        let plan = try CopyPlan(
-            operation: operation, keepIDs: false, existing: file == nil ? previous : pending)
-        if file == nil, !plan.previous.keys.allSatisfy({ source.tree.nodes[$0] != nil }) {
-            throw ATDriveError.mountUnavailable(path: mount.name, why: "a copied item left the share")
+        let plan: CopyPlan
+        if file == nil {
+            plan = try CopyPlan(.returnFolder(root: operation), existing: previous)
+            guard plan.previous.keys.allSatisfy({ source.tree.nodes[$0] != nil }) else {
+                throw ATDriveError.mountUnavailable(path: mount.name, why: "a copied item left the share")
+            }
+        } else {
+            plan = try CopyPlan(.returnFile(root: operation, mount: mount.id), existing: pending)
         }
         var copies: [String: Node] = [:]
         func copyBack(_ node: Node, into folder: String?, as name: String) async throws -> Node {
             let global = Node(id: NodeID.join(mount.id, node.id), cid: node.cid, record: node.record)
             return try await copy(
-                global, in: joined, from: share, to: home, parent: folder, as: name, plan: plan,
-                fileMount: file == nil ? nil : mount.id
+                global, in: joined, from: share, to: home, parent: folder, as: name, plan: plan
             ) { id, written in copies[id] = written }
         }
         let root: Node
@@ -383,8 +388,8 @@ extension JoinedDrive {
                 root = existing
             } else {
                 root = try await home.writeCopy(
-                    of: NodeRecord(name: name, parent: parent, kind: .folder), id: operation, in: parent, as: name,
-                    origin: Drive.CopyOrigin(mount, operation: operation))
+                    of: NodeRecord(name: name, parent: parent, kind: .folder), in: parent, as: name,
+                    to: .create(id: operation, origin: Drive.CopyOrigin(mount, operation: operation, source: mount.id)))
             }
             for child in top {
                 _ = try await copyBack(child, into: root.id, as: child.name)
@@ -402,7 +407,7 @@ extension JoinedDrive {
             throw ATDriveError.mountUnavailable(
                 path: mount.name, why: "the share or its copy changed during unsharing. The private space was kept")
         }
-        try await home.finishTransfer(removing: mount, publishing: root, in: parent, as: mount.name, sharing: false)
+        try await home.finishTransfer(removing: mount, publishing: root, in: parent)
         try await home.client.deleteSpace(share.space)
     }
 
