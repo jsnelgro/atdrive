@@ -424,7 +424,7 @@ extension Drive {
 
     /// Any other record of the drive's, as it's stored: sealed on an encrypted drive.
     func stored<Payload: Encodable>(_ payload: Payload, collection: String, rkey: String) throws -> JSONValue {
-        try store(payload, collection: collection, rkey: rkey, chunks: nil)
+        try store(payload, collection: collection, rkey: rkey, chunks: nil, using: keys.value.writable())
     }
 
     /// Such a record, read back; `nil` if it doesn't read here.
@@ -437,28 +437,40 @@ extension Drive {
     /// A node record as it's stored. A mount holding a keyring is refused unless it's sealed: on a
     /// plain drive, the keyring would be readable.
     func stored(_ record: NodeRecord, id: String) throws -> JSONValue {
-        if record.mount?.keyring != nil, mode != .encrypted { throw SharingError.keyringWouldBeReadable }
+        try stored(record, id: id, using: keys.value.writable())
+    }
+
+    func stored(_ record: NodeRecord, id: String, using access: WritableDrive) throws -> JSONValue {
+        if record.mount?.keyring != nil, access.keyring == nil { throw SharingError.keyringWouldBeReadable }
         return try store(
             NodePayload(record), collection: Lexicon.node, rkey: id,
-            chunks: record.hasContinuations ? nil : record.chunks?.map(\.blob))
+            chunks: record.hasContinuations ? nil : record.chunks?.map(\.blob), using: access)
     }
 
     /// A version record as it's stored (see the node's).
     func stored(_ record: VersionRecord, id: String) throws -> JSONValue {
+        try stored(record, id: id, using: keys.value.writable())
+    }
+
+    func stored(_ record: VersionRecord, id: String, using access: WritableDrive) throws -> JSONValue {
         var record = record
-        if record.mount?.keyring != nil, mode != .encrypted {
+        if record.mount?.keyring != nil, access.keyring == nil {
             // History on a plain drive (being converted, say) keeps no keyring: readable, it
             // would protect nothing.
             record.mount?.keyring = nil
         }
         return try store(
             VersionPayload(record), collection: Lexicon.version, rkey: id,
-            chunks: record.hasContinuations ? nil : record.chunks?.map(\.blob))
+            chunks: record.hasContinuations ? nil : record.chunks?.map(\.blob), using: access)
     }
 
     /// A `chunks` record as it's stored: one part of a version's chunk list.
     func stored(_ part: [ChunkRef], key: String) throws -> JSONValue {
-        try store(ChunksPayload(part), collection: Lexicon.chunks, rkey: key, chunks: part.map(\.blob))
+        try stored(part, key: key, using: keys.value.writable())
+    }
+
+    func stored(_ part: [ChunkRef], key: String, using access: WritableDrive) throws -> JSONValue {
+        try store(ChunksPayload(part), collection: Lexicon.chunks, rkey: key, chunks: part.map(\.blob), using: access)
     }
 
     /// A chunk list cut into parts for `chunks` records of at most `limit` bytes each (as
@@ -497,24 +509,11 @@ extension Drive {
             keyring: keyring)
     }
 
-    /// A record as this drive stores it now: sealed with the current key on an encrypted drive
-    /// (which throws `DriveAccessError.locked` if this device doesn't have the keys), plain
-    /// otherwise. Throws `DriveAccessError.notOpened` before the drive knows which it is.
-    private func store<Payload: Encodable>(_ payload: Payload, collection: String, rkey: String, chunks: [BlobRef]?)
-        throws -> JSONValue
-    {
-        let keys = keys.value
-        try keys.checkForWrites()
-        switch keys.mode {
-        case nil: throw DriveAccessError.notOpened
-        case .plain?:
-            return try Self.store(
-                payload, space: space, collection: collection, rkey: rkey, chunks: chunks, keyring: nil)
-        case .encrypted?:
-            guard let keyring = keys.keyring else { throw DriveAccessError.locked }
-            return try Self.store(
-                payload, space: space, collection: collection, rkey: rkey, chunks: chunks, keyring: keyring)
-        }
+    private func store<Payload: Encodable>(
+        _ payload: Payload, collection: String, rkey: String, chunks: [BlobRef]?, using access: WritableDrive
+    ) throws -> JSONValue {
+        try Self.store(
+            payload, space: space, collection: collection, rkey: rkey, chunks: chunks, keyring: access.keyring)
     }
 
     private static func store<Payload: Encodable>(

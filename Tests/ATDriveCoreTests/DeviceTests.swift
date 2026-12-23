@@ -349,8 +349,16 @@ import Testing
         #expect(settings.retiredKeys.isEmpty && !settings.rotating)
         #expect(Set(settings.formerKeys.map(\.id)) == Set(oldKeyring.keys.map(\.id)))
 
-        // What the removed device writes now, with the key it kept, is refused, not read.
-        let late = try await tablet.upload(try file("from the tablet"), as: "late.txt", in: nil)
+        // The tablet that observed removal can still read old data but may no
+        // longer publish it. An offline copy has not learned about removal yet.
+        let input = try file("from the tablet")
+        pds.resetCounts()
+        await #expect(throws: DriveAccessError.locked) {
+            try await tablet.upload(input, as: "late.txt", in: nil)
+        }
+        #expect(pds.uploads == 0 && pds.count("com.atproto.space.applyWrites") == 0)
+        let offline = pds.device("offline tablet", keyring: oldKeyring)
+        let late = try await offline.upload(input, as: "late.txt", in: nil)
         phoneView = try await phone.update(phoneView)
         #expect(phoneView.tree.nodes[late.id] == nil)
         #expect(phoneView.tree.unreadable[late.id]?.reason == .formerKey)

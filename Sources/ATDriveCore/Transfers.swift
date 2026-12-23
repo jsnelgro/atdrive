@@ -33,6 +33,16 @@ public struct TransferOptions: Sendable, Equatable {
     public static let standard = TransferOptions()
 }
 
+extension WritableDrive {
+    var chunkScheme: ChunkScheme {
+        switch format {
+        case .plain: return .plain
+        // Keyring guarantees a nonempty list. Chunks always use the first key.
+        case .encrypted(let keyring): return .encrypted(keyring.keys[0])
+        }
+    }
+}
+
 /// Uploading and downloading file contents, a few chunks at a time.
 extension Drive {
     /// The blobs' type: they're ciphertext, or a piece of a file.
@@ -40,15 +50,7 @@ extension Drive {
 
     /// How new contents are stored now: plain, or encrypted with the keyring's first key.
     func currentScheme() throws -> ChunkScheme {
-        let keys = keys.value
-        try keys.checkForWrites()
-        switch keys.mode {
-        case nil: throw DriveAccessError.notOpened
-        case .plain?: return .plain
-        case .encrypted?:
-            guard let key = keys.keyring?.keys.first else { throw DriveAccessError.locked }
-            return .encrypted(key)
-        }
+        try keys.value.writable().chunkScheme
     }
 
     /// How a chunk list was stored, if this device can tell: for encrypted chunks, it needs the
@@ -65,6 +67,7 @@ extension Drive {
 
     /// A file's contents as stored: in chunks the drive holds, encrypted or not.
     struct StoredContents: Sendable {
+        let access: WritableDrive
         var chunks: [ChunkRef]
         var size: Int
         var sha256: String
@@ -95,7 +98,14 @@ extension Drive {
     ///
     /// The file is read once, start to end, so memory stays at a few chunks whatever its size.
     func store(_ file: URL, known: Set<String>, progress: Progress?) async throws -> StoredContents {
-        let scheme = try currentScheme()
+        try await store(file, known: known, progress: progress, using: keys.value.writable())
+    }
+
+    func store(_ file: URL, known: Set<String>, progress: Progress?, using access: WritableDrive) async throws
+        -> StoredContents
+    {
+        try keys.value.validate(access)
+        let scheme = access.chunkScheme
         let total = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
@@ -131,23 +141,24 @@ extension Drive {
                 let index = refs.count
                 refs.append(nil)
                 group.addTask {
-                    try await self.upload(piece, index: index, scheme: scheme, known: known, claimed: claimed)
+                    try await self.upload(piece, index: index, access: access, known: known, claimed: claimed)
                 }
                 inFlight += 1
             }
             while let chunk = try await group.next() { finished(chunk) }
         }
+        try keys.value.validate(access)
         return StoredContents(
-            chunks: refs.map { $0! }, size: done, sha256: hasher.finalize().hexString, reused: reused,
+            access: access, chunks: refs.map { $0! }, size: done, sha256: hasher.finalize().hexString, reused: reused,
             uploaded: uploaded)
     }
 
     /// Stores one chunk (encrypted, on an encrypted drive): uploads it, unless the drive has it
     /// already (`known`) or another chunk of the same file is uploading it (`claimed`).
     private func upload(
-        _ plaintext: Data, index: Int, scheme: ChunkScheme, known: Set<String>, claimed: Locked<Set<String>>
+        _ plaintext: Data, index: Int, access: WritableDrive, known: Set<String>, claimed: Locked<Set<String>>
     ) async throws -> ChunkUpload {
-        let (bytes, id, key) = scheme.stored(plaintext)
+        let (bytes, id, key) = access.chunkScheme.stored(plaintext)
         let blob = BlobRef(cid: CID.forBlob(bytes), mimeType: Self.chunkType, size: bytes.count)
         func done(_ blob: BlobRef, _ outcome: ChunkUpload.Outcome) -> ChunkUpload {
             ChunkUpload(
@@ -155,7 +166,7 @@ extension Drive {
         }
         if known.contains(blob.cid) { return done(blob, .reused) }
         guard claimed.update({ $0.insert(blob.cid).inserted }) else { return done(blob, .repeated) }
-        try keys.value.checkForWrites()
+        try keys.value.validate(access)
         let stored = try await client.uploadBlob(bytes, mimeType: Self.chunkType)
         guard stored.cid == blob.cid, stored.size == blob.size else {
             throw ATDriveError.integrity("the server stored a chunk as \(stored.cid), not \(blob.cid)")
