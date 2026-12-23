@@ -381,9 +381,8 @@ final class SyncRun {
     /// Local IDs whose stat was taken right after this pass wrote them.
     private var wroteHere: Set<String> = []
     private var staged: [String: String] = [:]
-    /// Merged temporary ID → node ID, once created on the drive.
-    private var created: [String: String] = [:]
-    private var nodes: [String: Node]
+    private typealias PlanID = SyncIdentities.PlanID
+    private var identities: SyncIdentities
     private var pending: [String: Set<Step>] = [:]
     private var blocked: Set<String> = []
     private var deletedHere: Set<String> = []
@@ -417,7 +416,7 @@ final class SyncRun {
         localParent = local.entries.mapValues(\.parent)
         localName = local.entries.mapValues(\.name)
         stats = local.stats
-        nodes = remote.tree.nodes
+        identities = SyncIdentities(remote.tree)
 
         // Parents before children.
         var children: [String?: [String]] = [:]
@@ -629,39 +628,48 @@ final class SyncRun {
     func updateDrive() async throws {
         for id in order where pending[id]!.contains(.remote) && !blocked.contains(id) {
             let entry = plan.merged[id]!
-            let target = entry.parent.map { created[$0] ?? $0 }
+            let key = PlanID(id)
+            guard let parent = identities.parent(entry.parent.map(PlanID.init)) else {
+                blocked.insert(id)
+                continue
+            }
             // (Someone else's share itself is a record of yours: it can move. Its name is put
             // back before this: `ReadOnlyFolders.named`.)
-            let inside = nodes[id] != nil && NodeID.split(id).mount != nil ? id : nil
-            if let owner = readOnlyOwner(of: target) ?? readOnlyOwner(of: inside) {
+            let inside = identities[key].flatMap { NodeID.split($0.id).mount }
+            if let owner = readOnlyOwner(of: parent.value) ?? readOnlyOwner(of: inside) {
                 // Shared with this account, read-only: the change stays here, never uploaded.
                 block(id, "read-only, shared by \(owner)")
                 continue
             }
-            var parent: String? = nil
             if let parentID = entry.parent {
-                let onDrive = remote.entries[parentID] != nil || plan.held.contains(parentID)
-                guard onDrive || created[parentID] != nil else {
+                guard !blocked.contains(parentID), identities[PlanID(parentID)] != nil || plan.held.contains(parentID)
+                else {
                     blocked.insert(id)
                     continue
                 }
-                parent = created[parentID] ?? parentID
             }
             let node: Node
-            if let existing = nodes[id], remote.entries[id] != nil {
+            if let existing = identities[key], let original = remote.entries[id] {
                 if !entry.isFolder, entry.sha256 != existing.record.sha256 {
                     guard let uploaded = try await upload(id, as: entry.name, in: parent, replacing: existing) else {
                         continue
                     }
                     node = uploaded
-                    if remote.entries[id]!.location != entry.location {
+                    if original.location != entry.location {
                         log(SyncEvent(.movedOnDrive, remote.tree.path(of: existing).description, display(id)))
                         changes += 1
                     }
                     log(SyncEvent(.uploaded, display(id)))
                 } else {
                     do {
-                        node = try await drive.move(existing, to: parent, as: entry.name)
+                        let moved = try await drive.moveWithReplacements(existing, to: parent.value, as: entry.name) {
+                            // Earlier steps can have moved children into or out of this subtree.
+                            guard wroteRemote else { return remote.tree }
+                            return DriveTree(identities.currentNodes, unreadable: Array(remote.tree.unreadable.values))
+                        }
+                        wroteRemote = true
+                        try identities.replace(moved.replacements)
+                        node = moved.node
                     } catch ATDriveError.notFound(_) {
                         block(id, "it was deleted on the drive meanwhile")  // settled next time
                         continue
@@ -669,17 +677,15 @@ final class SyncRun {
                     log(SyncEvent(.movedOnDrive, remote.tree.path(of: existing).description, display(id)))
                 }
             } else if entry.isFolder {
-                node = try await drive.createFolder(named: entry.name, in: parent)
-                created[id] = node.id
+                node = try await drive.createFolder(named: entry.name, in: parent.value)
                 log(SyncEvent(.createdFolderOnDrive, display(id)))
             } else {
                 guard let uploaded = try await upload(id, as: entry.name, in: parent) else { continue }
                 node = uploaded
-                created[id] = node.id
                 log(SyncEvent(.uploaded, display(id)))
             }
-            nodes[node.id] = node
             wroteRemote = true
+            try identities.remember(node, as: key)
             changes += 1
             finish(id, .remote)
         }
@@ -692,44 +698,52 @@ final class SyncRun {
             // Deleted here from a read-only share: it stays on the drive.
             doomed.remove(id)
             blocked.insert(id)
-            if remote.entries[id]?.parent.map(doomed.contains) != true, let node = nodes[id] {
+            if remote.entries[id]?.parent.map(doomed.contains) != true, let node = identities[PlanID(id)] {
                 log(
                     SyncEvent(
                         .skipped, remote.tree.path(of: node).description,
                         "read-only, shared by \(owner): not deleted from the drive"))
             }
         }
-        var holding = Set(plan.merged.keys.compactMap { nodes[created[$0] ?? $0]?.record.parent })
+        var holding = Set(plan.merged.keys.compactMap { identities.parentPlanID(of: PlanID($0))?.value })
         while let folder = holding.first(where: doomed.contains) {
             doomed.remove(folder)
             holding.remove(folder)
-            if let parent = nodes[folder]?.record.parent { holding.insert(parent) }
+            if let parent = identities.parentPlanID(of: PlanID(folder)) { holding.insert(parent.value) }
         }
         guard !doomed.isEmpty else { return }
         var all = doomed
-        for id in doomed where remote.entries[id]!.isFolder {
+        for id in doomed where remote.entries[id]?.isFolder == true {
             for inside in remote.tree.descendants(of: id)
             where remote.entries[inside.id] == nil && !remote.unknown.contains(inside.id) {
                 all.insert(inside.id)
             }
         }
-        let ordered = all.compactMap { nodes[$0] }.sorted {
-            remote.tree.path(of: $0).components.count > remote.tree.path(of: $1).components.count
+        // Depth and log paths belong to the original tree. Delete the current IDs.
+        let deletions = try all.map { id -> (id: String, path: DrivePath, node: Node) in
+            guard let original = remote.tree.nodes[id], let current = identities[PlanID(id)] else {
+                throw ATDriveError.notFound(id)
+            }
+            return (id, remote.tree.path(of: original), current)
         }
-        try await drive.delete(ordered)
+        let ordered = deletions.sorted { $0.path.components.count > $1.path.components.count }
+        try await drive.delete(ordered.map { $0.node })
         wroteRemote = true
         deletedThere = all
-        let paths = Dictionary(uniqueKeysWithValues: doomed.map { ($0, remote.tree.path(of: nodes[$0]!).description) })
-        for id in doomed.sorted(by: { paths[$0]! < paths[$1]! }) {
-            if let parent = remote.entries[id]!.parent, paths[parent] != nil { continue }  // reported with its folder
-            log(SyncEvent(.deletedFromDrive, paths[id]!))
+        let roots = deletions.filter {
+            doomed.contains($0.id) && remote.entries[$0.id]?.parent.map(doomed.contains) != true
+        }
+        for root in roots.sorted(by: { $0.path.description < $1.path.description }) {
+            log(SyncEvent(.deletedFromDrive, root.path.description))
             changes += 1
         }
     }
 
     /// Uploads a merged item's local file. `nil` (and the item is left for next time) if the
     /// file can't be read, e.g. because it was deleted since the folder was listed.
-    private func upload(_ id: String, as name: String, in parent: String?, replacing existing: Node? = nil)
+    private func upload(
+        _ id: String, as name: String, in parent: SyncIdentities.Parent, replacing existing: Node? = nil
+    )
         async throws -> Node?
     {
         guard let localID = localSource[id] else {
@@ -739,7 +753,7 @@ final class SyncRun {
         let path = currentPath(localID)
         do {
             let node = try await drive.upload(
-                URL(fileURLWithPath: path), as: name, in: parent, replacing: existing, known: known)
+                URL(fileURLWithPath: path), as: name, in: parent.value, replacing: existing, known: known)
             for chunk in node.record.chunks ?? [] { known.insert(chunk.cid) }
             return node
         } catch  where Self.isLocal(error) {
@@ -759,7 +773,7 @@ final class SyncRun {
         let copies = Dictionary(plan.splitFrom.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         for id in order where pending[id]!.contains(.download) && !blocked.contains(id) {
             let entry = plan.merged[id]!
-            guard let node = nodes[created[id] ?? id] else { continue }
+            guard let node = identities[PlanID(id)] else { continue }
             let parentLocal: String?? = entry.parent.map { localSource[$0] }
             guard parentLocal != .some(nil) else {
                 blocked.insert(id)
@@ -837,11 +851,21 @@ final class SyncRun {
     /// What both sides now agree on: everything that got all the way there, plus the last
     /// sync's view of anything that didn't (so the next pass picks it up where this one left).
     func agreedItems() -> [String: SyncState.Item] {
-        var items = base.items
-        for id in base.items.keys where plan.merged[id] == nil {
-            let goneHere = local.entries[id] == nil || deletedHere.contains(id) || mergedOf[id] != nil
-            let goneThere = remote.entries[id] == nil || deletedThere.contains(id)
-            if goneHere && goneThere { items[id] = nil }
+        var items: [String: SyncState.Item] = [:]
+        for (id, previous) in base.items {
+            if plan.merged[id] == nil {
+                let goneHere = local.entries[id] == nil || deletedHere.contains(id) || mergedOf[id] != nil
+                let goneThere = remote.entries[id] == nil || deletedThere.contains(id)
+                if goneHere && goneThere { continue }
+            }
+            // A later upload might have failed. Keep the last agreed bytes and
+            // stat, but the copied node and its parent already have new IDs.
+            guard let node = identities.current(PlanID(id)),
+                let parent = identities.parent(previous.parent.map(PlanID.init))
+            else { continue }
+            var item = previous
+            item.parent = parent.value
+            items[node.value] = item
         }
         let recently = Int64((Date().timeIntervalSince1970 - 2) * 1_000_000_000)
         for id in order where pending[id]!.isEmpty && !blocked.contains(id) && !plan.held.contains(id) {
@@ -851,12 +875,13 @@ final class SyncRun {
             // Timestamps are coarse (a few ms, or worse), so a file changed just before it was
             // listed could change again without its stat changing. Make sure it's read again.
             if !entry.isFolder, !wroteHere.contains(localID), stat.changed > recently { stat.changed = 0 }
-            let nodeID = created[id] ?? id
-            let parent = entry.parent.map { created[$0] ?? $0 }
-            if let parent, parent.hasPrefix("+") { continue }
-            items[nodeID] = SyncState.Item(
-                parent: parent, name: entry.name, folder: entry.isFolder,
-                sha256: entry.isFolder ? nil : nodes[nodeID]?.record.sha256 ?? entry.sha256, stat: stat)
+            let key = PlanID(id)
+            guard let nodeID = identities.current(key),
+                let parent = identities.parent(entry.parent.map(PlanID.init))
+            else { continue }
+            items[nodeID.value] = SyncState.Item(
+                parent: parent.value, name: entry.name, folder: entry.isFolder,
+                sha256: entry.isFolder ? nil : identities[key]?.record.sha256 ?? entry.sha256, stat: stat)
         }
         return items
     }

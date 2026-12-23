@@ -747,6 +747,14 @@ public final class JoinedDrive: Sendable {
     /// it.
     @discardableResult
     public func move(_ node: Node, to parent: String?, as name: String) async throws -> Node {
+        try await moveWithReplacements(node, to: parent, as: name) { latest.value?.tree ?? DriveTree([]) }.node
+    }
+
+    /// A sync pass also needs the new joined ID and record of every copied descendant.
+    /// Ask for the current tree only when moving a folder between spaces.
+    func moveWithReplacements(
+        _ node: Node, to parent: String?, as name: String, currentTree: () -> DriveTree
+    ) async throws -> (node: Node, replacements: [String: Node]) {
         if node.isMount, let info = node.record.mount, info.owner != owner {
             let shown = latest.value?.tree.nodes[node.id]?.name ?? node.name
             guard name == shown else { throw SharingError.notYoursToRename(shown) }
@@ -756,17 +764,20 @@ public final class JoinedDrive: Sendable {
         if source === target {
             let moved = global(try await source.move(local, to: localParent, as: name), in: targetMount)
             if node.isMount, node.record.mount?.owner == owner { await nameShare(node.id, name) }
-            return node.isMount ? view(of: moved) : moved
+            return (node.isMount ? view(of: moved) : moved, [:])
         }
         guard !node.isMount else { throw SharingError.nested(name) }
-        let tree = latest.value?.tree ?? DriveTree([])
-        guard !tree.descendants(of: node.id).contains(where: \.isMount) else { throw SharingError.nested(name) }
-        let copied = try await copy(node, in: tree, from: source, to: target, parent: localParent, as: name)
+        let tree = node.isFolder ? currentTree() : DriveTree([node])
         let inside = node.isFolder ? tree.descendants(of: node.id) : []
+        guard !inside.contains(where: \.isMount) else { throw SharingError.nested(name) }
         let doomed = try (inside + [node]).map { try self.local($0, writing: true).1 }
+        var replacements: [String: Node] = [:]
+        let copied = try await copy(node, in: tree, from: source, to: target, parent: localParent, as: name) {
+            original, written in
+            replacements[NodeID.join(sourceMount, original)] = self.global(written, in: targetMount)
+        }
         try await source.delete(doomed)
-        _ = sourceMount
-        return global(copied, in: targetMount)
+        return (global(copied, in: targetMount), replacements)
     }
 
     /// A share of this account's gets `name` in its space too, so everyone who has it sees it
@@ -789,29 +800,36 @@ public final class JoinedDrive: Sendable {
     /// files are downloaded and uploaded again in the target's form.
     func copy(
         _ node: Node, in tree: DriveTree, from source: Drive, to target: Drive, parent: String?, as name: String,
-        keepingIDs: Bool = false
+        plan: CopyPlan = .move,
+        copied: (String, Node) -> Void = { _, _ in }
     ) async throws -> Node {
         let local = try self.local(node, writing: false).1
-        let id = keepingIDs ? local.id : nil
         let written: Node
+        switch try plan.decide(local, in: parent, as: name, nextID: { target.tids.next() }) {
+        case .reuse(let previous):
+            written = previous
+        case .write(let destination):
+            var record = local.record
+            if !node.isFolder, source.mode != target.mode {
+                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+                    "atdrive-copy-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: scratch) }
+                try await source.download(local, to: scratch)
+                let contents = try await target.store(scratch, known: [], progress: nil)
+                record.chunks = contents.chunks
+                record.sha256 = contents.sha256
+                record.size = contents.size
+            }
+            written = try await target.writeCopy(of: record, in: parent, as: name, to: destination)
+        }
         if node.isFolder {
-            written = try await target.writeCopy(of: local.record, id: id, in: parent, as: name)
             for child in tree.children(of: node.id) {
                 _ = try await copy(
                     child, in: tree, from: source, to: target, parent: written.id, as: child.name,
-                    keepingIDs: keepingIDs)
+                    plan: plan, copied: copied)
             }
-        } else if source.mode == target.mode {
-            written = try await target.writeCopy(of: local.record, id: id, in: parent, as: name)
-        } else {
-            let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-                "atdrive-copy-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: scratch) }
-            try await source.download(local, to: scratch)
-            let uploaded = try await target.upload(
-                scratch, as: name, in: parent, modified: local.record.modifiedDate)
-            written = uploaded
         }
+        copied(local.id, written)
         return written
     }
 

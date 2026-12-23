@@ -175,10 +175,11 @@ final class AppModel {
         let handle = handle
         signingIn = Task {
             do {
-                let session = try await OAuthLogin.signIn(identifier: handle, spaces: config.spacesEnabled) { url in
+                let session = try await OAuthLogin.signIn(
+                    identifier: handle, spaces: config.spacesEnabled, savingTo: store
+                ) { url in
                     await MainActor.run { _ = NSWorkspace.shared.open(url) }
                 }
-                try store.save(session)
                 state = .openingDrive(handle: session.handle)
                 await openDrive(handle: session.handle)
             } catch is CancellationError {
@@ -199,6 +200,15 @@ final class AppModel {
     func signOut() async {
         busy = true
         defer { busy = false }
+        // Remove this login before any suspension. Later sign-ins are independent.
+        let departing: Session?
+        do {
+            guard let store = AppGroup.sessionStore() else { throw StoreProblem.noContainer }
+            departing = try store.takeForLogout()
+        } catch {
+            message = String(describing: error)
+            return
+        }
         approval?.cancel()
         approval = nil
         waitingForApproval = false
@@ -224,10 +234,7 @@ final class AppModel {
             logger.error("removing domain failed: \(String(describing: error), privacy: .public)")
         }
         // This Mac's device identity stays, so signing in again doesn't need another approval.
-        if let store = AppGroup.sessionStore(), let session = try? store.load() {
-            await Auth.logout(session)
-            try? store.delete()
-        }
+        if let departing { await Auth.logout(departing) }
         state = .signedOut
         message = nil
         await pending.refresh(force: true)

@@ -540,13 +540,11 @@ public final class Drive: Sendable {
 
     var spaceKey: String { String(space.split(separator: "/").last!) }
 
-    /// Writes a copy of a node from another of the owner's spaces, as new: `id` (a new one unless
-    /// given), in `parent`, named `name`, with one `created` version. A file keeps the chunks it
-    /// has (its blobs are the account's, and an encrypted chunk's ID decrypts it wherever it's
-    /// written), so nothing is uploaded: only between spaces of the same mode (`copy` in
-    /// `Mounts.swift` transfers the rest). `RecordAlreadyExists` if `id` is taken.
-    @discardableResult
-    func writeCopy(of record: NodeRecord, id: String? = nil, in parent: String?, as name: String) async throws -> Node {
+    /// A move creates a fresh node. A transfer can replace only a previous
+    /// copy validated by the plan. Its history and receipt are stamped together.
+    func writeCopy(of record: NodeRecord, in parent: String?, as name: String, to destination: CopyPlan.Write)
+        async throws -> Node
+    {
         try DrivePath.validate(name: name)
         var copy = NodeRecord(
             name: name, parent: parent, kind: record.kind, size: record.size, sha256: record.sha256,
@@ -554,8 +552,36 @@ public final class Drive: Sendable {
         copy.createdAt = record.createdAt
         copy.modifiedAt = record.modifiedAt
         copy.mount = record.mount
-        return try await commit(
-            change(.create, node: id ?? tids.next(), record: copy, .created, prev: nil, newContents: true))!
+        var write: NodeChange
+        switch destination {
+        case .fresh:
+            write = change(.create, node: tids.next(), record: copy, .created, prev: nil, newContents: true)
+        case .create(let id, let origin):
+            write = change(.create, node: id, record: copy, .created, prev: nil, newContents: true)
+            write.record?.transfer = origin.receipt(version: write.versionID)
+        case .replace(let prior):
+            write = change(
+                .update, node: prior.node.id, record: copy, .edited, prev: prior.node.record.version, newContents: true)
+            write.record?.transfer = prior.origin.receipt(version: write.versionID)
+        }
+        guard let written = try await commit(write) else { throw ATDriveError.integrity("missing copy") }
+        return written
+    }
+
+    struct CopyOrigin {
+        let operation: String
+        let source: String
+        let revision: String
+
+        init(_ node: Node, operation: String, source: String) {
+            self.operation = operation
+            self.source = source
+            revision = node.record.version ?? node.cid
+        }
+
+        func receipt(version: String) -> NodeRecord.Transfer {
+            NodeRecord.Transfer(operation: operation, source: source, sourceRevision: revision, writtenVersion: version)
+        }
     }
 
     /// Deletes nodes that moved to another space: recorded as `kind` (`.shared` keeps them out of
