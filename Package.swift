@@ -34,6 +34,14 @@ var targets: [Target] = [
     // ATDrive.app with ATDriveFileProvider.appex inside it, and signs them.
     // Swift 5 mode: Apple's FileProvider APIs aren't fully annotated for strict concurrency yet.
     let appleSettings: [SwiftSetting] = [.swiftLanguageMode(.v5)]
+    if Context.environment["ATDRIVE_TEST_SUITE"] != "live" {
+        targets.append(
+            .testTarget(
+                name: "ATDriveFileProviderTests",
+                dependencies: ["ATDriveFileProvider", "ATDriveCore"],
+                swiftSettings: appleSettings
+            ))
+    }
     products += [
         .executable(name: "ATDriveApp", targets: ["ATDriveApp"]),
         // The extension's code, as a library: scripts/build-app.sh links the .appex executable

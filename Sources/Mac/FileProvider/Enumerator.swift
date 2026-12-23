@@ -25,14 +25,13 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         Task {
             do {
-                let tree = try await index.refresh().tree
-                let held = await index.heldNodes()
-                let items = try listing(in: tree, held: held)
+                let view = try await index.refresh()
+                let items = try listing(in: view)
                 for start in stride(from: 0, to: items.count, by: 200) {
                     observer.didEnumerate(Array(items[start..<min(start + 200, items.count)]))
                 }
                 observer.finishEnumerating(upTo: nil)
-                if case .workingSet = scope { await index.markSeen(tree) }
+                if case .workingSet = scope { await index.markSeen(view) }
             } catch {
                 observer.finishEnumeratingWithError(FileProviderErrors.map(error))
             }
@@ -52,13 +51,14 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
     private func reportChanges(to observer: NSFileProviderChangeObserver, since anchor: NSFileProviderSyncAnchor)
         async throws
     {
-        let (revision, tree) = try await index.refresh()
+        let view = try await index.refresh()
+        let (revision, tree) = (view.revision, view.tree)
         var isWorkingSet = false
         // Things a delete here left on the drive (see deleteItem): reported so they come back.
         var resend: Set<String> = []
         if case .workingSet = scope {
             isWorkingSet = true
-            resend = await index.takeResend()
+            resend = await index.takeResend(in: view)
         }
         var updated: [Node] = []
         var deleted: [String] = []
@@ -67,7 +67,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
             // would delete everything here), nor re-listed as empty (the same).
             if revision == DriveIndex.emptyRevision { throw NSFileProviderError(.serverUnreachable) }
             // Too old to diff against (e.g. the extension restarted): the system re-lists instead.
-            guard let old = await index.tree(at: anchor.revision) else {
+            guard let old = await index.tree(at: anchor.revision, for: view) else {
                 throw NSFileProviderError(.syncAnchorExpired)
             }
             let changes = tree.changes(since: old)
@@ -85,17 +85,17 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
         let resent = resend.subtracting(alreadyUpdated)
         updated += resent.compactMap { tree.nodes[$0] }
             .sorted { tree.path(of: $0).components.count < tree.path(of: $1).components.count }
-        var items = updated.map { Item($0, in: tree) }
+        var items = updated.map { view.item($0) }
         // Kept because it can't be read now, as it was last seen: after the folders it's in.
         for id in resent.sorted() where tree.nodes[id] == nil && tree.unreadable[id] != nil {
-            if let held = await index.heldNode(id) { items.append(Item(node: held, parentID: held.record.parent)) }
+            if let held = view.held[id] { items.append(view.item(held, parentID: held.record.parent)) }
         }
         if !items.isEmpty { observer.didUpdate(items) }
         if !deleted.isEmpty {
             observer.didDeleteItems(withIdentifiers: deleted.map { NSFileProviderItemIdentifier($0) })
         }
         observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(revision: revision), moreComing: false)
-        if isWorkingSet { await index.markSeen(tree) }
+        if isWorkingSet { await index.markSeen(view) }
     }
 
     func currentSyncAnchor(completionHandler: @escaping @Sendable (NSFileProviderSyncAnchor?) -> Void) {
@@ -105,13 +105,14 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
-    /// `held`: what can't be read now, as this Mac last saw it (`DriveIndex.heldNodes`). Listed
+    /// `held`: what can't be read now, as this Mac last saw it (`DriveIndex.View.held`). Listed
     /// where it was: an item left out of a listing is one the system deletes here.
-    private func listing(in tree: DriveTree, held: [Node]) throws -> [Item] {
-        let held = held.filter { tree.unreadable[$0.id] != nil }
+    private func listing(in view: DriveIndex.View) throws -> [Item] {
+        let tree = view.tree
+        let held = view.held.values.filter { tree.unreadable[$0.id] != nil }
         let heldIDs = Set(held.map(\.id))
         func heldItems(in folder: String?) -> [Item] {
-            held.filter { $0.record.parent == folder }.map { Item(node: $0, parentID: folder) }
+            held.filter { $0.record.parent == folder }.map { view.item($0, parentID: folder) }
         }
         switch scope {
         case .workingSet:
@@ -119,9 +120,9 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
             // can't be placed.
             return tree.nodes.values.filter {
                 tree.unreadableContainer(of: $0.id).map(heldIDs.contains) ?? true
-            }.map { Item($0, in: tree) } + held.map { Item(node: $0, parentID: $0.record.parent) }
+            }.map { view.item($0) } + held.map { view.item($0, parentID: $0.record.parent) }
         case .container(nil):
-            return tree.children(of: nil).map { Item($0, in: tree) } + heldItems(in: nil)
+            return tree.children(of: nil).map { view.item($0) } + heldItems(in: nil)
         case .container(let id?):
             guard let node = tree.nodes[id] else {
                 // A folder this Mac could read before but can't now: it's still there, and so is
@@ -129,12 +130,12 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
                 if let unreadable = tree.unreadable[id] {
                     // A shared folder that can't be read: not empty, just unreachable for now.
                     if unreadable.reason == .unavailable { throw NSFileProviderError(.serverUnreachable) }
-                    return tree.children(of: id).map { Item($0, in: tree) } + heldItems(in: id)
+                    return tree.children(of: id).map { view.item($0) } + heldItems(in: id)
                 }
                 throw NSFileProviderError(.noSuchItem)
             }
             return node.isFolder
-                ? tree.children(of: id).map { Item($0, in: tree) } + heldItems(in: id) : [Item(node, in: tree)]
+                ? tree.children(of: id).map { view.item($0) } + heldItems(in: id) : [view.item(node)]
         }
     }
 
