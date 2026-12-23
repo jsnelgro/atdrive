@@ -18,7 +18,9 @@ struct LiveChangeFeedTests {
         let folder = try await drive.createFolder(named: "atdrive-live-feed-\(TID.next())", in: nil)
         var created = [folder]
         do {
-            let file = try temporaryDirectory().appendingPathComponent("x.txt")
+            let directory = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let file = directory.appendingPathComponent("x.txt")
             try Data("change feed".utf8).write(to: file)
             let uploaded = try await drive.upload(file, as: "x.txt", in: folder.id)
             created.insert(uploaded, at: 0)
