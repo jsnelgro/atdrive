@@ -30,7 +30,7 @@ struct Login: AsyncParsableCommand {
         // The spaces view, when it's on, needs access to every space (`OAuthLogin.spacesScope`).
         let spaces = (try? ConfigFile.standard().load().spacesEnabled) ?? false
         let session = try await OAuthLogin.signIn(
-            identifier: handle, spaces: spaces,
+            identifier: handle, spaces: spaces, savingTo: SessionStore(),
             open: { url in
                 if local {
                     write(
@@ -52,7 +52,6 @@ struct Login: AsyncParsableCommand {
             },
             // Also accepted on a desktop, in case the browser turns out to be elsewhere.
             pastedRedirect: interactive ? readPastedAddress : nil)
-        try SessionStore().save(session)
         print("Logged in as @\(session.handle) (\(session.did)) on \(session.service.host ?? "\(session.service)")")
         try await KeySetup.run()
         // So others can share encrypted files with this account, and say so (best effort: they're

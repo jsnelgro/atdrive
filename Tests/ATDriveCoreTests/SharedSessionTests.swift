@@ -7,6 +7,15 @@ import Testing
     import FoundationNetworking
 #endif
 
+extension SessionStore {
+    /// Simulate a preexisting session or a different process replacing it.
+    func seedForTest(_ session: Session) throws {
+        try storage.withSessionLock {
+            try storage.write(JSONEncoder().encode(session), as: "session")
+        }
+    }
+}
+
 /// One session used by several processes (the Mac app, its Finder extension, the `atdrive`
 /// inside the app): a refresh token works only once, so they mustn't each refresh with it.
 @Suite struct SharedSessionTests {
@@ -21,7 +30,7 @@ import Testing
 
     init() throws {
         store = SessionStore(directory: try temporaryDirectory().appendingPathComponent("state"))
-        try store.save(session)
+        try store.seedForTest(session)
     }
 
     static let expired = (401, #"{"error":"invalid_token","message":"Token has expired"}"#, [String: String]())
@@ -65,7 +74,7 @@ import Testing
         older.accessJwt = "other-access"
         older.refreshJwt = "other-refresh"
         older.oauth.expiresAt = Date().addingTimeInterval(-10)
-        try store.save(older)
+        try store.seedForTest(older)
 
         let transport = ScriptedTransport([
             Self.expired,
@@ -89,7 +98,7 @@ import Testing
         var other = session
         other.did = "did:plc:someone-else"
         other.refreshJwt = "their-refresh"
-        try store.save(other)
+        try store.seedForTest(other)
         let transport = ScriptedTransport([Self.expired, Self.expired])
         let manager = SessionManager(session, store: store, transport: transport)
         await #expect(throws: ATDriveError.sessionEnded) {
@@ -121,7 +130,7 @@ import Testing
         let replacement = signInAgain ? next : nil
         let transport = DuringRefresh { [store] in
             _ = try store.takeForLogout()
-            if let replacement { try store.save(replacement) }
+            if let replacement { try store.seedForTest(replacement) }
         }
         let manager = SessionManager(session, store: store, transport: transport)
         await #expect(throws: ATDriveError.sessionEnded) {
@@ -135,7 +144,7 @@ import Testing
         var next = session
         next.accessJwt = "already-rotated"
         next.refreshJwt = "another-token"
-        let transport = DuringRefresh { [store, next] in try store.save(next) }
+        let transport = DuringRefresh { [store, next] in try store.seedForTest(next) }
         let manager = SessionManager(session, store: store, transport: transport)
         await #expect(throws: ATDriveError.sessionEnded) {
             try await manager.refresh(expiredAccessToken: session.accessJwt)
@@ -147,12 +156,53 @@ import Testing
     @Test func aFreshLoginForTheSameAccountIsNotARefresh() async throws {
         var next = session
         next.oauth.dpopKey = DPoPKey().rawRepresentation
-        try store.save(next)
+        try store.seedForTest(next)
         let manager = SessionManager(session, store: store, transport: DuringRefresh { Issue.record("stale refresh") })
         await #expect(throws: ATDriveError.sessionEnded) {
             try await manager.refresh(expiredAccessToken: session.accessJwt)
         }
         #expect(try store.load() == next)
+    }
+
+    @Test(arguments: [true, false])
+    func mismatchedRefreshCannotReplaceTheLogin(shared: Bool) async throws {
+        let reply = #"{"access_token":"another","token_type":"DPoP","refresh_token":"new","sub":"did:plc:other"}"#
+        let transport = ScriptedTransport([(200, reply, [:])])
+        let manager =
+            shared
+            ? SessionManager(session, store: store, transport: transport)
+            : SessionManager(session, transport: transport)
+        await #expect(throws: ATDriveError.sessionEnded) {
+            try await manager.refresh(expiredAccessToken: session.accessJwt)
+        }
+        #expect(await manager.session == session)
+        #expect(try store.load() == session)
+    }
+
+    @Test(arguments: [
+        #"{"access_token":"a","token_type":"Bearer","sub":"did:plc:test"}"#,
+        #"{"access_token":"","token_type":"DPoP","sub":"did:plc:test"}"#,
+        #"{"access_token":"a","refresh_token":"","token_type":"DPoP","sub":"did:plc:test"}"#,
+    ])
+    func aMalformedRefreshCannotReplaceTokens(reply: String) async throws {
+        let transport = ScriptedTransport([(200, reply, [:])])
+        let manager = SessionManager(session, store: store, transport: transport)
+        await #expect(throws: ATDriveError.sessionEnded) {
+            try await manager.refresh(expiredAccessToken: session.accessJwt)
+        }
+        #expect(try store.load() == session)
+        #expect(await manager.session == session)
+    }
+
+    @Test func missingRotationKeepsTheRefreshToken() async throws {
+        let reply = #"{"access_token":"updated","token_type":"DPoP","sub":"did:plc:test"}"#
+        let transport = ScriptedTransport([(200, reply, [:])])
+        let manager = SessionManager(session, store: store, transport: transport)
+        try await manager.refresh(expiredAccessToken: session.accessJwt)
+        var expected = session
+        expected.accessJwt = "updated"
+        #expect(await manager.session == expected)
+        #expect(try store.load() == expected)
     }
 
     @Test func lockFailureNeverRunsTheBody() async throws {

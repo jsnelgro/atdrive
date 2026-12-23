@@ -31,8 +31,8 @@ public struct SessionStore: Sendable {
         return try? JSONDecoder().decode(Session.self, from: data)
     }
 
-    public func save(_ session: Session) throws {
-        try storage.withSessionLock { try storage.write(encode(session), as: "session") }
+    func save(_ login: NewLogin) throws {
+        try storage.withSessionLock { try storage.write(encode(login.session), as: "session") }
     }
 
     public func delete() throws {
@@ -50,10 +50,6 @@ public struct SessionStore: Sendable {
 
     /// OAuth generates a fresh DPoP key for each login, including the same account
     /// signing in again. Refreshing rotates tokens but keeps that key.
-    func sessionForRefresh(_ session: Session) throws -> Session {
-        try storage.withSessionLock { try currentLogin(for: session) }
-    }
-
     private func currentLogin(for session: Session) throws -> Session {
         guard let data = try storage.read("session") else { throw ATDriveError.sessionEnded }
         let saved = try JSONDecoder().decode(Session.self, from: data)
@@ -64,12 +60,24 @@ public struct SessionStore: Sendable {
         return saved
     }
 
-    /// Recheck the entire saved session after the network request, under the same
-    /// lock as login and logout. A replacement login always wins.
-    func saveRefresh(_ updated: Session, replacing previous: Session) throws {
-        try storage.withSessionLock {
-            guard try currentLogin(for: previous) == previous else { throw ATDriveError.sessionEnded }
-            try storage.write(encode(updated), as: "session")
+    /// The caller can supply only a token response. The store chooses the login
+    /// it belongs to and checks ownership again before publishing it.
+    func refresh(_ session: Session, request: @Sendable (Session) async throws -> TokenResponse) async throws -> Session
+    {
+        try await storage.withLock {
+            let latest = try storage.withSessionLock { try currentLogin(for: session) }
+            if latest.accessJwt != session.accessJwt,
+                latest.oauth.expiresAt.map({ $0.timeIntervalSinceNow > 60 }) ?? true
+            {
+                return latest
+            }
+            let tokens = try await request(latest)
+            let updated = try latest.refreshed(with: tokens)
+            return try storage.withSessionLock {
+                guard try currentLogin(for: latest) == latest else { throw ATDriveError.sessionEnded }
+                try storage.write(encode(updated), as: "session")
+                return updated
+            }
         }
     }
 
