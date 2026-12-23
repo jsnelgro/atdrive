@@ -205,6 +205,47 @@ import Testing
 
     // MARK: Downloading only what's missing
 
+    @Test func overlappingDownloadsCleanUpOnlyTheirOwnPartial() async throws {
+        let bytes = Data("the successful download".utf8)
+        let good = try await laptop.upload(file(bytes), as: "good", in: nil)
+        let bad = try await laptop.upload(file(Data("other download".utf8)), as: "bad", in: nil)
+        let original = Data("keep until complete".utf8)
+        let destination = try file(original, "out")
+        let sentinel = try file(original, ".out.atdrive-partial")
+        let before = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+
+        // The first download has opened its partial, then the second starts,
+        // fails its integrity check and cleans up, all before the first resumes.
+        pds.meanwhile(before: "com.atproto.space.getBlob") { [laptop, pds] () async throws -> Void in
+            pds.corruptDownloads = true
+            defer { pds.corruptDownloads = false }
+            await #expect(throws: ATDriveError.self) { try await laptop.download(bad, to: destination) }
+            #expect(try Data(contentsOf: destination) == original)
+            #expect(try Data(contentsOf: sentinel) == original)
+        }
+        try await laptop.download(good, to: destination)
+        #expect(pds.downloads == 2)
+        #expect(try Data(contentsOf: destination) == bytes)
+        #expect(try Data(contentsOf: sentinel) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == before)
+    }
+
+    @Test func nearLimitDestinationUsesAShortIgnoredPartial() async throws {
+        let bytes = Data("complete".utf8)
+        let node = try await laptop.upload(file(bytes, "source"), as: "file", in: nil)
+        let name = String(repeating: "x", count: 250)
+        let destination = directory.appendingPathComponent(name)
+        pds.meanwhile(before: "com.atproto.space.getBlob") { [directory] in
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            let partial = try #require(names.first { $0.hasSuffix(SyncIgnore.partialSuffix) })
+            #expect(partial.utf8.count < 64)
+            #expect(SyncIgnore.isIgnored(partial, atTop: false))
+        }
+        try await laptop.download(node, to: destination)
+        #expect(try Data(contentsOf: destination) == bytes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == ["source", name])
+    }
+
     @Test func aDownloadFetchesOnlyWhatTheLocalCopyLacks() async throws {
         let phone = device("phone")
         let data = Self.noise(400_000, seed: 7)

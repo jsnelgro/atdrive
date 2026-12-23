@@ -316,14 +316,14 @@ public final class Drive: Sendable {
     public func download(_ node: Node, to destination: URL, previous: URL? = nil, progress: Progress? = nil)
         async throws
     {
+        // A short name even for a destination already at NAME_MAX. Keep the
+        // descriptor we exclusively created so overlapping downloads never
+        // truncate or remove one another's work.
         let partial = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).atdrive-partial")
-        guard FileManager.default.createFile(atPath: partial.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path])
-        }
+            .appendingPathComponent(".\(UUID().uuidString)\(SyncIgnore.partialSuffix)")
+        let handle = try createPartial(at: partial)
         var finished = false
         defer { if !finished { try? FileManager.default.removeItem(at: partial) } }
-        let handle = try FileHandle(forWritingTo: partial)
         do {
             try await read(node, previous: previous, progress: progress) { try handle.write(contentsOf: $0) }
             try handle.close()
@@ -796,4 +796,13 @@ public struct DriveChanges: Sendable {
     }
 
     public var revision: String? { commit?.rev }
+}
+
+private func createPartial(at partial: URL) throws -> FileHandle {
+    let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else {
+        let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path, NSUnderlyingErrorKey: cause])
+    }
+    return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 }
