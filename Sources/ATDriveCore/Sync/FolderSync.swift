@@ -414,7 +414,7 @@ final class SyncRun {
                 let key = PlanID(id)
                 items[key] = Item(entry: entry, path: childPath, progress: initialProgress(id, entry))
                 order.append(key)
-                queue.append((id, childPath))
+                if entry.isFolder { queue.append((id, childPath)) }
             }
         }
         for (copy, original) in plan.splitFrom where plan.movedOut[copy] == nil {
