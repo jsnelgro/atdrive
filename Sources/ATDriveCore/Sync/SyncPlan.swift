@@ -505,8 +505,10 @@ struct SyncPlan {
         }
 
         var queue: [String?] = [nil]
-        while !queue.isEmpty {
-            let folder = queue.removeFirst()
+        var next = 0
+        while next < queue.count {
+            let folder = queue[next]
+            next += 1
             let groups = Dictionary(grouping: children[folder] ?? [], by: { merged[$0]!.name })
             for (name, group) in groups.sorted(by: { $0.key < $1.key }) where group.count > 1 {
                 // Something held, or someone else's share, can't be renamed: the others make way.
