@@ -255,6 +255,63 @@ describe('searching names', () => {
 })
 
 describe('the chunk cache', () => {
+  function checkTotals() {
+    const [sum] = sql.all(`SELECT COALESCE(SUM(size), 0) AS cached,
+      COALESCE(SUM(CASE WHEN cid IN (SELECT cid FROM kept) THEN size ELSE 0 END), 0) AS kept FROM chunks`)
+    expect(ops.totals(sql)).toEqual(sum)
+  }
+
+  it('backfills an existing v1 index and tracks replacements, pin changes, repairs and wipe', () => {
+    sql = memory()
+    sql.run('CREATE TABLE chunks (cid TEXT PRIMARY KEY, size INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID')
+    sql.run('CREATE TABLE kept (cid TEXT PRIMARY KEY) WITHOUT ROWID')
+    sql.run("INSERT INTO chunks VALUES ('a', 4, 1), ('b', 8, 2)")
+    sql.run("INSERT INTO kept VALUES ('b'), ('c')")
+    sql.run('PRAGMA user_version = 1')
+    ops.migrate(sql)
+    checkTotals()
+    ops.chunkAdded(sql, 'b', 13, 3)
+    ops.chunkAdded(sql, 'a', 1, 4)
+    ops.chunkAdded(sql, 'c', 2, 5)
+    checkTotals()
+    ops.keep(sql, ['a', 'a', 'missing'])
+    checkTotals()
+    ops.chunksUsed(sql, [{ cid: 'b', size: 13 }], 7)
+    ops.chunkRemoved(sql, 'a')
+    ops.chunkRemoved(sql, 'a')
+    checkTotals()
+    ops.chunkAdded(sql, 'a', 7)
+    expect(ops.evict(sql, { total: 10, recent: 10 })).toEqual(['c', 'b'])
+    checkTotals()
+    ops.wipe(sql)
+    checkTotals()
+    expect(ops.totals(sql)).toEqual({ cached: 0, kept: 0 })
+  })
+
+  it('reads just one candidate for a small eviction and pages across timestamp ties', () => {
+    const ids = Array.from({ length: 300 }, (_, i) => 'c' + String(i).padStart(3, '0'))
+    for (const cid of [...ids].reverse()) ops.chunkAdded(sql, cid, 2, 1)
+    const pinned = ids.filter((_, i) => i % 5 === 0)
+    const available = ids.filter((id) => !pinned.includes(id))
+    ops.keep(sql, pinned)
+    const pages: number[] = []
+    const measured = { ...sql, all<T>(query: string, bind?: unknown[]) {
+      const rows = sql.all<T>(query, bind)
+      if (query.includes('ORDER BY used')) pages.push(rows.length)
+      return rows
+    } }
+    const limits = { total: 600, recent: 480 }
+    expect(ops.evict(measured, limits, 1)).toEqual(available.slice(0, 1))
+    expect(pages).toEqual([1])
+    expect(ops.evict(measured, limits, 259)).toEqual(available.slice(1, 131))
+    expect(Math.max(...pages)).toBeLessThanOrEqual(64)
+    checkTotals()
+    expect(ops.evict(measured, { total: 0, recent: 0 })).toEqual(available.slice(131))
+    expect(ops.allChunks(sql).sort()).toEqual(pinned)
+    checkTotals()
+  })
+
+
   it('says what it has, and how much is kept', async () => {
     ops.chunkAdded(sql, 'c1', 3 * MiB)
     ops.chunkAdded(sql, 'c2', 2 * MiB)
@@ -295,7 +352,9 @@ describe('the chunk cache', () => {
     await execute(sql, 'chunksUsed', { used }, session)
     ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 20)
     expect(sql.all('SELECT cid, size, used FROM chunks')).toEqual([{ cid: 'lost', size: 7, used: 20 }])
+    checkTotals()
     ops.chunkRemoved(sql, 'lost')
+    checkTotals()
     expect(ops.allChunks(sql)).toEqual([])
   })
 

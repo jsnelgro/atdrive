@@ -24,7 +24,7 @@ export interface Sql {
 }
 
 /** `PRAGMA user_version`: bump it with a migration below. */
-export const VERSION = 1
+export const VERSION = 2
 
 export function migrate(sql: Sql): void {
   const [{ user_version: version } = { user_version: 0 }] = sql.all<{ user_version: number }>('PRAGMA user_version')
@@ -45,7 +45,6 @@ export function migrate(sql: Sql): void {
     sql.run(`CREATE TABLE IF NOT EXISTS pins (id TEXT PRIMARY KEY) WITHOUT ROWID`)
     // The chunk cache: every chunk file, its size and when it was last used.
     sql.run(`CREATE TABLE IF NOT EXISTS chunks (cid TEXT PRIMARY KEY, size INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID`)
-    sql.run(`CREATE INDEX IF NOT EXISTS chunks_used ON chunks (used)`)
     // The chunks of what's kept offline, never evicted.
     sql.run(`CREATE TABLE IF NOT EXISTS kept (cid TEXT PRIMARY KEY) WITHOUT ROWID`)
     sql.run(`CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`)
@@ -54,6 +53,32 @@ export function migrate(sql: Sql): void {
     sql.run(`CREATE TABLE IF NOT EXISTS outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, space TEXT NOT NULL,
       repo TEXT NOT NULL, writes TEXT NOT NULL, blobs TEXT, attempts INTEGER NOT NULL DEFAULT 0, error TEXT)`)
+    // v2: backfill once. The partial index skips even a long run of the
+    // oldest chunks kept offline. A pin may predate the chunk it protects.
+    sql.run(`ALTER TABLE chunks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`)
+    sql.run(`UPDATE chunks SET pinned = 1 WHERE cid IN (SELECT cid FROM kept)`)
+    sql.run(`DROP INDEX IF EXISTS chunks_used`)
+    sql.run(`CREATE INDEX recent_chunks ON chunks (used, cid) WHERE pinned = 0`)
+    sql.run(`CREATE TABLE chunk_totals (cached INTEGER NOT NULL, kept INTEGER NOT NULL)`)
+    sql.run(`INSERT INTO chunk_totals SELECT COALESCE(SUM(size), 0), COALESCE(SUM(size * pinned), 0) FROM chunks`)
+    // Keep accounting in the same transaction as the index, including repairs,
+    // eviction and wipe. A hit that only updates "used" skips these triggers.
+    sql.run(`CREATE TRIGGER chunks_insert AFTER INSERT ON chunks BEGIN
+      UPDATE chunk_totals SET cached = cached + NEW.size, kept = kept + NEW.size * NEW.pinned;
+    END`)
+    sql.run(`CREATE TRIGGER chunks_change AFTER UPDATE OF size, pinned ON chunks BEGIN
+      UPDATE chunk_totals SET cached = cached + NEW.size - OLD.size,
+        kept = kept + NEW.size * NEW.pinned - OLD.size * OLD.pinned;
+    END`)
+    sql.run(`CREATE TRIGGER chunks_remove AFTER DELETE ON chunks BEGIN
+      UPDATE chunk_totals SET cached = cached - OLD.size, kept = kept - OLD.size * OLD.pinned;
+    END`)
+    sql.run(`CREATE TRIGGER kept_insert AFTER INSERT ON kept BEGIN
+      UPDATE chunks SET pinned = 1 WHERE cid = NEW.cid;
+    END`)
+    sql.run(`CREATE TRIGGER kept_remove AFTER DELETE ON kept BEGIN
+      UPDATE chunks SET pinned = 0 WHERE cid = OLD.cid;
+    END`)
     sql.run(`PRAGMA user_version = ${VERSION}`)
   })
 }
@@ -247,7 +272,9 @@ export function search(sql: Sql, query: string, limit: number): string[] {
 export type Limits = { total: number; recent: number }
 
 export function chunkAdded(sql: Sql, cid: string, size: number, now = Date.now()): void {
-  sql.run(`INSERT OR REPLACE INTO chunks (cid, size, used) VALUES (?, ?, ?)`, [cid, size, now])
+  // REPLACE can suppress the delete trigger. Resize the existing row instead.
+  sql.run(`INSERT INTO chunks (cid, size, used, pinned) VALUES (?, ?, ?, ? IN (SELECT cid FROM kept))
+    ON CONFLICT(cid) DO UPDATE SET size = excluded.size, used = excluded.used`, [cid, size, now, cid])
 }
 
 /** A delayed hit only updates existing entries. Return missing ones for an OPFS check. */
@@ -277,16 +304,15 @@ export function allChunks(sql: Sql): string[] {
 }
 
 export function totals(sql: Sql): { cached: number; kept: number } {
-  const [row] = sql.all<{ cached: number | null; kept: number | null }>(
-    `SELECT SUM(size) AS cached, SUM(CASE WHEN cid IN (SELECT cid FROM kept) THEN size ELSE 0 END) AS kept FROM chunks`,
-  )
-  return { cached: row?.cached ?? 0, kept: row?.kept ?? 0 }
+  return sql.all<{ cached: number; kept: number }>(`SELECT cached, kept FROM chunk_totals`)[0]!
 }
 
 export function keep(sql: Sql, cids: readonly string[]): void {
   sql.transaction(() => {
-    sql.run(`DELETE FROM kept`)
-    sql.run(`INSERT OR IGNORE INTO kept (cid) SELECT value FROM json_each(?)`, [JSON.stringify(cids)])
+    // Fire pin triggers only for changes, even if the same list is sent after every sync.
+    const wanted = JSON.stringify(cids)
+    sql.run(`DELETE FROM kept WHERE cid NOT IN (SELECT value FROM json_each(?))`, [wanted])
+    sql.run(`INSERT OR IGNORE INTO kept (cid) SELECT value FROM json_each(?)`, [wanted])
   })
 }
 
@@ -304,16 +330,23 @@ export function evict(sql: Sql, limits: Limits, room = 0): string[] {
   const evicted: string[] = []
   if (!needed()) return evicted
   sql.transaction(() => {
-    const candidates = sql.all<{ cid: string; size: number }>(
-      `SELECT cid, size FROM chunks WHERE cid NOT IN (SELECT cid FROM kept) ORDER BY used ASC, cid ASC`,
-    )
-    for (const c of candidates) {
-      if (!needed()) break
-      sql.run(`DELETE FROM chunks WHERE cid = ?`, [c.cid])
-      evicted.push(c.cid)
-      total -= c.size
-      recent -= c.size
-      freed += c.size
+    // Every full page is deleted before the next lookup. Its successor
+    // starts at the head of the same index, without an offset or a cursor.
+    let pageSize = 1
+    while (needed()) {
+      const page = sql.all<{ cid: string; size: number }>(
+        `SELECT cid, size FROM chunks WHERE pinned = 0 ORDER BY used, cid LIMIT ?`, [pageSize],
+      )
+      for (const c of page) {
+        if (!needed()) break
+        chunkRemoved(sql, c.cid)
+        evicted.push(c.cid)
+        total -= c.size
+        recent -= c.size
+        freed += c.size
+      }
+      if (page.length < pageSize) break
+      pageSize = 64
     }
   })
   return evicted
