@@ -212,7 +212,7 @@ type alias Viewer =
     , selected : Maybe String
     , notFound : Maybe String
     , files : Dict String FileState
-    , requests : Dict Int String
+    , nextFile : Int
     , texts : Dict String (Result String String)
     , criteria : Criteria
     , written : Criteria
@@ -302,8 +302,8 @@ type alias Scroll =
     }
 
 
-newViewer : Source -> String -> ShareView -> Viewer
-newViewer source link share =
+newViewer : Int -> Source -> String -> ShareView -> Viewer
+newViewer first source link share =
     { source = source
     , link = link
     , share = share
@@ -311,7 +311,7 @@ newViewer source link share =
     , selected = Nothing
     , notFound = Nothing
     , files = Dict.empty
-    , requests = Dict.empty
+    , nextFile = first
     , texts = Dict.empty
     , criteria = Search.none
     , written = Search.none
@@ -331,7 +331,7 @@ newViewer source link share =
 
 
 type FileState
-    = Preparing
+    = Preparing Int
     | Ready { url : String, downloadUrl : String }
     | Unavailable String
 
@@ -351,7 +351,7 @@ type Msg
     | GotZone Time.Zone
     | SortBy Sort.Key
     | RenderMarkdown Bool
-    | GotText String (Result Http.Error String)
+    | GotText String String (Result Http.Error String)
     | SearchTyped String
     | TypingPaused Int
     | MovePaused Int
@@ -389,7 +389,7 @@ main : Program Flags Model Msg
 main =
     Browser.application
         { init = init
-        , update = update
+        , update = updateWithFiles
         , view = view
         , subscriptions = subscriptions
         , onUrlRequest = UrlRequested
@@ -786,6 +786,54 @@ syncNow model =
 -- UPDATE
 
 
+{-| Keep URLs only while a preview or menu uses them. Also drop obsolete
+preparations, so a late reply cannot replace a newer version of the same file.
+-}
+updateWithFiles : Msg -> Model -> ( Model, Cmd Msg )
+updateWithFiles msg before =
+    let
+        ( after, cmd ) =
+            update msg before
+
+        urls screen =
+            case screen of
+                Viewing v ->
+                    Dict.values v.files |> List.filterMap readyUrl
+
+                _ ->
+                    []
+
+        kept =
+            case after.page of
+                Viewing v ->
+                    let
+                        visible id _ =
+                            Just id == v.selected || Just id == Maybe.map .node v.menu
+                    in
+                    { after
+                        | nextRequest = max after.nextRequest v.nextFile
+                        , page = Viewing { v | files = Dict.filter visible v.files, texts = Dict.filter visible v.texts }
+                    }
+
+                _ ->
+                    after
+
+        retired =
+            urls before.page |> List.filter (\url -> not (List.member url (urls kept.page)))
+    in
+    ( kept, Cmd.batch (cmd :: List.map (send << ReleaseFile) retired) )
+
+
+readyUrl : FileState -> Maybe String
+readyUrl state =
+    case state of
+        Ready file ->
+            Just file.url
+
+        _ ->
+            Nothing
+
+
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
@@ -1027,18 +1075,6 @@ update msg model =
             mapViewer
                 (\v ->
                     let
-                        ( prepared, cmd ) =
-                            case Tree.get id v.share.tree of
-                                Just node ->
-                                    if node.kind == File then
-                                        prepare id v
-
-                                    else
-                                        ( v, Cmd.none )
-
-                                Nothing ->
-                                    ( v, Cmd.none )
-
                         screen viewport =
                             ( viewport.viewport.width, viewport.viewport.height )
 
@@ -1082,7 +1118,7 @@ update msg model =
                                                     }
                                             )
                     in
-                    ( prepared, Cmd.batch [ cmd, place ] )
+                    ( v, place )
                 )
                 model
 
@@ -1090,6 +1126,18 @@ update msg model =
             mapViewer
                 (\v ->
                     let
+                        ( prepared, cmd ) =
+                            case Tree.get id v.share.tree of
+                                Just node ->
+                                    if node.kind == File then
+                                        prepare id v
+
+                                    else
+                                        ( v, Cmd.none )
+
+                                Nothing ->
+                                    ( v, Cmd.none )
+
                         entries =
                             Tree.get id v.share.tree |> Maybe.map (menuEntries model v) |> Maybe.withDefault []
 
@@ -1117,7 +1165,7 @@ update msg model =
                             else
                                 below
                     in
-                    ( { v
+                    ( { prepared
                         | menu =
                             Just
                                 { node = id
@@ -1127,7 +1175,7 @@ update msg model =
                                 , opener = opener
                                 }
                       }
-                    , focusMenuItem 0
+                    , Cmd.batch [ cmd, focusMenuItem 0 ]
                     )
                 )
                 model
@@ -1271,17 +1319,21 @@ update msg model =
         ClearUploads ->
             ( { model | uploads = List.filter isUploading model.uploads }, send Protocol.ClearUploads )
 
-        GotText file result ->
+        GotText file url result ->
             mapViewer
                 (\v ->
-                    ( { v
-                        | texts =
-                            Dict.insert file
-                                (Result.mapError (\_ -> "it couldn't be read") result)
-                                v.texts
-                      }
-                    , Cmd.none
-                    )
+                    if (Dict.get file v.files |> Maybe.andThen readyUrl) /= Just url then
+                        ( v, Cmd.none )
+
+                    else
+                        ( { v
+                            | texts =
+                                Dict.insert file
+                                    (Result.mapError (\_ -> "it couldn't be read") result)
+                                    v.texts
+                          }
+                        , Cmd.none
+                        )
                 )
                 model
 
@@ -1301,17 +1353,17 @@ prepare id viewer =
         Just (Ready _) ->
             ( viewer, Cmd.none )
 
-        Just Preparing ->
+        Just (Preparing _) ->
             ( viewer, Cmd.none )
 
         _ ->
             let
                 request =
-                    Dict.size viewer.requests + 1
+                    viewer.nextFile
             in
             ( { viewer
-                | files = Dict.insert id Preparing viewer.files
-                , requests = Dict.insert request id viewer.requests
+                | files = Dict.insert id (Preparing request) viewer.files
+                , nextFile = request + 1
               }
             , send (PrepareFile { request = request, file = id, from = viewer.source })
             )
@@ -1406,7 +1458,7 @@ fromTheWorker fromWorkerMessage model =
                 ( model, Cmd.none )
 
             else
-                goTo (newViewer opening.source opening.link share) { model | reading = Nothing }
+                goTo (newViewer model.nextRequest opening.source opening.link share) { model | reading = Nothing }
 
         ( ShareFailed { request, title, detail }, Opening opening ) ->
             if request /= opening.request then
@@ -1506,7 +1558,7 @@ fromTheWorker fromWorkerMessage model =
             -- Your drive couldn't be reached, and now it could.
             case ( model.account, Link.fromUrl model.url ) of
                 ( In _, Nothing ) ->
-                    goTo (newViewer FromHome "" share) model
+                    goTo (newViewer model.nextRequest FromHome "" share) model
 
                 _ ->
                     ( model, Cmd.none )
@@ -1569,51 +1621,62 @@ fromTheWorker fromWorkerMessage model =
             else
                 ( model, Cmd.none )
 
-        ( FileReady { file, url, downloadUrl }, Viewing _ ) ->
-            mapViewer
-                (\v ->
-                    ( { v | files = Dict.insert file (Ready { url = url, downloadUrl = downloadUrl }) v.files }
-                    , Cmd.batch
-                        [ -- Text is fetched to show (the service worker serves it, from this tab's
-                          -- worker): only its start, so only the chunks that holds are fetched.
-                          case Tree.get file v.share.tree of
-                            Just node ->
-                                if Mime.preview (Mime.fromName node.name) == Mime.Text then
-                                    Http.request
-                                        { method = "GET"
-                                        , headers = [ Http.header "Range" ("bytes=0-" ++ String.fromInt (textLimit - 1)) ]
-                                        , url = url
-                                        , body = Http.emptyBody
-                                        , expect = Http.expectString (GotText file)
-                                        , timeout = Nothing
-                                        , tracker = Nothing
-                                        }
+        ( FileReady { file, url, downloadUrl, request }, Viewing viewer ) ->
+            if Dict.get file viewer.files /= Just (Preparing request) then
+                ( model, send (ReleaseFile url) )
 
-                                else
+            else
+                mapViewer
+                    (\v ->
+                        ( { v | files = Dict.insert file (Ready { url = url, downloadUrl = downloadUrl }) v.files }
+                        , Cmd.batch
+                            [ -- Text is fetched to show (the service worker serves it, from this tab's
+                              -- worker): only its start, so only the chunks that holds are fetched.
+                              case Tree.get file v.share.tree of
+                                Just node ->
+                                    if Mime.preview (Mime.fromName node.name) == Mime.Text then
+                                        Http.request
+                                            { method = "GET"
+                                            , headers = [ Http.header "Range" ("bytes=0-" ++ String.fromInt (textLimit - 1)) ]
+                                            , url = url
+                                            , body = Http.emptyBody
+                                            , expect = Http.expectString (GotText file url)
+                                            , timeout = Nothing
+                                            , tracker = Nothing
+                                            }
+
+                                    else
+                                        Cmd.none
+
+                                Nothing ->
                                     Cmd.none
+                            , -- Its menu open meanwhile: "getting it ready…" is now a link, a new
+                              -- element, and the focus went with the old one (to the page, where the
+                              -- menu's keys, Escape and the arrows, don't reach it).
+                              case v.menu of
+                                Just menu ->
+                                    if menu.node == file then
+                                        focusMenuItem menu.focus
 
-                            Nothing ->
-                                Cmd.none
-                        , -- Its menu open meanwhile: "getting it ready…" is now a link, a new
-                          -- element, and the focus went with the old one (to the page, where the
-                          -- menu's keys, Escape and the arrows, don't reach it).
-                          case v.menu of
-                            Just menu ->
-                                if menu.node == file then
-                                    focusMenuItem menu.focus
+                                    else
+                                        Cmd.none
 
-                                else
+                                Nothing ->
                                     Cmd.none
-
-                            Nothing ->
-                                Cmd.none
-                        ]
+                            ]
+                        )
                     )
-                )
-                model
+                    model
 
-        ( FileFailed { file, message }, Viewing _ ) ->
-            mapViewer (\v -> ( { v | files = Dict.insert file (Unavailable message) v.files }, Cmd.none )) model
+        ( FileReady { url }, _ ) ->
+            ( model, send (ReleaseFile url) )
+
+        ( FileFailed { file, message, request }, Viewing viewer ) ->
+            if Dict.get file viewer.files == Just (Preparing request) then
+                mapViewer (\v -> ( { v | files = Dict.insert file (Unavailable message) v.files }, Cmd.none )) model
+
+            else
+                ( model, Cmd.none )
 
         _ ->
             ( model, Cmd.none )

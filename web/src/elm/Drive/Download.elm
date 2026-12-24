@@ -14,8 +14,8 @@ import Service.Files as Files
 
 {-| The plan for a file of a share read in `session` from `repo`; `Err` says why there's none.
 -}
-plan : { session : String, repo : String } -> Node -> Result String Files.RegisterArgs
-plan { session, repo } node =
+plan : Int -> { session : String, repo : String } -> Node -> Result String Files.RegisterArgs
+plan generation { session, repo } node =
     if node.kind /= File then
         Err "Only files can be downloaded."
 
@@ -44,7 +44,8 @@ plan { session, repo } node =
 
         else
             Ok
-                { session = session
+                { generation = generation
+                , session = session
                 , repo = repo
                 , name = node.name
                 , mimeType = Mime.fromName node.name

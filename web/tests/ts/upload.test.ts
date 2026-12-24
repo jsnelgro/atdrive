@@ -7,7 +7,7 @@ import { cidForRawBytes } from '@atproto/lex-data'
 import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { chunkSealing, cryptoHandlers, decryptChunk } from '../../src/ts/services/crypto.ts'
-import { choose, network, reportUploading, store, uploadHandlers } from '../../src/ts/services/upload.ts'
+import { choose, network, reportUploading, store, uploadCounts, uploadHandlers } from '../../src/ts/services/upload.ts'
 import { fromBase64 } from '../../src/ts/util/bytes.ts'
 import { Chunker, gearTable } from '../../src/ts/util/fastcdc.ts'
 
@@ -49,6 +49,25 @@ async function selectFile(size = 3) {
 }
 
 describe('the lifetime of a chosen file', () => {
+  it.each(['success', 'failure', 'cancel', 'sign out'])('releases queued and running handles after %s', async (action) => {
+    const running = await selectFile()
+    const queued = await selectFile()
+    expect(uploadCounts()).toEqual({ files: 2, batches: 2 })
+    if (action === 'failure') network.uploadBlob = async () => { throw new Error('offline') }
+    if (action === 'cancel') await uploadHandlers['upload:cancel'](running)
+    if (action === 'sign out') {
+      await uploadHandlers['upload:reset']({})
+    } else {
+      const result = await uploadHandlers['upload:store'](running)
+      expect('error' in result).toBe(action !== 'success')
+      for (const args of [running, queued]) {
+        await uploadHandlers['upload:release']({ files: [args.file] })
+        await uploadHandlers['upload:finish'](args)
+      }
+    }
+    expect(uploadCounts()).toEqual({ files: 0, batches: 0 })
+  })
+
   const cancelled = { error: { kind: 'cancelled' } }
   const gone = { error: { kind: 'gone' } }
 

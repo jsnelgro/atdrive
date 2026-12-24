@@ -29,6 +29,7 @@ import Drive.Spaces as Spaces
 import Drive.Sync as Sync
 import Drive.Tree as Tree
 import Drive.Upload as Upload
+import Drive.UploadQueue as Queue exposing (Batch)
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Link
@@ -84,6 +85,7 @@ type alias Model =
     , canUpload : Bool
     , drive : Maybe Drive
     , leader : Bool
+    , generation : Int
     , uploads : Uploads
     }
 
@@ -98,18 +100,6 @@ type alias Uploads =
     , order : List String
     , batches : Dict Int Batch
     , next : Int
-    }
-
-
-{-| Files chosen at once: where they go, the upload service's handle once it's ready (and the
-folders made for them, by path), the files waiting, and how many are being stored.
--}
-type alias Batch =
-    { target : Upload.Target
-    , handle : Maybe String
-    , made : Dict String String
-    , queue : List Upload.PlannedFile
-    , running : Int
     }
 
 
@@ -254,7 +244,7 @@ type Msg
     = FromPage Decode.Value
     | FromServices Decode.Value
     | Opened Int (ConcurrentTask.Response Share.Problem Share)
-    | Prepared { request : Int, file : String } (ConcurrentTask.Response Never ( Maybe Sync.Target, Result String Files.RegisterResult ))
+    | Prepared { generation : Int, request : Int, file : String } (ConcurrentTask.Response Never ( Maybe Sync.Target, Result String Files.RegisterResult ))
     | Account (ConcurrentTask.Response Auth.Error (Maybe Protocol.Account))
     | SignInDone (ConcurrentTask.Response Auth.Error { account : Protocol.Account, returnTo : Maybe String })
     | SignInStarted (ConcurrentTask.Response Auth.Error String)
@@ -273,7 +263,7 @@ type Msg
     | Searched Int Int String (ConcurrentTask.Response Store.Error (List String))
     | Saved String Bool (ConcurrentTask.Response Never ())
     | SpacesRead String (ConcurrentTask.Response Never ( Spaces.Snapshot, Spaces.Sessions ))
-    | PreparedSpaceFile { request : Int, file : String } (ConcurrentTask.Response Never ( List ( String, String ), Result String Files.RegisterResult ))
+    | PreparedSpaceFile { generation : Int, request : Int, file : String } (ConcurrentTask.Response Never ( List ( String, String ), Result String Files.RegisterResult ))
     | UploadReady Int (ConcurrentTask.Response Upload.Problem ( String, Dict String String ))
     | FileUploaded Int String (ConcurrentTask.Response Upload.Problem String)
     | Done (ConcurrentTask.Response Never ())
@@ -293,6 +283,7 @@ main =
                   , canUpload = False
                   , drive = Nothing
                   , leader = False
+                  , generation = 0
                   , uploads = noUploads
                   }
                 , Cmd.none
@@ -431,30 +422,34 @@ update msg model =
             ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
                 |> andThen (announce (Encode.object [ ( "type", Encode.string "signedOut" ) ]))
 
-        Prepared { request, file } response ->
-            case response of
-                ConcurrentTask.Success ( target, result ) ->
-                    let
-                        withTarget =
-                            case target of
-                                Just t ->
-                                    mapDrive (\d -> ( { d | targets = Dict.insert t.space t d.targets }, Cmd.none )) model
+        Prepared { generation, request, file } response ->
+            if generation /= model.generation then
+                ( model, Cmd.none )
 
-                                Nothing ->
-                                    ( model, Cmd.none )
-                    in
-                    case result of
-                        Ok registered ->
-                            withTarget |> andAlso (reply (FileReady { request = request, file = file, url = registered.url, downloadUrl = registered.downloadUrl }))
+            else
+                case response of
+                    ConcurrentTask.Success ( target, result ) ->
+                        let
+                            withTarget =
+                                case target of
+                                    Just t ->
+                                        mapDrive (\d -> ( { d | targets = Dict.insert t.space t d.targets }, Cmd.none )) model
 
-                        Err why ->
-                            withTarget |> andAlso (reply (FileFailed { request = request, file = file, message = why }))
+                                    Nothing ->
+                                        ( model, Cmd.none )
+                        in
+                        case result of
+                            Ok registered ->
+                                withTarget |> andAlso (reply (FileReady { request = request, file = file, url = registered.url, downloadUrl = registered.downloadUrl }))
 
-                ConcurrentTask.Error impossible ->
-                    Basics.never impossible
+                            Err why ->
+                                withTarget |> andAlso (reply (FileFailed { request = request, file = file, message = why }))
 
-                ConcurrentTask.UnexpectedError error ->
-                    ( model, reply (FileFailed { request = request, file = file, message = unexpected error }) )
+                    ConcurrentTask.Error impossible ->
+                        Basics.never impossible
+
+                    ConcurrentTask.UnexpectedError error ->
+                        ( model, reply (FileFailed { request = request, file = file, message = unexpected error }) )
 
         DriveLoaded did (ConcurrentTask.Success loaded) ->
             forDrive did model <|
@@ -650,24 +645,28 @@ update msg model =
         SpacesRead did _ ->
             forDrive did model <| \drive -> ( { model | drive = Just { drive | readingSpaces = False } }, Cmd.none )
 
-        PreparedSpaceFile { request, file } response ->
-            case response of
-                ConcurrentTask.Success ( sessions, result ) ->
-                    mapDrive (\d -> ( { d | spaceSessions = Dict.union (Dict.fromList sessions) d.spaceSessions }, Cmd.none )) model
-                        |> andAlso
-                            (case result of
-                                Ok registered ->
-                                    reply (FileReady { request = request, file = file, url = registered.url, downloadUrl = registered.downloadUrl })
+        PreparedSpaceFile { generation, request, file } response ->
+            if generation /= model.generation then
+                ( model, Cmd.none )
 
-                                Err why ->
-                                    reply (FileFailed { request = request, file = file, message = why })
-                            )
+            else
+                case response of
+                    ConcurrentTask.Success ( sessions, result ) ->
+                        mapDrive (\d -> ( { d | spaceSessions = Dict.union (Dict.fromList sessions) d.spaceSessions }, Cmd.none )) model
+                            |> andAlso
+                                (case result of
+                                    Ok registered ->
+                                        reply (FileReady { request = request, file = file, url = registered.url, downloadUrl = registered.downloadUrl })
 
-                ConcurrentTask.Error impossible ->
-                    Basics.never impossible
+                                    Err why ->
+                                        reply (FileFailed { request = request, file = file, message = why })
+                                )
 
-                ConcurrentTask.UnexpectedError error ->
-                    ( model, reply (FileFailed { request = request, file = file, message = unexpected error }) )
+                    ConcurrentTask.Error impossible ->
+                        Basics.never impossible
+
+                    ConcurrentTask.UnexpectedError error ->
+                        ( model, reply (FileFailed { request = request, file = file, message = unexpected error }) )
 
         UploadReady batch response ->
             uploadReady batch response model
@@ -804,7 +803,7 @@ fromThePage toWorker model =
 
         SignOut ->
             attempt SignOutDone
-                (Service.Upload.reset {} |> ConcurrentTask.andThen (\_ -> Auth.signOut {}))
+                (resetTransfers model |> ConcurrentTask.andThen (\_ -> Auth.signOut {}))
                 (forgetAccount model)
 
         SyncNow { force } ->
@@ -925,13 +924,16 @@ fromThePage toWorker model =
                 Nothing ->
                     ( model, reply (Found { request = request, ids = [], indexed = False }) )
 
+        ReleaseFile url ->
+            attempt Done (Files.release { url = url }) model
+
         PrepareFile { request, file, from } ->
             let
                 prepare target repo node =
                     target
                         |> ConcurrentTask.andThen
                             (\t ->
-                                case Maybe.map (\session -> Download.plan { session = session, repo = repo } node) t of
+                                case Maybe.map (\session -> Download.plan model.generation { session = session, repo = repo } node) t of
                                     Nothing ->
                                         ConcurrentTask.succeed ( Nothing, Err "Its owner's server isn't known here yet: open it once you're online." )
 
@@ -946,7 +948,7 @@ fromThePage toWorker model =
                 Protocol.FromLink ->
                     case model.share |> Maybe.andThen (\share -> Tree.get file share.tree |> Maybe.map (Tuple.pair share)) of
                         Just ( share, node ) ->
-                            attempt (Prepared { request = request, file = file })
+                            attempt (Prepared { generation = model.generation, request = request, file = file })
                                 (prepare (ConcurrentTask.succeed (Just share.session)) share.owner.did node)
                                 model
 
@@ -958,9 +960,10 @@ fromThePage toWorker model =
                         Just ( drive, home ) ->
                             case ( Tree.get file home.tree, Dict.get file home.spaceFiles ) of
                                 ( Just node, Just (Spaces.Record json) ) ->
-                                    attempt (PreparedSpaceFile { request = request, file = file })
+                                    attempt (PreparedSpaceFile { generation = model.generation, request = request, file = file })
                                         (Files.register
-                                            { session = ""
+                                            { generation = model.generation
+                                            , session = ""
                                             , repo = ""
                                             , name = node.name
                                             , mimeType = Mime.fromName node.name
@@ -974,7 +977,7 @@ fromThePage toWorker model =
                                         model
 
                                 ( Just node, Just (Spaces.Blob { space, repo }) ) ->
-                                    attempt (PreparedSpaceFile { request = request, file = file })
+                                    attempt (PreparedSpaceFile { generation = model.generation, request = request, file = file })
                                         (spaceReader drive space repo
                                             |> ConcurrentTask.andThen
                                                 (\reader ->
@@ -983,7 +986,7 @@ fromThePage toWorker model =
                                                             ConcurrentTask.succeed ( [], Err "Its owner's server isn't known here yet: open it once you're online." )
 
                                                         Just ( session, sessions ) ->
-                                                            case Download.plan { session = session, repo = repo } node of
+                                                            case Download.plan model.generation { session = session, repo = repo } node of
                                                                 Ok plan ->
                                                                     Files.register plan |> ConcurrentTask.map (\r -> ( sessions, Ok r ))
 
@@ -998,7 +1001,7 @@ fromThePage toWorker model =
                                         source =
                                             Home.source home file
                                     in
-                                    attempt (Prepared { request = request, file = file })
+                                    attempt (Prepared { generation = model.generation, request = request, file = file })
                                         (targetFor drive source.space
                                             |> ConcurrentTask.andThen
                                                 (\t ->
@@ -1107,7 +1110,7 @@ fromTheServices value model =
                 Ok "signedOut" ->
                     -- In another tab: so here too.
                     ( forgetAccount model, reply SignedOut )
-                        |> andThen (attempt Done (Service.Upload.reset {}))
+                        |> andThen (attempt Done (resetTransfers model))
 
                 Ok "status" ->
                     case ( model.drive, Decode.decodeValue (Decode.field "event" statusDecoder) value ) of
@@ -1287,18 +1290,15 @@ uploadReady batch response model =
             model.uploads
     in
     case ( Dict.get batch u.batches, response ) of
-        ( Just b, ConcurrentTask.Success ( handle, made ) ) ->
-            pump { model | uploads = { u | batches = Dict.insert batch { b | handle = Just handle, made = made } u.batches } }
+        ( _, ConcurrentTask.Success ( handle, made ) ) ->
+            applyQueue (Queue.ready batch handle made u.batches) model
+                |> andThen pump
 
         ( Just b, ConcurrentTask.Error problem ) ->
             failBatch batch b (Upload.problemText problem) model
 
         ( Just b, ConcurrentTask.UnexpectedError error ) ->
             failBatch batch b (unexpected error) model
-
-        ( Nothing, ConcurrentTask.Success ( handle, _ ) ) ->
-            -- The last file was cancelled or the account signed out while preparing.
-            attempt Done (Service.Upload.finish { upload = handle }) model
 
         ( Nothing, _ ) ->
             ( model, Cmd.none )
@@ -1333,34 +1333,21 @@ pump model =
     let
         u =
             model.uploads
-
-        running =
-            Dict.values u.batches |> List.map .running |> List.sum
-
-        next =
-            Dict.toList u.batches
-                |> List.filter (\( _, b ) -> b.handle /= Nothing && not (List.isEmpty b.queue))
-                |> List.head
     in
-    case ( running < filesAtOnce, next ) of
-        ( True, Just ( batch, b ) ) ->
-            case ( b.queue, b.handle ) of
-                ( file :: rest, Just handle ) ->
-                    attempt (FileUploaded batch file.chosen.id)
-                        (Upload.storeFile b.target handle b.made file)
-                        { model
-                            | uploads =
-                                { u
-                                    | batches = Dict.insert batch { b | queue = rest, running = b.running + 1 } u.batches
-                                    , items = Dict.update file.chosen.id (Maybe.map (\i -> { i | state = Protocol.Sending })) u.items
-                                }
+    case Queue.take filesAtOnce u.batches of
+        Just job ->
+            attempt (FileUploaded job.batch job.file.chosen.id)
+                (Upload.storeFile job.target job.handle job.made job.file)
+                { model
+                    | uploads =
+                        { u
+                            | batches = job.remaining
+                            , items = Dict.update job.file.chosen.id (Maybe.map (\i -> { i | state = Protocol.Sending })) u.items
                         }
-                        |> andThen pump
+                }
+                |> andThen pump
 
-                _ ->
-                    reportUploads model
-
-        _ ->
+        Nothing ->
             reportUploads model
 
 
@@ -1404,22 +1391,9 @@ fileUploaded batch file response model =
                 u.items
     in
     case Dict.get batch u.batches of
-        Just b ->
-            let
-                after =
-                    { b | running = b.running - 1 }
-            in
-            ( { model
-                | uploads =
-                    { u
-                        | items = items
-                        , batches = Dict.insert batch after u.batches
-                    }
-              }
-            , Cmd.none
-            )
+        Just _ ->
+            applyQueue (Queue.complete batch u.batches) { model | uploads = { u | items = items } }
                 |> andThen (releaseFiles [ file ])
-                |> andThen finishIdleBatches
                 |> andThen
                     (if state == Protocol.Uploaded then
                         askSync True
@@ -1444,17 +1418,12 @@ cancelUpload id model =
     in
     case Dict.get id u.items |> Maybe.map .state of
         Just Protocol.Queued ->
-            ( { model
-                | uploads =
-                    { u
-                        | items = Dict.update id (Maybe.map (\i -> { i | state = Protocol.UploadCancelled })) u.items
-                        , batches = Dict.map (\_ b -> { b | queue = List.filter (\f -> f.chosen.id /= id) b.queue }) u.batches
-                    }
-              }
-            , Cmd.none
-            )
+            let
+                items =
+                    Dict.update id (Maybe.map (\i -> { i | state = Protocol.UploadCancelled })) u.items
+            in
+            applyQueue (Queue.cancel id u.batches) { model | uploads = { u | items = items } }
                 |> andThen (releaseFiles [ id ])
-                |> andThen finishIdleBatches
                 |> andThen reportUploads
 
         Just Protocol.Sending ->
@@ -1475,29 +1444,28 @@ releaseFiles ids model =
         attempt Done (Service.Upload.release { files = ids }) model
 
 
-{-| A batch can run out of files through cancellations alone. Drop it immediately,
-even when preparation hasn't returned its handle yet.
--}
-finishIdleBatches : Model -> ( Model, Cmd Msg )
-finishIdleBatches model =
+applyQueue : ( Dict Int Batch, List String ) -> Model -> ( Model, Cmd Msg )
+applyQueue ( active, handles ) model =
     let
         u =
             model.uploads
-
-        ( idle, active ) =
-            Dict.partition (\_ b -> List.isEmpty b.queue && b.running == 0) u.batches
     in
-    Dict.values idle
-        |> List.filterMap .handle
+    handles
         |> List.foldl
             (\handle -> andThen (attempt Done (Service.Upload.finish { upload = handle })))
             ( { model | uploads = { u | batches = active } }, Cmd.none )
 
 
+resetTransfers : Model -> ConcurrentTask Never ()
+resetTransfers model =
+    Files.reset { generation = model.generation + 1 }
+        |> ConcurrentTask.andThen (\_ -> Service.Upload.reset {})
+
+
 forgetAccount : Model -> Model
 forgetAccount model =
     -- Late replies must never match a new account's batches.
-    { model | account = Nothing, drive = Nothing, uploads = { noUploads | next = model.uploads.next } }
+    { model | generation = model.generation + 1, account = Nothing, drive = Nothing, uploads = { noUploads | next = model.uploads.next } }
 
 
 uploadProgress : Decode.Decoder ( String, Int, Protocol.UploadState )

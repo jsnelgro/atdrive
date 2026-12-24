@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { fetchedAhead, parseRange } from '../../src/ts/services/files.ts'
+import { describe, expect, it, vi } from 'vitest'
+import type { ToWorker, ToServiceWorker } from '../../src/ts/fileProtocol.ts'
+import { fetchedAhead, parseRange, filesHandlers, servePort } from '../../src/ts/services/files.ts'
 
 describe('ranges', () => {
   it('serve the whole file without one', () => {
@@ -87,4 +88,47 @@ describe('fetching ahead', () => {
     expect((await chunks.next()).value).toBe(0)
     await expect(chunks.next()).rejects.toThrow('gone')
   })
+})
+
+it('retires closed previews, lets an open range finish and invalidates old sessions', async () => {
+  vi.useFakeTimers()
+  try {
+    const sent: ToServiceWorker[] = []
+    const port = { postMessage: (msg: ToServiceWorker) => sent.push(msg) } as unknown as MessagePort
+    servePort(port)
+    async function send(data: ToWorker) {
+      await port.onmessage!({ data } as MessageEvent<ToWorker>)
+      return sent.pop()
+    }
+    const plan = { generation: 0, session: '', repo: '', name: 'preview.txt', mimeType: 'text/plain', text: 'abcdef', size: 6, chunks: [] }
+    const open = (url: string, req: number) => send({
+      type: 'open', token: url.split('/')[2]!.split('.')[1]!, req, range: 'bytes=1-3', download: false,
+    })
+    const urls = []
+    for (let i = 0; i < 100; i++) {
+      const { url } = await filesHandlers['files:register'](plan)
+      urls.push(url)
+      await filesHandlers['files:release']({ url })
+    }
+    expect(await open(urls[0]!, 1)).toMatchObject({ status: 206 })
+    await vi.advanceTimersByTimeAsync(16000)
+    for (const url of urls) expect(await open(url, 2)).toMatchObject({ status: 404 })
+    const data = await send({ type: 'pull', req: 1 })
+    expect(data?.type === 'data' && new TextDecoder().decode(data.bytes)).toBe('bcd')
+    expect(await send({ type: 'pull', req: 1 })).toMatchObject({ type: 'end' })
+
+    const { url } = await filesHandlers['files:register'](plan)
+    expect(await open(url, 3)).toMatchObject({ status: 206 })
+    const pending = filesHandlers['files:register'](plan)
+    await filesHandlers['files:reset']({ generation: 1 })
+    await expect(pending).rejects.toThrow('previous session')
+    expect(await open(url, 4)).toMatchObject({ status: 404 })
+    expect(await send({ type: 'pull', req: 3 })).toMatchObject({ type: 'error' })
+    const fresh = await filesHandlers['files:register']({ ...plan, generation: 1 })
+    expect(await open(fresh.url, 5)).toMatchObject({ status: 206 })
+    await send({ type: 'cancel', req: 5 })
+    await filesHandlers['files:reset']({ generation: 2 })
+  } finally {
+    vi.useRealTimers()
+  }
 })

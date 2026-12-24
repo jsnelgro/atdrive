@@ -1,9 +1,11 @@
 module UploadTest exposing (suite)
 
 import Codec
+import Dict
 import Drive.Readable as Readable
 import Drive.Tree as Tree exposing (Kind(..))
 import Drive.Upload as Upload exposing (Parent(..))
+import Drive.UploadQueue as Queue
 import Expect
 import Json.Decode as Decode
 import Json.Encode as Encode
@@ -96,7 +98,44 @@ file =
 suite : Test
 suite =
     describe "Upload"
-        [ describe "the scope"
+        [ describe "batch lifetime"
+            (let
+                batch =
+                    { target = top, handle = Nothing, made = Dict.empty, running = 0, queue = List.map (\id -> { chosen = chosen id, name = id, parent = Existing Nothing }) [ "a", "b" ] }
+
+                waiting =
+                    Dict.singleton 1 batch
+             in
+             [ test "cancel before preparation returns, then release the late handle" <|
+                \_ ->
+                    let
+                        ( none, effects ) =
+                            waiting |> Queue.cancel "a" |> Tuple.first |> Queue.cancel "b"
+                    in
+                    Expect.equal ( Dict.empty, [], ( Dict.empty, [ "late" ] ) ) ( none, effects, Queue.ready 1 "late" Dict.empty none )
+             , test "a running file owns the handle until completion, even when the remaining queue is cancelled" <|
+                \_ ->
+                    case Queue.ready 1 "active" Dict.empty waiting |> Tuple.first |> Queue.take 1 of
+                        Nothing ->
+                            Expect.fail "no running file"
+
+                        Just job ->
+                            let
+                                ( active, effects ) =
+                                    Queue.cancel "b" job.remaining
+                            in
+                            Expect.equal ( [], Nothing, ( Dict.empty, [ "active" ] ) ) ( effects, Queue.take 1 active, Queue.complete 1 active )
+             , test "a prepared queue can retire without a completion" <|
+                \_ ->
+                    Queue.ready 1 "handle" Dict.empty waiting
+                        |> Tuple.first
+                        |> Queue.cancel "a"
+                        |> Tuple.first
+                        |> Queue.cancel "b"
+                        |> Expect.equal ( Dict.empty, [ "handle" ] )
+             ]
+            )
+        , describe "the scope"
             [ test "allows uploading as asked for" <|
                 \_ ->
                     Upload.grantsUpload "atproto space:app.atdrive.drive?authority=*&action=read space:app.atdrive.drive?collection=app.atdrive.device&action=create&action=update space:app.atdrive.drive?collection=app.atdrive.chunks&collection=app.atdrive.node&collection=app.atdrive.version&action=create blob:application/octet-stream"

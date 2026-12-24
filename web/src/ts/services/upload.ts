@@ -166,6 +166,9 @@ function uploadError(e: unknown): UploadError {
   return { kind: 'failed', message: e instanceof Error ? e.message : String(e) }
 }
 
+/** Counts only, for checking ownership without exposing any File or key material. */
+export const uploadCounts = () => ({ files: files.size, batches: prepared.size })
+
 function release(id: string) {
   files.get(id)?.controller.abort()
   files.delete(id)
