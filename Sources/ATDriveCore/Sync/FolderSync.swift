@@ -763,35 +763,33 @@ final class SyncRun {
             }
         }
         var holding = Set(plan.merged.keys.compactMap { identities.parentPlanID(of: PlanID($0))?.value })
-        while let folder = holding.first(where: doomed.contains) {
-            doomed.remove(folder)
-            holding.remove(folder)
+        while let folder = holding.popFirst() {
+            guard doomed.remove(folder) != nil else { continue }
             if let parent = identities.parentPlanID(of: PlanID(folder)) { holding.insert(parent.value) }
         }
         guard !doomed.isEmpty else { return }
-        var all = doomed
-        for id in doomed where remote.entries[id]?.isFolder == true {
-            for inside in remote.tree.descendants(of: id)
-            where remote.entries[inside.id] == nil && !remote.unknown.contains(inside.id) {
-                all.insert(inside.id)
+        let deletions = SyncDeletions(doomed, in: remote.tree) { id in
+            guard remote.entries[id] == nil, !remote.unknown.contains(id) else { return false }
+            if let mount = NodeID.split(id).mount, let state = snapshot.mounts[mount] {
+                return !state.readOnly && !state.isHeld
             }
+            return true
         }
-        // Depth and log paths belong to the original tree. Delete the current IDs.
-        let deletions = try all.map { id -> (id: String, path: DrivePath, node: Node) in
-            guard let original = remote.tree.nodes[id], let current = identities[PlanID(id)] else {
-                throw ATDriveError.notFound(id)
-            }
-            return (id, remote.tree.path(of: original), current)
+        // Resolve every replacement ID before the first write. Only outermost
+        // deletions need paths, always from the original tree.
+        let ordered = try deletions.ordered.map { id in
+            guard let current = identities[PlanID(id)] else { throw ATDriveError.notFound(id) }
+            return current
         }
-        let ordered = deletions.sorted { $0.path.components.count > $1.path.components.count }
-        try await drive.delete(ordered.map { $0.node })
+        let paths = try deletions.roots.map { id in
+            guard let original = remote.tree.nodes[id] else { throw ATDriveError.notFound(id) }
+            return remote.tree.path(of: original).description
+        }
+        try await drive.delete(ordered)
         wroteRemote = true
-        deletedThere = all
-        let roots = deletions.filter {
-            doomed.contains($0.id) && remote.entries[$0.id]?.parent.map(doomed.contains) != true
-        }
-        for root in roots.sorted(by: { $0.path.description < $1.path.description }) {
-            log(SyncEvent(.deletedFromDrive, root.path.description))
+        deletedThere = Set(deletions.ordered)
+        for path in paths.sorted() {
+            log(SyncEvent(.deletedFromDrive, path))
             changes += 1
         }
     }
