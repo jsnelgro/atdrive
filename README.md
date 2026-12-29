@@ -606,6 +606,8 @@ atdrive share /photos                        # a public link anyone can open (pr
 atdrive shares                               # what you share, with whom, and its link; and what's shared with you
 atdrive unshare /photos alice.bsky.social    # take alice off
 atdrive unshare /photos                      # stop sharing it: it's an ordinary folder again
+atdrive shares --private-copies              # list private copies and their IDs
+atdrive shares --recover <id>                # download one to a new directory here
 
 atdrive accept                               # go through what's waiting for you: add it, or decline it
 atdrive accept 1                             # add the first one waiting for you (`--all`: all of them)
@@ -618,6 +620,10 @@ atdrive rm /from-alice                       # take something shared with you ou
 - **The first time something is shared,** it moves into a space of its own, which stays where it
   was in your drive. Its history up to then stays with your drive: people see it from then on.
   Once nobody has it any more (no people, no link), it's an ordinary file or folder again.
+- **Stopping sharing keeps a private copy** on your PDS so you can recover changes made
+  on another device during the move. Incomplete shares and superseded drafts can appear
+  in the private list too. These copies use storage and survive normal history pruning.
+  Turning off drive encryption makes encrypted recovery copies readable to your PDS.
 - **Shares take your drive's mode.** An encrypted drive's shares are encrypted, even behind a
   link: an encrypted share's link ends with `#<key>`, which never reaches a server.
 - **Sharing encrypted files with someone** wraps the share's keys for the sharing key they

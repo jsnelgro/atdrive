@@ -286,6 +286,7 @@ extension Drive {
         /// Records to store again as they are, in the drive's form.
         var nodes: [Node] = []
         var versions: [Version] = []
+        var recoveries: [(key: String, record: ShareRecovery)] = []
         /// `chunks` records to store again as they are: their key, and the part they hold.
         var parts: [(key: String, chunks: [ChunkRef])] = []
         var unsealed = 0
@@ -295,7 +296,7 @@ extension Drive {
 
         var pending: Int {
             contents.reduce(0) { $0 + ($1.version == nil ? 0 : 1) + $1.nodes.count } + nodes.count + versions.count
-                + parts.count
+                + parts.count + recoveries.count
         }
 
         /// `keys`: how the drive reads its records now; `nil` for an estimate.
@@ -344,6 +345,17 @@ extension Drive {
         for record in listing {
             let form = { self.storedForm(of: record.value, collection: record.collection ?? "", rkey: record.rkey) }
             switch record.collection {
+            case Lexicon.settings where record.rkey.hasPrefix(ShareRecovery.prefix):
+                // On a plain drive, leave sealed references under the published
+                // retired keys. Never write a share keyring in the clear. Reseal
+                // before dropping retired keys on rotation or re-encryption.
+                if mode == .encrypted, !formConforms(form()) {
+                    guard
+                        let recovery = read(
+                            record.value, as: ShareRecovery.self, collection: Lexicon.settings, rkey: record.rkey)
+                    else { throw DriveAccessError.damaged("private share") }
+                    found.recoveries.append((record.rkey, recovery))
+                }
             case Lexicon.version:
                 switch readVersion(id: record.rkey, cid: record.cid, value: record.value, continuations: continuations)
                 {
@@ -429,6 +441,11 @@ extension Drive {
             for _ in 0..<((group.version == nil ? 0 : 1) + group.nodes.count) { step() }
         }
         var writes: [SpaceWrite] = []
+        for recovery in found.recoveries {
+            let value = try stored(recovery.record, collection: Lexicon.settings, rkey: recovery.key)
+            guard SealedRecord.isSealed(value) else { throw DriveAccessError.settingsChanged }
+            writes.append(.update(collection: Lexicon.settings, rkey: recovery.key, value: value))
+        }
         for version in found.versions {
             writes.append(
                 .update(
@@ -461,28 +478,18 @@ extension Drive {
     /// and node switch to them in one write, and only then are the old ones deleted, so the list
     /// is whole at every moment.
     private func restore(_ group: Survey.Contents, known: inout Set<String>) async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("atdrive-convert-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: file.path]) }
-        defer { try? FileManager.default.removeItem(at: file) }
-        let handle = try FileHandle(forWritingTo: file)
-        var hasher = SHA256()
-        var size = 0
-        do {
+        let contents = try await withPrivateScratch { handle in
+            var hasher = SHA256()
             try await readChunks(group.chunks, of: group.name, local: nil) { data in
                 hasher.update(data: data)
-                size += data.count
                 try handle.write(contentsOf: data)
             }
-            try handle.close()
-        } catch {
-            try? handle.close()
-            throw error
+            if let expected = group.sha256, hasher.finalize().hexString != expected {
+                throw ATDriveError.integrity("\(group.name) doesn't match its SHA-256")
+            }
+        } use: { file in
+            try await store(file, known: known, progress: nil)
         }
-        if let expected = group.sha256, hasher.finalize().hexString != expected {
-            throw ATDriveError.integrity("\(group.name) doesn't match its SHA-256")
-        }
-        let contents = try await store(file, known: known, progress: nil)
         known.formUnion(contents.uploaded)
         known.formUnion(contents.reused)
 
