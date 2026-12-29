@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ToWorker, ToServiceWorker } from '../../src/ts/fileProtocol.ts'
+import { session, signed, spaceHandlers } from '../../src/ts/services/space.ts'
 import { fetchedAhead, parseRange, filesHandlers, servePort } from '../../src/ts/services/files.ts'
 
 describe('ranges', () => {
@@ -120,7 +121,13 @@ it('retires closed previews, lets an open range finish and invalidates old sessi
     const { url } = await filesHandlers['files:register'](plan)
     expect(await open(url, 3)).toMatchObject({ status: 206 })
     const pending = filesHandlers['files:register'](plan)
+    const { session: id } = await spaceHandlers['space:prepare']({
+      space: 'at://did:plc:a/space/app.atdrive.drive/share', pds: 'https://local.invalid', delegated: true,
+    })
+    const delegated = session(id)
     await filesHandlers['files:reset']({ generation: 1 })
+    expect(() => session(id)).toThrow('no such session')
+    await expect(signed(delegated, 'did:plc:a', 'com.atproto.space.getBlob', {})).rejects.toThrow('previous session')
     await expect(pending).rejects.toThrow('previous session')
     expect(await open(url, 4)).toMatchObject({ status: 404 })
     expect(await send({ type: 'pull', req: 3 })).toMatchObject({ type: 'error' })

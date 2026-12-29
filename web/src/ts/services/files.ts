@@ -10,6 +10,7 @@ import type { FilesRegisterArgs, Handlers } from '../../../generated/ts/services
 import type { ToServiceWorker, ToWorker } from '../fileProtocol.ts'
 import { randomId, toHex } from '../util/bytes.ts'
 import { getChunk, plainSize } from './cache.ts'
+import { forgetSessions } from './space.ts'
 
 type Plan = FilesRegisterArgs & { starts: number[]; bytes?: Uint8Array }
 
@@ -42,6 +43,7 @@ export const filesHandlers: Pick<Handlers, 'files:register' | 'files:release' | 
   'files:reset': ({ generation: next }) => {
     if (next <= generation) return
     generation = next
+    forgetSessions()
     plans.clear()
     for (const timer of retiring.values()) clearTimeout(timer)
     retiring.clear()

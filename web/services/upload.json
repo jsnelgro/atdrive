@@ -9,7 +9,7 @@
         "keyID": { "type": "string" }
       }
     },
-    "PrepareError": { "enum": ["unknownKey"] },
+    "PrepareError": { "enum": ["unknownKey", "staleLogin"] },
     "StoredChunk": {
       "description": "One chunk as stored: its blob (CID, size as stored, type) and, if it's encrypted, its ID (base64), which decrypts it.",
       "properties": {
@@ -76,7 +76,7 @@
     },
     "beforeWrite": {
       "description": "Checks a file is still wanted before writing records. The final transaction publishes the file. Once it starts its actual result wins over cancellation.",
-      "args": { "properties": { "file": { "type": "string" }, "final": { "type": "boolean" } } },
+      "args": { "properties": { "upload": { "type": "string" }, "file": { "type": "string" }, "final": { "type": "boolean" } } },
       "returns": { "type": "unit" },
       "errors": { "ref": "Error" }
     },

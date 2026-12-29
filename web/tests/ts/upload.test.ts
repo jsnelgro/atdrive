@@ -5,11 +5,17 @@
 import { createHash } from 'node:crypto'
 import { cidForRawBytes } from '@atproto/lex-data'
 import { readFileSync } from 'node:fs'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { chunkSealing, cryptoHandlers, decryptChunk } from '../../src/ts/services/crypto.ts'
 import { choose, network, reportUploading, store, uploadCounts, uploadHandlers } from '../../src/ts/services/upload.ts'
 import { fromBase64 } from '../../src/ts/util/bytes.ts'
 import { Chunker, gearTable } from '../../src/ts/util/fastcdc.ts'
+
+const owner = { did: 'did:plc:a', id: 'first' }
+vi.mock('../../src/ts/services/auth.ts', () => ({
+  activeLogin: () => owner,
+  currentLogin: async () => owner,
+}))
 
 const v = JSON.parse(readFileSync(new URL('../../../Tests/vectors/crypto_vectors.json', import.meta.url), 'utf8')) as { key: string; keyID: string }
 
@@ -81,7 +87,7 @@ describe('the lifetime of a chosen file', () => {
     network.uploadBlob = async (bytes, signal) => {
       started(signal)
       await blocked
-      return send(bytes)
+      return send(bytes, signal, owner)
     }
     const pending = uploadHandlers['upload:store'](args)
     const signal = await request
@@ -133,7 +139,7 @@ describe('storing a file', () => {
   it('cuts it where the chunker does, uploads each chunk and hashes the whole', async () => {
     const bytes = contents(3 << 20)
     const gear = await gearTable()
-    const stored = await store(file(bytes), { known: new Set(), gear }, never, () => {})
+    const stored = await store(file(bytes), { owner, known: new Set(), gear }, never, () => {})
     const chunker = new Chunker(gear)
     const expected = [...chunker.update(bytes), chunker.finish()!]
     expect(stored.chunks.map((c) => c.size)).toEqual(expected.map((c) => c.length))
@@ -150,23 +156,23 @@ describe('storing a file', () => {
   it("doesn't upload what the drive has, or a chunk twice", async () => {
     const gear = await gearTable()
     const part = contents(1 << 20, 7)
-    const first = await store(file(part), { known: new Set(), gear }, never, () => {})
+    const first = await store(file(part), { owner, known: new Set(), gear }, never, () => {})
     // Zeros cut into the same chunk again and again: each different one is uploaded once.
     sent = 0
-    const zeros = await store(file(new Uint8Array(12 << 20)), { known: new Set(), gear }, never, () => {})
+    const zeros = await store(file(new Uint8Array(12 << 20)), { owner, known: new Set(), gear }, never, () => {})
     const different = new Set(zeros.chunks.map((c) => c.cid)).size
     expect(different).toBeLessThan(zeros.chunks.length)
     expect(sent).toBe(different)
     const known = new Set(first.chunks.map((c) => c.cid))
     sent = 0
-    const again = await store(file(part), { known, gear }, never, () => {})
+    const again = await store(file(part), { owner, known, gear }, never, () => {})
     expect(sent).toBe(0)
     expect(again.reused).toEqual(first.chunks.map((c) => c.cid))
     expect(again.chunks).toEqual(first.chunks)
   })
 
   it('stores an empty file as no chunks', async () => {
-    const stored = await store(file(new Uint8Array(0)), { known: new Set(), gear: await gearTable() }, never, () => {})
+    const stored = await store(file(new Uint8Array(0)), { owner, known: new Set(), gear: await gearTable() }, never, () => {})
     expect(stored).toEqual({
       chunks: [],
       size: 0,
@@ -182,7 +188,7 @@ describe('storing a file', () => {
     const sealing = chunkSealing(ring.keyring, v.keyID)!
     const bytes = contents(2 << 20, 3)
     const gear = await gearTable(sealing.chunkerSeed)
-    const stored = await store(file(bytes), { known: new Set(), sealing, gear }, never, () => {})
+    const stored = await store(file(bytes), { owner, known: new Set(), sealing, gear }, never, () => {})
     const chunker = new Chunker(gear)
     expect(stored.chunks.map((c) => c.size - 16)).toEqual([...chunker.update(bytes), chunker.finish()!].map((c) => c.length))
     const plain = await Promise.all(stored.chunks.map((c) => decryptChunk(fromBase64(c.id!), blobs.get(c.cid)!)))
@@ -190,7 +196,7 @@ describe('storing a file', () => {
     expect(stored.sha256).toBe(sha256(bytes))
     // Encrypted the same way again, it's the same blobs: nothing to upload.
     sent = 0
-    const again = await store(file(bytes), { known: new Set(stored.chunks.map((c) => c.cid)), sealing, gear }, never, () => {})
+    const again = await store(file(bytes), { owner, known: new Set(stored.chunks.map((c) => c.cid)), sealing, gear }, never, () => {})
     expect(sent).toBe(0)
     expect(again.chunks).toEqual(stored.chunks)
   })
@@ -199,12 +205,12 @@ describe('storing a file', () => {
     const gear = await gearTable()
     const bytes = contents(4 << 20, 9)
     const told: number[] = []
-    await store(file(bytes), { known: new Set(), gear }, never, (done) => told.push(done))
+    await store(file(bytes), { owner, known: new Set(), gear }, never, (done) => told.push(done))
     expect(told.at(-1)).toBe(bytes.length)
     expect([...told].sort((a, b) => a - b)).toEqual(told)
     const controller = new AbortController()
     controller.abort()
-    await expect(store(file(bytes), { known: new Set(), gear }, controller.signal, () => {})).rejects.toMatchObject({ reason: { kind: 'cancelled' } })
+    await expect(store(file(bytes), { owner, known: new Set(), gear }, controller.signal, () => {})).rejects.toMatchObject({ reason: { kind: 'cancelled' } })
   })
 
   it('reports a refusal from the PDS', async () => {

@@ -91,7 +91,7 @@
       }
     },
     "role": {
-      "description": "Whether this tab's worker owns the database (and so syncs).",
+      "description": "Whether this tab's worker was elected to sync this login.",
       "args": {},
       "returns": {
         "properties": {
@@ -292,7 +292,7 @@
       }
     },
     "wantSync": {
-      "description": "Asks the tab that syncs to sync now, `account`'s drive (it may not have opened it: it opens it then).",
+      "description": "Asks the tab that syncs this login to sync `account`'s drive now.",
       "args": {
         "properties": {
           "account": {

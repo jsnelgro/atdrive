@@ -101,7 +101,7 @@ suite =
         [ describe "batch lifetime"
             (let
                 batch =
-                    { target = top, handle = Nothing, made = Dict.empty, running = 0, queue = List.map (\id -> { chosen = chosen id, name = id, parent = Existing Nothing }) [ "a", "b" ] }
+                    Queue.start top (List.map (\id -> { chosen = chosen id, name = id, parent = Existing Nothing }) [ "a", "b" ])
 
                 waiting =
                     Dict.singleton 1 batch
@@ -124,7 +124,27 @@ suite =
                                 ( active, effects ) =
                                     Queue.cancel "b" job.remaining
                             in
-                            Expect.equal ( [], Nothing, ( Dict.empty, [ "active" ] ) ) ( effects, Queue.take 1 active, Queue.complete 1 active )
+                            Expect.equal ( [], Nothing, Just ( Dict.empty, [ "active" ] ) ) ( effects, Queue.take 1 active, Queue.complete 1 "a" active )
+             , test "a preparing batch cannot start or complete a file" <|
+                \_ ->
+                    Expect.equal ( Nothing, Nothing ) ( Queue.take 2 waiting, Queue.complete 1 "a" waiting )
+             , test "late, duplicate and wrong-file completions cannot free a slot or retire the handle" <|
+                \_ ->
+                    case Queue.ready 1 "owner" Dict.empty waiting |> Tuple.first |> Queue.take 1 of
+                        Nothing ->
+                            Expect.fail "no running file"
+
+                        Just first ->
+                            case Queue.complete 1 "a" first.remaining |> Maybe.andThen (Tuple.first >> Queue.take 1) of
+                                Nothing ->
+                                    Expect.fail "no second file"
+
+                                Just second ->
+                                    Expect.equal ( Nothing, Nothing, Just ( Dict.empty, [ "owner" ] ) )
+                                        ( Queue.complete 1 "b" first.remaining
+                                        , Queue.complete 1 "a" second.remaining
+                                        , Queue.complete 1 "b" second.remaining
+                                        )
              , test "a prepared queue can retire without a completion" <|
                 \_ ->
                     Queue.ready 1 "handle" Dict.empty waiting

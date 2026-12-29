@@ -500,27 +500,32 @@ route url modelBefore =
     in
     case Link.fromUrl url of
         Just link ->
-            let
-                text =
-                    Link.webUrl model.origin link
-            in
-            case model.page of
-                Viewing viewer ->
-                    if viewer.link == text then
-                        goTo viewer model
+            -- Determine whether this browser is a member before opening the link.
+            if model.account == Checking then
+                ( { model | page = Starting }, Cmd.none )
 
-                    else
+            else
+                let
+                    text =
+                        Link.webUrl model.origin link
+                in
+                case model.page of
+                    Viewing viewer ->
+                        if viewer.link == text then
+                            goTo viewer model
+
+                        else
+                            open text model
+
+                    Opening opening ->
+                        if opening.link == text then
+                            ( model, Cmd.none )
+
+                        else
+                            open text model
+
+                    _ ->
                         open text model
-
-                Opening opening ->
-                    if opening.link == text then
-                        ( model, Cmd.none )
-
-                    else
-                        open text model
-
-                _ ->
-                    open text model
 
         Nothing ->
             if String.startsWith "/file/" url.path then
@@ -832,6 +837,26 @@ readyUrl state =
 
         _ ->
             Nothing
+
+
+clearPrivateData : Model -> Model
+clearPrivateData model =
+    { model
+        | page = Home emptyForm
+        , profile = Nothing
+        , signIn = emptySignIn
+        , panel = Nothing
+        , pending = []
+        , uploads = []
+        , uploadMenu = False
+        , dropping = False
+        , sync = Nothing
+        , reading = Nothing
+        , offline = Nothing
+        , pins = Set.empty
+        , available = Set.empty
+        , spacesShown = False
+    }
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -1483,21 +1508,36 @@ fromTheWorker fromWorkerMessage model =
             else
                 route model.url signedIn
 
+        ( SignOutFailed { message }, _ ) ->
+            let
+                cleared =
+                    clearPrivateData model
+            in
+            ( { cleared | page = Failed { title = "Couldn't confirm sign-out", detail = message } }, uploading False )
+
         ( SignedOut, _ ) ->
             let
+                cleared =
+                    clearPrivateData model
+
                 signedOut =
-                    { model | account = Out, profile = Nothing, panel = Nothing, pending = [], uploads = [], sync = Nothing, reading = Nothing, offline = Nothing, pins = Set.empty, available = Set.empty, spacesShown = False }
+                    { cleared | account = Out }
+
+                -- Never reuse an opening or viewer that had a member's access.
+                -- A public link can open afresh, with a new request and no login.
+                ( next, cmd ) =
+                    case model.page of
+                        Viewing { source } ->
+                            if source == FromHome then
+                                ( signedOut, Nav.pushUrl model.key "/" )
+
+                            else
+                                route model.url signedOut
+
+                        _ ->
+                            route model.url signedOut
             in
-            case model.page of
-                Viewing viewer ->
-                    if viewer.source == FromHome then
-                        ( { signedOut | page = Home emptyForm }, Nav.pushUrl model.key "/" )
-
-                    else
-                        ( signedOut, Cmd.none )
-
-                _ ->
-                    route model.url signedOut
+            ( next, Cmd.batch [ cmd, uploading False ] )
 
         ( SpacesShown { on }, _ ) ->
             ( { model | spacesShown = on }, Cmd.none )

@@ -10,7 +10,7 @@ opens from there, offline too, and is brought up to date from each space's chang
 (`Drive.Sync`). Only metadata is synced ahead of time: file contents are fetched when they're
 read, or when they're kept offline.
 
-One tab's worker owns the database (the store service elects it) and syncs; the others read what
+One tab's worker owns the database. One worker for this login syncs. The others read what
 it kept and hear when it changed. Without a database (a browser that can't keep one), each tab
 syncs on its own, into memory.
 
@@ -245,12 +245,12 @@ type Msg
     | FromServices Decode.Value
     | Opened Int (ConcurrentTask.Response Share.Problem Share)
     | Prepared { generation : Int, request : Int, file : String } (ConcurrentTask.Response Never ( Maybe Sync.Target, Result String Files.RegisterResult ))
-    | Account (ConcurrentTask.Response Auth.Error (Maybe Protocol.Account))
-    | SignInDone (ConcurrentTask.Response Auth.Error { account : Protocol.Account, returnTo : Maybe String })
+    | Account Int (ConcurrentTask.Response Auth.Error (Maybe Protocol.Account))
+    | SignInDone Int (ConcurrentTask.Response Auth.Error { account : Protocol.Account, returnTo : Maybe String })
     | SignInStarted (ConcurrentTask.Response Auth.Error String)
     | ProfileLoaded String (ConcurrentTask.Response Identity.Error Identity.ProfileResult)
     | SignOutDone (ConcurrentTask.Response Never ())
-    | PendingFound (ConcurrentTask.Response Never (List Inbox.Pending))
+    | PendingFound Int (ConcurrentTask.Response Never (List Inbox.Pending))
     | DriveLoaded String (ConcurrentTask.Response Never Loaded)
     | Reloaded String (ConcurrentTask.Response Never { kept : List Sync.Kept, pins : List String, spaces : KeptSpaces })
     | HomeBuilt String (ConcurrentTask.Response Home.Problem Home)
@@ -365,30 +365,38 @@ update msg model =
                             )
                         )
 
-        Account response ->
-            case response of
-                ConcurrentTask.Success (Just account) ->
-                    signedIn account Nothing model
+        Account generation response ->
+            if generation /= model.generation then
+                ( model, Cmd.none )
 
-                ConcurrentTask.Success Nothing ->
-                    ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
+            else
+                case response of
+                    ConcurrentTask.Success (Just account) ->
+                        signedIn account Nothing model
 
-                ConcurrentTask.Error error ->
-                    ( model, reply (SignInFailed { message = authMessage error }) )
+                    ConcurrentTask.Success Nothing ->
+                        ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
 
-                ConcurrentTask.UnexpectedError error ->
-                    ( model, reply (SignInFailed { message = unexpected error }) )
+                    ConcurrentTask.Error error ->
+                        ( model, reply (SignInFailed { message = authMessage error }) )
 
-        SignInDone response ->
-            case response of
-                ConcurrentTask.Success { account, returnTo } ->
-                    signedIn account returnTo model
+                    ConcurrentTask.UnexpectedError error ->
+                        ( model, reply (SignInFailed { message = unexpected error }) )
 
-                ConcurrentTask.Error error ->
-                    ( model, reply (SignInFailed { message = authMessage error }) )
+        SignInDone generation response ->
+            if generation /= model.generation then
+                ( model, Cmd.none )
 
-                ConcurrentTask.UnexpectedError error ->
-                    ( model, reply (SignInFailed { message = unexpected error }) )
+            else
+                case response of
+                    ConcurrentTask.Success { account, returnTo } ->
+                        signedIn account returnTo model
+
+                    ConcurrentTask.Error error ->
+                        ( model, reply (SignInFailed { message = authMessage error }) )
+
+                    ConcurrentTask.UnexpectedError error ->
+                        ( model, reply (SignInFailed { message = unexpected error }) )
 
         SignInStarted response ->
             case response of
@@ -412,15 +420,30 @@ update msg model =
             -- Offline, say: the page shows the account without it.
             ( model, Cmd.none )
 
-        PendingFound (ConcurrentTask.Success shares) ->
-            ( model, reply (PendingShares shares) )
+        PendingFound generation (ConcurrentTask.Success shares) ->
+            if generation == model.generation then
+                ( model, reply (PendingShares shares) )
 
-        PendingFound _ ->
+            else
+                ( model, Cmd.none )
+
+        PendingFound _ _ ->
             ( model, Cmd.none )
 
-        SignOutDone _ ->
-            ( { model | account = Nothing, drive = Nothing }, reply SignedOut )
-                |> andThen (announce (Encode.object [ ( "type", Encode.string "signedOut" ) ]))
+        SignOutDone response ->
+            let
+                result =
+                    case response of
+                        ConcurrentTask.Success () ->
+                            SignedOut
+
+                        ConcurrentTask.Error impossible ->
+                            Basics.never impossible
+
+                        ConcurrentTask.UnexpectedError error ->
+                            SignOutFailed { message = unexpected error }
+            in
+            ( model, reply result )
 
         Prepared { generation, request, file } response ->
             if generation /= model.generation then
@@ -752,7 +775,7 @@ fromThePage toWorker model =
                     ( model, reply (ShareFailed { request = request, title = "Not signed in", detail = "Sign in to see your drive." }) )
 
         Restore ->
-            attempt Account (Auth.restore {} |> withHandle) model
+            attempt (Account model.generation) (Auth.restore {} |> withHandle) model
 
         SignIn { input, returnTo, spaces } ->
             let
@@ -779,7 +802,7 @@ fromThePage toWorker model =
                 model
 
         CompleteSignIn { params } ->
-            attempt SignInDone
+            attempt (SignInDone model.generation)
                 (Auth.callback { params = params }
                     |> ConcurrentTask.andThen
                         (\result ->
@@ -1028,18 +1051,17 @@ fromTheServices value model =
             { model | leader = True, drive = Maybe.map (takeOverSync model) model.drive } |> askSync True
 
         Ok "syncWanted" ->
-            -- Another tab's drive: this tab may not have opened it (its page may be showing a
-            -- link, signed out), or may still have another account's (signed out since).
+            -- Only a tab already using this login may sync on a peer's behalf.
             case Decode.decodeValue (Decode.field "account" Decode.string) value of
                 Ok did ->
-                    if Maybe.map .did model.drive == Just did then
+                    if model.account == Just did && Maybe.map .did model.drive == Just did then
                         askSync True model
 
                     else
-                        load did { model | account = Just did }
+                        ( model, Cmd.none )
 
                 Err _ ->
-                    askSync True model
+                    ( model, Cmd.none )
 
         Ok "online" ->
             askSync True model
@@ -1109,8 +1131,7 @@ fromTheServices value model =
 
                 Ok "signedOut" ->
                     -- In another tab: so here too.
-                    ( forgetAccount model, reply SignedOut )
-                        |> andThen (attempt Done (resetTransfers model))
+                    attempt SignOutDone (resetTransfers model) (forgetAccount model)
 
                 Ok "status" ->
                     case ( model.drive, Decode.decodeValue (Decode.field "event" statusDecoder) value ) of
@@ -1231,7 +1252,7 @@ uploadChosen folder files model =
                             Upload.prepare into records
                                 |> ConcurrentTask.andThen
                                     (\handle ->
-                                        Upload.makeFolders into planned.folders
+                                        Upload.makeFolders into handle planned.folders
                                             |> ConcurrentTask.map (Tuple.pair handle)
                                             |> ConcurrentTask.onError (\problem -> Service.Upload.finish { upload = handle } |> ConcurrentTask.andThen (\_ -> ConcurrentTask.fail problem))
                                     )
@@ -1246,7 +1267,7 @@ uploadChosen folder files model =
                                                 u.batches
 
                                             else
-                                                Dict.insert batch { target = into, handle = Nothing, made = Dict.empty, queue = planned.files, running = 0 } u.batches
+                                                Dict.insert batch (Queue.start into planned.files) u.batches
                                     }
                             }
                     in
@@ -1289,34 +1310,31 @@ uploadReady batch response model =
         u =
             model.uploads
     in
-    case ( Dict.get batch u.batches, response ) of
+    case ( Queue.fail batch u.batches, response ) of
         ( _, ConcurrentTask.Success ( handle, made ) ) ->
             applyQueue (Queue.ready batch handle made u.batches) model
                 |> andThen pump
 
         ( Just b, ConcurrentTask.Error problem ) ->
-            failBatch batch b (Upload.problemText problem) model
+            failBatch b (Upload.problemText problem) model
 
         ( Just b, ConcurrentTask.UnexpectedError error ) ->
-            failBatch batch b (unexpected error) model
+            failBatch b (unexpected error) model
 
         ( Nothing, _ ) ->
             ( model, Cmd.none )
 
 
-failBatch : Int -> Batch -> String -> Model -> ( Model, Cmd Msg )
-failBatch batch b why model =
+failBatch : ( List String, Dict Int Batch ) -> String -> Model -> ( Model, Cmd Msg )
+failBatch ( ids, remaining ) why model =
     let
         u =
             model.uploads
-
-        ids =
-            List.map (.chosen >> .id) b.queue
     in
     ( { model
         | uploads =
             { u
-                | batches = Dict.remove batch u.batches
+                | batches = remaining
                 , items = List.foldl (\id -> Dict.update id (Maybe.map (\i -> { i | state = Protocol.UploadFailed why }))) u.items ids
             }
       }
@@ -1390,9 +1408,9 @@ fileUploaded batch file response model =
                 )
                 u.items
     in
-    case Dict.get batch u.batches of
-        Just _ ->
-            applyQueue (Queue.complete batch u.batches) { model | uploads = { u | items = items } }
+    case Queue.complete batch file u.batches of
+        Just transition ->
+            applyQueue transition { model | uploads = { u | items = items } }
                 |> andThen (releaseFiles [ file ])
                 |> andThen
                     (if state == Protocol.Uploaded then
@@ -1465,7 +1483,17 @@ resetTransfers model =
 forgetAccount : Model -> Model
 forgetAccount model =
     -- Late replies must never match a new account's batches.
-    { model | generation = model.generation + 1, account = Nothing, drive = Nothing, uploads = { noUploads | next = model.uploads.next } }
+    { model
+        | generation = model.generation + 1
+        , account = Nothing
+        , drive = Nothing
+        , share = Nothing
+        , opening = Nothing
+        , leader = False
+        , readsSpaces = False
+        , canUpload = False
+        , uploads = { noUploads | next = model.uploads.next }
+    }
 
 
 uploadProgress : Decode.Decoder ( String, Int, Protocol.UploadState )
@@ -1778,7 +1806,7 @@ built response drive model =
                             ( model, Cmd.none )
 
                         else
-                            attempt PendingFound
+                            attempt (PendingFound model.generation)
                                 (Inbox.pending
                                     { did = drive.did
                                     , pds = home.pds
@@ -1957,7 +1985,7 @@ searchHere request limit query model =
 -- SYNCING
 
 
-{-| Whether this tab syncs: it owns the database, or there's none to share.
+{-| Whether this tab syncs: it was elected for this login, or there's none to share.
 -}
 syncs : Model -> Drive -> Bool
 syncs model drive =
