@@ -51,6 +51,31 @@ extension FolderSyncTests {
         #expect(read("sub/secret") == "private")
     }
 
+    @Test(arguments: [".atdriveignore", ".gitignore"])
+    func oversizedExclusionsStopUploadsUntilRepaired(_ name: String) async throws {
+        try write(name, "secret\n#" + String(repeating: "x", count: IgnoreRules.maximumFileSize))
+        try write("secret", "private")
+        let sync = try open()
+        await #expect(throws: CocoaError.self) { try await sync.sync() }
+        #expect(try await driveFiles().isEmpty)
+        try write(name, "secret\n")
+        try await sync.sync()
+        #expect(try await driveFiles() == [name])
+        #expect(read("secret") == "private")
+    }
+
+    @Test func oversizedDriveExclusionsPreventCleanup() async throws {
+        let record = NodeRecord(
+            name: ".atdriveignore", parent: nil, kind: .file, size: IgnoreRules.maximumFileSize + 1)
+        let tree = DriveTree([Node(id: "rules", cid: "rules", record: record)])
+        await #expect(throws: CocoaError.self) {
+            try await IgnoredFiles.inDrive(tree, settings: IgnoreSettings()) { _ in
+                Issue.record("The size was already known before downloading")
+                return ""
+            }
+        }
+    }
+
     @Test func ignoredThingsArentUploaded() async throws {
         try write(".atdriveignore", "*.log\nbuild/\n")
         try write("a.txt", "a")

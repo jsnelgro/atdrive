@@ -45,7 +45,7 @@ public struct IgnoreSettings: Sendable, Equatable, Codable {
 public struct IgnoreRules: Sendable {
     public static let fileName = ".atdriveignore"
     public static let gitFileName = ".gitignore"
-    /// Bigger ignore files are skipped (nobody writes one; something else is going on).
+    /// A larger rule file stops the scan. It may contain exclusions for private data.
     public static let maximumFileSize = 1 << 20
 
     public let settings: IgnoreSettings
@@ -85,7 +85,10 @@ public struct IgnoreRules: Sendable {
                 throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
             }
             // Regular files only, like git (which doesn't follow a symlinked .gitignore).
-            guard kind == .file, stat.size <= Self.maximumFileSize else { return nil }
+            guard kind == .file else { return nil }
+            guard stat.size <= Self.maximumFileSize else {
+                throw CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: path])
+            }
             let data = try Data(contentsOf: URL(fileURLWithPath: path))
             guard data.count == stat.size, try LocalFS.lookup(path)?.stat == stat else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN), userInfo: [NSFilePathErrorKey: path])
