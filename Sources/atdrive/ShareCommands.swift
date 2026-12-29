@@ -138,8 +138,32 @@ struct Shares: AsyncParsableCommand {
     @Argument(help: "One share (default: all of them).")
     var path: String?
 
+    @Flag(help: "List private recovery copies, including interrupted transfers.")
+    var privateCopies = false
+
+    @Option(help: "Download a private copy by ID into a new directory under the current directory.")
+    var recover: String?
+
+    func validate() throws {
+        if [path != nil, privateCopies, recover != nil].filter({ $0 }).count > 1 {
+            throw ValidationError("Choose a path, --private-copies or --recover <id>.")
+        }
+    }
+
     func run() async throws {
         let joined = try await Context.load().joined
+        if privateCopies {
+            let copies = try await joined.privateShares()
+            if copies.isEmpty { print("No private recovery copies.") }
+            for copy in copies { print("\(copy.id)  \(copy.name)") }
+            return
+        }
+        if let recover {
+            let file = try await joined.recoverPrivateShare(
+                recover, into: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+            print("Recovered to \(file.path)")
+            return
+        }
         let snapshot = try await joined.update(nil)
         var mine = try await joined.ownShares(in: snapshot)
         var theirs = joined.sharedWithMe(in: snapshot)

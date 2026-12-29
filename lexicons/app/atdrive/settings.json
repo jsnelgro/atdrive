@@ -58,9 +58,14 @@
             "maxLength": 255,
             "description": "Shares: the shared file's or folder's name, for those who open it."
           },
+          "privateMount": {
+            "type": "ref",
+            "ref": "app.atdrive.defs#mount",
+            "description": "In a private-share-<version> recovery record only, alongside name. Owner-only source retained for reconciliation. Keyrings are only written sealed."
+          },
           "file": {
             "type": "boolean",
-            "description": "Shares: it's one file (the space holds just that file), shown as the file rather than a folder."
+            "description": "Shares explicitly distinguish one file (true) from a folder (false). Treat an unspecified legacy kind as a folder."
           }
         }
       }

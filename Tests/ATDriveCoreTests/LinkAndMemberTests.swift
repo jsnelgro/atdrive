@@ -575,7 +575,7 @@ extension JSONValue {
     @Test func unsharingTakesItAwayAndItCanBeSharedAgain() async throws {
         let mount = try await sharedPhotos()
         try await owner.addMembers([bobDID], to: mount)
-        _ = try await bob.add(ShareLinkAddress(space: mount.record.mount!.space))
+        let old = try await bob.add(ShareLinkAddress(space: mount.record.mount!.space))
         #expect(try await contents(bob, "/photos/a.txt") == "aaa")
 
         try await owner.unshare(mount)
@@ -583,8 +583,12 @@ extension JSONValue {
         let folder = try #require(try await owner.tree().locate(DrivePath("/photos")))
         let again = try await owner.share(folder)
         try await owner.addMembers([bobDID], to: again)
-        _ = try await bob.add(ShareLinkAddress(space: again.record.mount!.space))
-        #expect(try await contents(bob, "/photos/a.txt") == "aaa")
+        // The first space remains private for recovery. Its held mount
+        // reserves the old name so the new one cannot replace local files.
+        let accepted = try await bob.add(ShareLinkAddress(space: again.record.mount!.space))
+        #expect(old.id != accepted.id)
+        #expect(try await bob.update(nil).mounts[old.id]?.problem == .access(.notShared))
+        #expect(try await contents(bob, "/\(accepted.name)/a.txt") == "aaa")
     }
 
     /// A shared file opened from its link is the file, in the recipient's drive too.
