@@ -1,8 +1,34 @@
+# The Swift side's checks: tests and builds on Linux and macOS. The web client's are web-ci.yml.
+#
+# Each runs once per change: on a pull request (any base, so stacked ones too), and on main. A
+# branch without a pull request isn't checked by itself: open one, or run this by hand (Actions →
+# CI → Run workflow). A pull request that conflicts with its base isn't either, until it's fixed.
 name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+    # What none of these jobs read. A pull request that changes only these doesn't run them; main
+    # always does. Keep it a list of what to leave out, so that anything new is checked.
+    paths-ignore:
+      - "web/**"
+      - "site/**"
+      - "docs/**"
+      - "**.md"
+      - "scripts/*web*"
+      - "scripts/deploy-site.sh"
+      - ".github/workflows/*web*.yml"
+      - ".github/workflows/site-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Every other run is in a group of its own.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   linux:
@@ -23,18 +49,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Static build (x86_64)
         run: scripts/build-static.sh x86_64
-
-  # The web client (web/): unit tests and the build, then end to end against the reference PDS
-  # in the runner's Chrome.
-  web:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Test, build, and run end to end
-        run: scripts/test-web.sh --e2e
 
   macos:
     runs-on: macos-latest
