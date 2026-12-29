@@ -3,20 +3,7 @@ import Testing
 
 @testable import ATDriveCore
 
-/// Every way of moving has to behave the same, whichever this machine's filesystem would use.
 struct ExclusiveMoveTests {
-    enum Support: CaseIterable {
-        case everything, noExclusiveRename, noneOfThem
-
-        var ways: [ExclusiveMove.Way] {
-            switch self {
-            case .everything: ExclusiveMove.ways
-            case .noExclusiveRename: [{ _, _ in nil }, ExclusiveMove.linkFile, ExclusiveMove.claimFolder]
-            case .noneOfThem: []
-            }
-        }
-    }
-
     private let root: String
 
     init() throws { root = try temporaryDirectory().path }
@@ -36,39 +23,39 @@ struct ExclusiveMoveTests {
     private func names() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: root).sorted() }
 
     /// The `errno` it failed with, or `nil` if it moved.
-    private func move(_ from: String, _ to: String, _ support: Support) -> Int32? {
-        switch ExclusiveMove.move("\(root)/\(from)", to: "\(root)/\(to)", ways: support.ways) {
+    private func move(_ from: String, _ to: String) -> Int32? {
+        switch ExclusiveMove.move("\(root)/\(from)", to: "\(root)/\(to)") {
         case .success: nil
         case .failure(let failure): failure.code
         }
     }
 
-    @Test(arguments: Support.allCases) func movesAFile(_ support: Support) throws {
+    @Test func movesAFile() throws {
         try write("a", "contents")
-        #expect(move("a", "b", support) == nil)
+        #expect(move("a", "b") == nil)
         #expect(try names() == ["b"])
         #expect(read("b") == "contents")
     }
 
-    @Test(arguments: Support.allCases) func movesAFolderWithWhatsInIt(_ support: Support) throws {
+    @Test func movesAFolderWithWhatsInIt() throws {
         try makeFolder("a")
         try write("a/file", "contents")
-        #expect(move("a", "b", support) == nil)
+        #expect(move("a", "b") == nil)
         #expect(try names() == ["b"])
         #expect(read("b/file") == "contents")
     }
 
-    @Test(arguments: Support.allCases) func movesALinkNotWhatItPointsTo(_ support: Support) throws {
+    @Test func movesALinkNotWhatItPointsTo() throws {
         try write("target", "contents")
         try FileManager.default.createSymbolicLink(atPath: "\(root)/a", withDestinationPath: "target")
-        #expect(move("a", "b", support) == nil)
+        #expect(move("a", "b") == nil)
         #expect(try names() == ["b", "target"])
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: "\(root)/b") == "target")
     }
 
     /// Whatever moves, and whatever is there: a folder too, even an empty one.
-    @Test(arguments: Support.allCases, [false, true])
-    func neverReplaces(_ support: Support, movingAFolder: Bool) throws {
+    @Test(arguments: [false, true])
+    func neverReplaces(movingAFolder: Bool) throws {
         if movingAFolder {
             try makeFolder("a")
             try write("a/file", "mine")
@@ -77,16 +64,36 @@ struct ExclusiveMoveTests {
         }
         try write("file", "theirs")
         try makeFolder("folder")
-        for occupied in ["file", "folder"] { #expect(move("a", occupied, support) == EEXIST) }
+        for occupied in ["file", "folder"] { #expect(move("a", occupied) == EEXIST) }
         #expect(try names() == ["a", "file", "folder"])
         #expect(read(movingAFolder ? "a/file" : "a") == "mine")
         #expect(read("file") == "theirs")
     }
 
-    @Test(arguments: Support.allCases) func saysWhyItFailed(_ support: Support) throws {
-        #expect(move("missing", "b", support) == ENOENT)
+    @Test func saysWhyItFailed() throws {
+        #expect(move("missing", "b") == ENOENT)
         try write("a", "contents")
-        #expect(move("a", "nowhere/b", support) == ENOENT)
+        #expect(move("a", "nowhere/b") == ENOENT)
         #expect(try names() == ["a"])
+    }
+
+    @Test(arguments: [EINVAL, ENOSYS, ENOTSUP, EPERM])
+    func unsupportedMovePreservesBothPaths(_ code: Int32) throws {
+        try write("a", "mine")
+        let from = "\(root)/a"
+        let to = "\(root)/b"
+        let result = ExclusiveMove.move(from, to: to) { _, _ in code }
+        #expect(throws: ExclusiveMove.Failure(code: code)) { try result.get() }
+        #expect(try names() == ["a"])
+        #expect(read("a") == "mine")
+
+        let raced = ExclusiveMove.move(from, to: to) { _, _ in
+            try? write("a", "revised")
+            try? write("b", "competing save")
+            return code
+        }
+        #expect(throws: ExclusiveMove.Failure(code: code)) { try raced.get() }
+        #expect(read("a") == "revised")
+        #expect(read("b") == "competing save")
     }
 }
