@@ -809,18 +809,7 @@ public final class JoinedDrive: Sendable {
         case .reuse(let previous):
             written = previous
         case .write(let destination):
-            var record = local.record
-            if !node.isFolder, source.mode != target.mode {
-                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-                    "atdrive-copy-\(UUID().uuidString)")
-                defer { try? FileManager.default.removeItem(at: scratch) }
-                try await source.download(local, to: scratch)
-                let contents = try await target.store(scratch, known: [], progress: nil)
-                record.chunks = contents.chunks
-                record.sha256 = contents.sha256
-                record.size = contents.size
-            }
-            written = try await target.writeCopy(of: record, in: parent, as: name, to: destination)
+            written = try await target.writeCopy(of: .node(local, from: source), in: parent, as: name, to: destination)
         }
         if node.isFolder {
             for child in tree.children(of: node.id) {

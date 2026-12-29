@@ -430,6 +430,12 @@ extension Drive {
         try store(payload, collection: collection, rkey: rkey, chunks: nil, using: keys.value.writable())
     }
 
+    func stored<Payload: Encodable>(_ payload: Payload, collection: String, rkey: String, using access: WritableDrive)
+        throws -> JSONValue
+    {
+        try store(payload, collection: collection, rkey: rkey, chunks: nil, using: access)
+    }
+
     /// Such a record, read back; `nil` if it doesn't read here.
     func read<Payload: Decodable>(_ value: JSONValue?, as type: Payload.Type, collection: String, rkey: String)
         -> Payload?
