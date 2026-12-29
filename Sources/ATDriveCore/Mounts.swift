@@ -804,13 +804,9 @@ public final class JoinedDrive: Sendable {
         } else if source.mode == target.mode {
             written = try await target.writeCopy(of: local.record, id: id, in: parent, as: name)
         } else {
-            let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-                "atdrive-copy-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: scratch) }
-            try await source.download(local, to: scratch)
-            let uploaded = try await target.upload(
-                scratch, as: name, in: parent, modified: local.record.modifiedDate)
-            written = uploaded
+            written = try await source.withPrivateCopy(of: local) { scratch in
+                try await target.upload(scratch, as: name, in: parent, modified: local.record.modifiedDate)
+            }
         }
         return written
     }

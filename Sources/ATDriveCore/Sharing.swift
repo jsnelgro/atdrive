@@ -173,11 +173,9 @@ extension JoinedDrive {
                 return
             }
         } else {
-            let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-                "atdrive-share-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: scratch) }
-            try await home.download(node, to: scratch)
-            written = try await target.upload(scratch, as: node.name, in: parent, modified: node.record.modifiedDate)
+            written = try await home.withPrivateCopy(of: node) { scratch in
+                try await target.upload(scratch, as: node.name, in: parent, modified: node.record.modifiedDate)
+            }
         }
         guard node.isFolder else { return }
         for child in tree.children(of: node.id) {
