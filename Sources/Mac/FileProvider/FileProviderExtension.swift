@@ -85,8 +85,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 progress.totalUnitCount = Int64(max(node.record.size ?? 0, 1))
                 let destination = try temporaryFile()
-                try await drive.download(node, to: destination) { done, _ in
-                    progress.completedUnitCount = Int64(done)
+                try await index.download(view, to: destination) {
+                    try await drive.download(node, to: destination) { done, _ in
+                        progress.completedUnitCount = Int64(done)
+                    }
                 }
                 completionHandler(destination, view.item(node), nil)
             } catch {

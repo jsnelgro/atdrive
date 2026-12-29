@@ -6,9 +6,9 @@
     @testable import ATDriveFileProvider
 
     struct DriveIndexTests {
-        private func input(_ did: String, spotlight: Bool = false) -> DriveIndex.Input {
+        private func input(_ did: String, spotlight: Bool = false, binding: Data = Data()) -> DriveIndex.Input {
             let service = URL(string: "https://example.invalid")!
-            let login = DriveIndex.Login(did: did, service: service, binding: Data())
+            let login = DriveIndex.Login(did: did, service: service, binding: binding)
             return DriveIndex.Input(login: login, settings: SpacesSettings(), spotlight: spotlight) {
                 JoinedDrive(home: Drive(client: XRPCClient(service: service), owner: did, mode: .plain), access: nil)
             }
@@ -147,6 +147,47 @@
             await #expect(throws: CocoaError.self) { _ = try await index.refresh() }
             let view = await index.current
             #expect(view == nil)
+        }
+
+        enum DownloadEnd: CaseIterable { case unchanged, logout, login, stop }
+
+        @Test(arguments: DownloadEnd.allCases)
+        func aDownloadBelongsToTheLoginThatStartedIt(_ end: DownloadEnd) async throws {
+            let account = Locked<DriveIndex.Input?>(input("did:plc:first"))
+            let next = input("did:plc:first", binding: Data([1]))
+            let index = DriveIndex(
+                load: {
+                    guard let input = account.value else { throw CocoaError(.fileReadNoSuchFile) }
+                    return input
+                },
+                update: { drive, _ in try Self.listing("download", drive: drive) })
+            let view = try await index.refresh()
+            let destination = try temporaryDirectory().appendingPathComponent("download")
+            let bytes = Data("private".utf8)
+            let (waiting, signal) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
+            let request = Task {
+                try await index.download(view, to: destination) {
+                    await withCheckedContinuation { signal.yield($0) }
+                    try bytes.write(to: destination)
+                }
+            }
+            var iterator = waiting.makeAsyncIterator()
+            let release = await iterator.next()
+            switch end {
+            case .unchanged: break
+            case .logout: account.update { $0 = nil }
+            case .login: account.update { $0 = next }
+            case .stop: await index.stop()
+            }
+            release?.resume()
+            let result = await request.result
+            if end == .unchanged {
+                try result.get()
+                #expect(try Data(contentsOf: destination) == bytes)
+            } else {
+                #expect(throws: (any Error).self) { try result.get() }
+                #expect(!FileManager.default.fileExists(atPath: destination.path))
+            }
         }
 
         @Test func retainedItemKeepsItsSpotlightAttributesAndMetadata() async throws {

@@ -162,8 +162,8 @@ actor DriveIndex {
         }
     }
 
-    /// The extension is going: whatever waits for a listing fails.
-    func stop() { cutRefresh(.abandoned) }
+    /// Invalidate outstanding views too, including downloads still in flight.
+    func stop() { changeLogin(to: nil) }
 
     private func cutRefresh(_ end: Flight.End) {
         guard let flight else { return }
@@ -183,6 +183,20 @@ actor DriveIndex {
         let result = try await operation()
         try requireLogin(view)
         return result
+    }
+
+    /// The extension reserves a fresh URL for each request. Finder may only receive
+    /// that file if the original login still owns the view after the last await.
+    func download(_ view: View, to destination: URL, _ operation: () async throws -> Void) async throws {
+        try requireLogin(view)
+        do {
+            try await operation()
+            try Task.checkCancellation()
+            try requireLogin(view)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
     }
 
     private func requireLogin(_ view: View) throws {
@@ -432,10 +446,14 @@ extension DriveIndex {
     private func text(of node: Node?, in view: View) async throws -> String? {
         guard let node else { return nil }
         try requireLogin(view)
+        let limit = IgnoreRules.maximumFileSize
+        guard (node.record.size ?? 0) <= limit else { throw CocoaError(.fileReadTooLarge) }
         if let known = ignoreTexts[node.cid] { return known }
-        guard (node.record.size ?? 0) <= IgnoreRules.maximumFileSize else { return nil }
         var data = Data()
-        try await view.drive.read(node) { data += $0 }
+        try await view.drive.read(node) { chunk in
+            guard chunk.count <= limit - data.count else { throw CocoaError(.fileReadTooLarge) }
+            data += chunk
+        }
         try requireLogin(view)
         let text = String(decoding: data, as: UTF8.self)
         rememberIgnoreText(text, for: node.cid)
