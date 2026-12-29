@@ -34,10 +34,11 @@ enum ExclusiveMove {
         return unsupported.contains(code) ? nil : .failure(Failure(code: code))
     }
 
-    /// A file: `link` never replaces anything, so the file gets its new name, then loses the old.
+    /// A file: `linkat` never replaces anything, so the file gets its new name, then loses the old.
+    /// (Not `link`: on a Mac it links what a symlink points to, not the symlink.)
     static let linkFile: Way = { from, to in
         guard !LocalFS.isFolder(from) else { return nil }
-        guard link(from, to) == 0 else {
+        guard linkat(AT_FDCWD, from, AT_FDCWD, to, 0) == 0 else {
             let code = errno
             // EPERM: no hard links here (exFAT), or not to a file of someone else's.
             return code == EPERM || unsupported.contains(code) ? nil : .failure(Failure(code: code))
