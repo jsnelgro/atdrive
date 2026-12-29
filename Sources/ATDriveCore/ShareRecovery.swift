@@ -130,7 +130,8 @@ extension Drive {
             previous == nil ? .create : .update, node: previous?.0.id ?? tids.next(), record: record,
             previous == nil ? .created : .edited, prev: previous?.1.version)
         let stage = ShareStage(source: source.id, version: write.versionID)
-        write.record?.transfer = CopyOrigin(source, operation: share.spaceKey).receipt(version: write.versionID)
+        write.record?.transfer = CopyOrigin(source, operation: share.spaceKey, source: source.id)
+            .receipt(version: write.versionID)
         let recovery = try keepPrivate(info, name: source.name, version: write.versionID)
         try await apply(writes(for: write) + stage.begin(replacing: previous?.1) + [recovery])
     }

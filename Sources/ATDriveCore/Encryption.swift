@@ -478,28 +478,18 @@ extension Drive {
     /// and node switch to them in one write, and only then are the old ones deleted, so the list
     /// is whole at every moment.
     private func restore(_ group: Survey.Contents, known: inout Set<String>) async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("atdrive-convert-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: file.path]) }
-        defer { try? FileManager.default.removeItem(at: file) }
-        let handle = try FileHandle(forWritingTo: file)
-        var hasher = SHA256()
-        var size = 0
-        do {
+        let contents = try await withPrivateScratch { handle in
+            var hasher = SHA256()
             try await readChunks(group.chunks, of: group.name, local: nil) { data in
                 hasher.update(data: data)
-                size += data.count
                 try handle.write(contentsOf: data)
             }
-            try handle.close()
-        } catch {
-            try? handle.close()
-            throw error
+            if let expected = group.sha256, hasher.finalize().hexString != expected {
+                throw ATDriveError.integrity("\(group.name) doesn't match its SHA-256")
+            }
+        } use: { file in
+            try await store(file, known: known, progress: nil)
         }
-        if let expected = group.sha256, hasher.finalize().hexString != expected {
-            throw ATDriveError.integrity("\(group.name) doesn't match its SHA-256")
-        }
-        let contents = try await store(file, known: known, progress: nil)
         known.formUnion(contents.uploaded)
         known.formUnion(contents.reused)
 
