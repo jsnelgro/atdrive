@@ -21,10 +21,6 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   hit a real PDS only when enabled: `OAuthLiveTests` with `ATDRIVE_LIVE_HANDLE`, the others with
   `ATDRIVE_LIVE_STATE` (and `ATDRIVE_LIVE_STATE_B`, a second account, for sharing): a folder
   `ATDRIVE_STATE_DIR=<folder> atdrive login <handle>` saved a session to.
-- CI (`.github/workflows/`) runs on pull requests and `main`, not on branches without one:
-  `ci.yml` (Swift, Linux and macOS) skips pull requests that change only what it doesn't read
-  (`paths-ignore`), and `web-ci.yml` (`scripts/test-web.sh`) runs for what the web client is built
-  from (`paths`). If either starts reading a new folder, update its list.
 - `scripts/build.sh`: release binary at `build/atdrive`. The Swift runtime is static on Linux.
 - `scripts/build-static.sh`: fully static Linux binaries (musl, Swift's Static Linux SDK, x86_64
   and aarch64) packed into `dist/`, as released. Needs a Swift 6.4.x toolchain listed in the script
@@ -57,6 +53,10 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   it's asked on, so sign-in works on every Preview's URL. `scripts/deploy-site.sh`: the product
   page at atdrive.app (`site/`, static files with no build; `site-deploy.yml`, on each push to
   `main` that changes it).
+- CI (`.github/workflows/`) runs on pull requests and `main`, not on branches without one:
+  `ci.yml` (Swift, Linux and macOS) skips pull requests that change only what it doesn't read
+  (`paths-ignore`), and `web-ci.yml` (`scripts/test-web.sh`) runs for what the web client is built
+  from (`paths`). If either starts reading a new folder, update its list.
 - `scripts/build-app.sh` / `scripts/run-app.sh` (macOS): build `build/ATDrive.app` (and install
   and launch it). Signing needs an Apple Development certificate; `ALLOW_ADHOC=1` builds
   without one (it can't add the drive to Finder).
