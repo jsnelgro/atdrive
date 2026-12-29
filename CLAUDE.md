@@ -53,6 +53,10 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   it's asked on, so sign-in works on every Preview's URL. `scripts/deploy-site.sh`: the product
   page at atdrive.app (`site/`, static files with no build; `site-deploy.yml`, on each push to
   `main` that changes it).
+- CI (`.github/workflows/`) runs on pull requests and `main`, not on branches without one:
+  `ci.yml` (Swift, Linux and macOS) skips pull requests that change only what it doesn't read
+  (`paths-ignore`), and `web-ci.yml` (`scripts/test-web.sh`) runs for what the web client is built
+  from (`paths`). If either starts reading a new folder, update its list.
 - `scripts/build-app.sh` / `scripts/run-app.sh` (macOS): build `build/ATDrive.app` (and install
   and launch it). Signing needs an Apple Development certificate; `ALLOW_ADHOC=1` builds
   without one (it can't add the drive to Finder).
