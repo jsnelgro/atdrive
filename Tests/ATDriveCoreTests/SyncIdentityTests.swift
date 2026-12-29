@@ -9,6 +9,17 @@ import Testing
         Node(id: id, cid: id, record: NodeRecord(name: "entry", parent: parent, kind: folder ? .folder : .file))
     }
 
+    @Test func aSnapshotCannotBindATemporaryPlanKey() throws {
+        let key = PlanID(temporaryID("folder"))
+        var ids = SyncIdentities(DriveTree([node(key.value), node("folder")]))
+        #expect(ids[key] == nil)
+        #expect(ids.current(key) == nil)
+        try ids.remember(node("new"), as: key)
+        #expect(ids[key]?.id == "new")
+        #expect(ids[PlanID("folder")]?.id == "folder")
+        #expect(ids.planID(for: try #require(SyncIdentities.RemoteID("new"))) == key)
+    }
+
     @Test func anUncreatedParentIsNeverTheRoot() throws {
         var ids = SyncIdentities(DriveTree([]))
         let parent = PlanID(temporaryID("photos"))

@@ -1,22 +1,29 @@
 /// A plan keeps referring to an item by its initial key, even when it has
 /// moved to a new space twice. Only resolved IDs may leave the sync pass.
 struct SyncIdentities {
+    /// Constructed only by PlanID, after ruling out a drive ID.
+    struct TemporaryID: Hashable {
+        let value: String
+
+        fileprivate init(_ value: String) { self.value = value }
+    }
+
     enum PlanID: Hashable {
         case existing(RemoteID)
-        case temporary(String)
+        case temporary(TemporaryID)
 
         init(_ value: String) {
             if let id = RemoteID(value) {
                 self = .existing(id)
             } else {
-                self = .temporary(value)
+                self = .temporary(TemporaryID(value))
             }
         }
 
         var value: String {
             switch self {
             case .existing(let id): return id.value
-            case .temporary(let local): return local
+            case .temporary(let local): return local.value
             }
         }
     }
@@ -45,15 +52,18 @@ struct SyncIdentities {
         }
     }
 
-    // Keep the snapshot's copy-on-write dictionary until the first change.
-    // Only this type indexes it, always by a plan key.
-    private var nodes: [String: Node]
+    private var nodes: [PlanID: Node] = [:]
     private var moved: [RemoteID: PlanID] = [:]
 
-    init(_ tree: DriveTree) { nodes = tree.nodes }
+    init(_ tree: DriveTree) {
+        nodes.reserveCapacity(tree.nodes.count)
+        for (key, node) in tree.nodes {
+            guard let id = RemoteID(key) else { continue }
+            nodes[.existing(id)] = node
+        }
+    }
 
-    subscript(_ key: PlanID) -> Node? { nodes[key.value] }
-    var currentNodes: [Node] { Array(nodes.values) }
+    subscript(_ key: PlanID) -> Node? { nodes[key] }
 
     func current(_ key: PlanID) -> RemoteID? {
         // A held item may exist only in the previous checkpoint.
@@ -88,7 +98,7 @@ struct SyncIdentities {
         if let other = moved[id], other != key {
             throw ATDriveError.integrity("two sync entries point to the same node")
         }
-        if let existing = nodes[id.value], id.value != key.value, existing.id == id.value {
+        if let existing = nodes[.existing(id)], .existing(id) != key, existing.id == id.value {
             throw ATDriveError.integrity("replacement ID already exists")
         }
         return Assignment(key: key, node: node, id: id)
@@ -96,8 +106,8 @@ struct SyncIdentities {
 
     private mutating func assign(_ change: Assignment) {
         if let old = self[change.key], let previous = RemoteID(old.id) { moved[previous] = nil }
-        nodes[change.key.value] = change.node
-        if change.key.value != change.id.value { moved[change.id] = change.key }
+        nodes[change.key] = change.node
+        if change.key != .existing(change.id) { moved[change.id] = change.key }
     }
 
     mutating func remember(_ node: Node, as key: PlanID) throws {
