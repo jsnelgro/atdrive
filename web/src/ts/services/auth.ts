@@ -250,18 +250,21 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
   },
 
   'auth:signOut': async () => {
+    const did = await accounts.get('current').catch(() => undefined)
     try {
-      const did = await accounts.get('current')
       if (did) await oauth().revoke(did)
     } catch {
       // Revoking is a courtesy: what matters is that nothing stays here.
     }
+    // No longer signed in, before anything is wiped: a tab that's still opening the local
+    // database is refused from here on, rather than filling it again.
+    await accounts.del('current').catch(() => {})
     signedOut = true
     current = undefined
     client = undefined
     // The local database and the chunk cache (wherever the database is open: another tab's
     // worker may own it).
-    await wipeStore().catch((e: unknown) => console.warn('the local database wasn\'t wiped:', e))
+    await wipeStore(did ?? null).catch((e: unknown) => console.warn('the local database wasn\'t wiped:', e))
     const closing = db
     db = undefined
     ;(await closing)?.close()

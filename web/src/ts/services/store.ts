@@ -51,8 +51,8 @@ export function guard<A, R>(f: (args: A) => Promise<R>): (args: A) => Promise<R 
   }
 }
 
-/** Signing out: everything kept goes, and caching stops. */
-export async function wipeStore(): Promise<void> {
+/** Signing `account` out (`null` if no one is signed in): everything kept goes, and caching stops. */
+export async function wipeStore(account: string | null): Promise<void> {
   enableCache(false)
-  await call('wipe', undefined)
+  await call('wipe', { account })
 }

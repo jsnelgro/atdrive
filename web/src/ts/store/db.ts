@@ -106,8 +106,13 @@ const handlers = {
       ops.keep(sql, a.keep)
       return { evicted: await evict(sql, 0) }
     }),
-  wipe: (sql: Sql) =>
-    writeForSession(sql, async () => {
+  // Signing out. A tab may do that before it has a session (it's still opening the database, just
+  // after a reload), so it says whose data goes. Only what's another account's stays: that one
+  // signed in since. `null`: no one is signed in, so nothing here is anyone's.
+  wipe: (sql: Sql, a: { account: string | null }) =>
+    writing(async () => {
+      const owner = ops.account(sql)
+      if (a.account !== null && owner !== undefined && owner !== a.account) throw stale()
       const previous = ops.session(sql)
       ops.wipe(sql)
       invalidate(previous)
@@ -145,6 +150,10 @@ const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 let indexing = 0
 
 export type Op = keyof typeof handlers
+/** These name an account in their arguments: they start and end a session. All the others work
+ * within one. */
+type SessionOp = 'open' | 'wipe'
+const isSessionOp = (op: Op): op is SessionOp => op === 'open' || op === 'wipe'
 type Args<O extends Op> = Parameters<(typeof handlers)[O]>[1]
 type Result<O extends Op> = Awaited<ReturnType<(typeof handlers)[O]>>
 
@@ -239,7 +248,7 @@ async function run<O extends Op>(op: O, args: Args<O>, session?: string): Promis
 
 /** The same checks apply locally, across tabs and on replay after a leader change. */
 export async function execute<O extends Op>(sql: Sql, op: O, args: Args<O>, session?: string): Promise<Result<O>> {
-  if (op !== 'open' && (!session || ops.session(sql) !== session)) throw stale()
+  if (!isSessionOp(op) && (!session || ops.session(sql) !== session)) throw stale()
   const result = await (handlers[op] as (sql: Sql, a: Args<O>) => unknown)(sql, args)
   if (op !== 'wipe' && ops.session(sql) !== (op === 'open' ? result : session)) throw stale()
   return result as Result<O>
@@ -258,7 +267,7 @@ function send(id: number, p: Pending) {
 /** Runs `op` on the database, wherever it is. */
 export async function call<O extends Op>(op: O, args: Args<O>): Promise<Result<O>> {
   const session = current
-  if (op === 'open' || op === 'wipe') {
+  if (isSessionOp(op)) {
     current = undefined
     generation++
   }

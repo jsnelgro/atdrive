@@ -86,15 +86,48 @@ describe('store ownership', () => {
     await expect(queued).rejects.toThrow(/session changed/)
     await expect(execute(sql, 'setPin', { id: 'late', on: true }, a)).rejects.toThrow(/session changed/)
     await expect(execute(sql, 'spaces', undefined, a)).rejects.toThrow(/session changed/)
-    await expect(execute(sql, 'wipe', undefined, a)).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'wipe', alice, a)).rejects.toThrow(/session changed/)
     expect(await execute(sql, 'pins', undefined, b)).toEqual([])
     expect(await execute(sql, 'spaces', undefined, b)).toEqual([])
+  })
+
+  describe('signing out', () => {
+    const pin = { id: 'secret plans', on: true }
+    const pinned = async (account: { account: string }) => execute(sql, 'setPin', pin, await execute(sql, 'open', account))
+
+    it('wipes the account’s data from a tab that has no session yet', async () => {
+      await pinned(alice)
+      await execute(sql, 'wipe', alice)
+      expect(ops.pins(sql)).toEqual([])
+      expect(ops.account(sql)).toBeUndefined()
+    })
+
+    it('wipes after an open that was already on its way', async () => {
+      await pinned(alice)
+      const opening = execute(sql, 'open', alice).catch(() => 'refused')
+      await execute(sql, 'wipe', alice)
+      await opening
+      expect(ops.pins(sql)).toEqual([])
+      expect(ops.session(sql)).toBeUndefined()
+    })
+
+    it('wipes whatever is here when no one is signed in', async () => {
+      await pinned(alice)
+      await execute(sql, 'wipe', { account: null })
+      expect(ops.pins(sql)).toEqual([])
+    })
+
+    it('leaves the data of someone who signed in since', async () => {
+      await pinned(bob)
+      await expect(execute(sql, 'wipe', alice)).rejects.toThrow(/session changed/)
+      expect(ops.pins(sql)).toEqual([pin.id])
+    })
   })
 
   it('keeps a session across leadership changes and rotates it on sign-out', async () => {
     const first = await execute(sql, 'open', alice)
     expect(await execute(sql, 'open', alice)).toBe(first)
-    await execute(sql, 'wipe', undefined, first)
+    await execute(sql, 'wipe', alice, first)
     const second = await execute(sql, 'open', alice)
     expect(second).not.toBe(first)
     await expect(execute(sql, 'put', { key: 'old', value: 1 }, first)).rejects.toThrow(/session changed/)
