@@ -72,7 +72,40 @@ actor DriveIndex {
     private let update: @Sendable (JoinedDrive, JoinedSnapshot?) async throws -> JoinedSnapshot
     private var login: Login?
     private var accountID = UUID()
-    private var flight: (id: UUID, settings: SpacesSettings?, spotlight: Bool, task: Task<View, Error>)?
+
+    /// One refresh, which every request waiting for a listing shares.
+    private final class Flight {
+        /// Why it was cut short, which decides what those waiting for it do.
+        enum End {
+            /// The drive was written to, or the settings changed: its listing would be old news.
+            /// They wait for a new one instead.
+            case superseded
+            /// There's no one to list the drive for any more: signed out, or the extension is
+            /// going. They fail.
+            case abandoned
+        }
+
+        let id: UUID
+        let settings: SpacesSettings?
+        let spotlight: Bool
+        let task: Task<View, Error>
+        /// `nil` unless it was cut short: then the task's own result stands.
+        private(set) var end: End?
+
+        init(id: UUID, input: Input, task: Task<View, Error>) {
+            self.id = id
+            settings = input.settings
+            spotlight = input.spotlight
+            self.task = task
+        }
+
+        func cut(_ end: End) {
+            self.end = end
+            task.cancel()
+        }
+    }
+
+    private var flight: Flight?
 
     init(
         load: @escaping @Sendable () throws -> Input = { try Input.load() },
@@ -103,7 +136,7 @@ actor DriveIndex {
 
     private func changeLogin(to next: Login?) {
         guard next != login else { return }
-        invalidateRefresh()
+        cutRefresh(.abandoned)
         login = next
         accountID = UUID()
         cachedDrive = nil
@@ -129,20 +162,24 @@ actor DriveIndex {
         }
     }
 
-    func invalidateRefresh() {
+    /// The extension is going: whatever waits for a listing fails.
+    func stop() { cutRefresh(.abandoned) }
+
+    private func cutRefresh(_ end: Flight.End) {
         guard let flight else { return }
-        flight.task.cancel()
+        flight.cut(end)
         self.flight = nil
         // update() also fills caches on JoinedDrive itself. A late completion
         // must not mutate the instance used by the next refresh.
         cachedDrive = nil
     }
 
-    /// A refresh may have started either before the write or during it.
+    /// A refresh may have started either before the write or during it. Neither may be taken for
+    /// the drive after it, so both are superseded.
     func write<T: Sendable>(_ view: View, _ operation: () async throws -> T) async throws -> T {
         try requireLogin(view)
-        invalidateRefresh()
-        defer { if accountID == view.accountID { invalidateRefresh() } }
+        cutRefresh(.superseded)
+        defer { if accountID == view.accountID { cutRefresh(.superseded) } }
         let result = try await operation()
         try requireLogin(view)
         return result
@@ -153,29 +190,54 @@ actor DriveIndex {
         guard view.accountID == accountID else { throw NSFileProviderError(.notAuthenticated) }
     }
 
+    /// The drive as it is now. A write by another request while this one waits doesn't fail it:
+    /// it waits for the listing after that. It ends, as a request writes only once it has its
+    /// listing, so those under way run out.
     func refresh() async throws -> View {
-        let view = try await refreshTask().value
-        guard current?.id == view.id else { throw CancellationError() }
-        return view
+        _ = try input()
+        let account = accountID
+        while true {
+            try Task.checkCancellation()
+            let flight = try joinRefresh()
+            // Signed in as someone else while this waited: not whom it asked about.
+            guard accountID == account else { throw CancellationError() }
+            let result = await flight.task.result
+            switch flight.end {
+            case .superseded: continue
+            case .abandoned:
+                _ = try result.get()
+                throw CancellationError()
+            case nil:
+                let view = try result.get()
+                guard accountID == account else { throw CancellationError() }
+                return view
+            }
+        }
     }
 
-    func refreshTask() throws -> Task<View, Error> {
+    func refreshTask() throws -> Task<View, Error> { try joinRefresh().task }
+
+    /// The refresh under way, if it's for what's asked now, or a new one.
+    private func joinRefresh() throws -> Flight {
         let input = try input()
         if let flight, flight.settings == input.settings, flight.spotlight == input.spotlight {
-            return flight.task
+            return flight
         }
-        invalidateRefresh()
+        cutRefresh(.superseded)
         let id = UUID()
-        let task = Task { try await fetch(input, id: id) }
-        flight = (id, input.settings, input.spotlight, task)
-        return task
+        let started = Flight(id: id, input: input, task: Task { try await fetch(input, id: id) })
+        flight = started
+        return started
     }
 
     private func checkOwner(_ id: UUID) throws {
         guard flight?.id == id else { throw CancellationError() }
         let live = try input()
-        guard let flight, flight.id == id, live.settings == flight.settings, live.spotlight == flight.spotlight
-        else { throw CancellationError() }
+        guard let flight, flight.id == id else { throw CancellationError() }
+        guard live.settings == flight.settings, live.spotlight == flight.spotlight else {
+            cutRefresh(.superseded)
+            throw CancellationError()
+        }
     }
 
     private func fetch(_ input: Input, id: UUID) async throws -> View {

@@ -67,6 +67,72 @@
             #expect((previous == nil) == changeAccount)
         }
 
+        /// What cuts a refresh short decides what a request waiting for it gets.
+        enum Interruption: CaseIterable { case write, settings, stop, login }
+
+        @Test(arguments: Interruption.allCases)
+        func aWaitingRequestFailsOnlyWhenThereIsNothingToList(_ interruption: Interruption) async throws {
+            let source = Locked(input("did:plc:first"))
+            let calls = Locked(0)
+            let (waiting, signal) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
+            let index = DriveIndex(
+                load: { source.value },
+                update: { drive, _ in
+                    let call = calls.update {
+                        $0 += 1
+                        return $0
+                    }
+                    if call == 2 { await withCheckedContinuation { signal.yield($0) } }
+                    return try Self.listing("revision-\(call)", drive: drive)
+                })
+            let first = try await index.refresh()
+            let request = Task { try await index.refresh() }
+            var iterator = waiting.makeAsyncIterator()
+            let release = await iterator.next()
+            switch interruption {
+            case .write: try await index.write(first) {}
+            case .settings: source.update { $0 = input("did:plc:first", spotlight: true) }
+            case .stop: await index.stop()
+            case .login: source.update { $0 = input("did:plc:second") }
+            }
+            release?.resume()
+            let result = await request.result
+            switch interruption {
+            case .write, .settings:
+                let view = try result.get()
+                #expect(view.tree.nodes["folder"]?.name == "revision-3")
+            case .stop, .login:
+                #expect(throws: CancellationError.self) { try result.get() }
+            }
+        }
+
+        /// Requests that each list the drive and then write to it, as Finder's do, all at once.
+        @Test func writesAtOnceDoNotFailEachOther() async throws {
+            let source = input("did:plc:first")
+            let calls = Locked(0)
+            let index = DriveIndex(
+                load: { source },
+                update: { drive, _ in
+                    let call = calls.update {
+                        $0 += 1
+                        return $0
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                    return try Self.listing("revision-\(call)", drive: drive)
+                })
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for request in 0..<8 {
+                    group.addTask {
+                        for _ in 0..<5 {
+                            let view = try await index.refresh()
+                            try await index.write(view) { try await Task.sleep(for: .milliseconds(request)) }
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+        }
+
         @Test func logoutWhileWaitingWithoutAnotherRefresh() async throws {
             let account = Locked<DriveIndex.Input?>(input("did:plc:first"))
             let index = DriveIndex(

@@ -23,7 +23,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     func invalidate() {
-        Task { await index.invalidateRefresh() }
+        Task { await index.stop() }
         logger.info("invalidated")
     }
 
