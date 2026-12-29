@@ -88,6 +88,11 @@ struct CopyPlan: Sendable {
             {
                 return .reuse(copy)
             }
+            // Only a private return home may create another version of a
+            // staged copy. A share must restart in a fresh space instead.
+            if case .share = transfer {
+                throw ATDriveError.mountUnavailable(path: name, why: "the staged share has changed")
+            }
             return .write(.replace(Replacement(copy, origin: origin)))
         }
         let id: String

@@ -139,7 +139,7 @@ extension JoinedDrive {
     public func addMembers(_ dids: [String], to mount: Node, allowingChangedKeys: Bool = false) async throws
         -> [InviteFailure]
     {
-        let (info, share) = try await ownShare(mount)
+        let (info, share) = try await publishedShare(mount)
         if case .members = try await home.client.getSpacePolicy(info.space) {
         } else {
             // Unshared since (`personalspace`): members again, link off.

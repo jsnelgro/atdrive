@@ -44,9 +44,18 @@ import Testing
         #expect(throws: ATDriveError.self) { try CopyPlan(file, existing: [unrelated]) }
     }
 
-    @Test func onlyAVerifiedCopyCanBeReplaced() throws {
+    @Test func supersededShareCannotBecomeHistory() throws {
         let previous = staged("source", operation: "space", from: "source")
         let plan = try CopyPlan(.share(spaceKey: "space"), existing: [previous])
+        #expect(throws: ATDriveError.self) {
+            try plan.decide(source(version: "v2"), in: nil, as: "entry", nextID: { "unused" })
+        }
+        #expect(throws: ATDriveError.self) { try CopyPlan(.share(spaceKey: "other"), existing: [previous]) }
+    }
+
+    @Test func onlyAVerifiedReturnCanBeReplaced() throws {
+        let previous = staged("source", operation: "space", from: "source")
+        let plan = try CopyPlan(.returnFolder(root: "space"), existing: [previous])
         guard case .reuse(let copy) = try plan.decide(source(), in: nil, as: "entry", nextID: { "unused" }),
             case .write(.replace(let edit)) = try plan.decide(
                 source(version: "v2"), in: nil, as: "entry", nextID: { "unused" })
@@ -57,6 +66,6 @@ import Testing
         #expect(copy == previous)
         #expect(edit.node == previous)
         #expect(edit.origin.revision == "v2")
-        #expect(throws: ATDriveError.self) { try CopyPlan(.share(spaceKey: "other"), existing: [previous]) }
+        #expect(throws: ATDriveError.self) { try CopyPlan(.returnFolder(root: "other"), existing: [previous]) }
     }
 }

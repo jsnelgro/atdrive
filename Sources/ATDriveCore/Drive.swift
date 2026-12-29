@@ -316,14 +316,14 @@ public final class Drive: Sendable {
     public func download(_ node: Node, to destination: URL, previous: URL? = nil, progress: Progress? = nil)
         async throws
     {
+        // A short name even for a destination already at NAME_MAX. Keep the
+        // descriptor we exclusively created so overlapping downloads never
+        // truncate or remove one another's work.
         let partial = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).atdrive-partial")
-        guard FileManager.default.createFile(atPath: partial.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path])
-        }
+            .appendingPathComponent(".\(UUID().uuidString)\(SyncIgnore.partialSuffix)")
+        let handle = try createPartial(at: partial)
         var finished = false
         defer { if !finished { try? FileManager.default.removeItem(at: partial) } }
-        let handle = try FileHandle(forWritingTo: partial)
         do {
             try await read(node, previous: previous, progress: progress) { try handle.write(contentsOf: $0) }
             try handle.close()
@@ -537,18 +537,45 @@ public final class Drive: Sendable {
 
     var spaceKey: String { String(space.split(separator: "/").last!) }
 
+    /// A copy is either a new container or a node read from a specific drive.
+    /// Callers cannot supply converted chunks stripped of their write access.
+    enum CopySource {
+        case folder
+        case node(Node, from: Drive)
+    }
+
     /// A move creates a fresh node. A transfer can replace only a previous
     /// copy validated by the plan. Its history and receipt are stamped together.
-    func writeCopy(of record: NodeRecord, in parent: String?, as name: String, to destination: CopyPlan.Write)
+    func writeCopy(of input: CopySource, in parent: String?, as name: String, to destination: CopyPlan.Write)
         async throws -> Node
     {
         try DrivePath.validate(name: name)
-        var copy = NodeRecord(
-            name: name, parent: parent, kind: record.kind, size: record.size, sha256: record.sha256,
-            chunks: record.chunks)
-        copy.createdAt = record.createdAt
-        copy.modifiedAt = record.modifiedAt
-        copy.mount = record.mount
+        let access = try keys.value.writable()
+        var copy: NodeRecord
+        switch input {
+        case .folder:
+            copy = NodeRecord(name: name, parent: parent, kind: .folder)
+        case .node(let node, let source):
+            let record = node.record
+            copy = NodeRecord(
+                name: name, parent: parent, kind: record.kind, size: record.size, sha256: record.sha256,
+                chunks: record.chunks)
+            copy.createdAt = record.createdAt
+            copy.modifiedAt = record.modifiedAt
+            copy.mount = record.mount
+            let reading = try source.keys.value.writable()
+            if !node.isFolder, (reading.keyring == nil) != (access.keyring == nil) {
+                let contents = try await source.withPrivateCopy(of: node) { file in
+                    try source.keys.value.validate(reading)
+                    return try await store(file, known: [], progress: nil, using: access)
+                }
+                try source.keys.value.validate(reading)
+                try keys.value.validate(contents.access)
+                copy.chunks = contents.chunks
+                copy.sha256 = contents.sha256
+                copy.size = contents.size
+            }
+        }
         let write: NodeWrite
         switch destination {
         case .fresh:
@@ -560,7 +587,7 @@ public final class Drive: Sendable {
                 .edit, node: prior.node.id, record: copy, prev: prior.node.record.version, newContents: true,
                 origin: prior.origin)
         }
-        return try await commit(write)
+        return try await commit(write, using: access)
     }
 
     struct CopyOrigin {
@@ -890,4 +917,15 @@ public struct DriveChanges: Sendable {
     }
 
     public var revision: String? { commit?.rev }
+}
+
+/// Never opens a file that's already there. The partial becomes the download, so it's made with
+/// the permissions of any new file: 0666, less what the umask takes away.
+private func createPartial(at partial: URL) throws -> FileHandle {
+    let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
+    guard descriptor >= 0 else {
+        let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path, NSUnderlyingErrorKey: cause])
+    }
+    return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 }

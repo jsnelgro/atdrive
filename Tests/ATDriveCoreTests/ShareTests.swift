@@ -157,6 +157,9 @@ import Testing
         let after = try await restarted.update(nil)
         let shared = try #require(after.mounts[mount.id]?.snapshot)
         #expect(mount.id == pending.id)
+        #expect(mount.record.mount?.space != pending.record.mount?.space)
+        #expect(shared.history.versions.count == 5)
+        #expect(shared.history.versions.values.allSatisfy { $0.record.change == .created })
         #expect(after.home.tree.nodes[mount.id]?.record.transfer == nil)
         #expect(shared.tree.nodes.count == 5)
         #expect(shared.tree.nodes[original.id]?.record.sha256 == updated.record.sha256)
@@ -213,7 +216,7 @@ import Testing
         await #expect(throws: SharingError.self) { try await joined.share(inside) }
     }
 
-    /// Unsharing makes it an ordinary folder again, where it was, and deletes the share's space.
+    /// Unsharing restores the folder and keeps a private recovery copy.
     @Test func unsharingPutsTheFolderBack() async throws {
         let (photos, _) = try await populate()
         let before = try await listing()
@@ -224,7 +227,9 @@ import Testing
 
         try await joined.unshare(mount)
         #expect(try await listing() == before)
-        #expect(try await home.client.listSpaces(type: Lexicon.driveSpace).count == 1, "the share's space is gone")
+        #expect(pds.policy(of: space)?.policy == .personal)
+        #expect(pds.policy(of: space)?.members == [])
+        #expect(try await joined.privateShares().map(\.name) == ["photos"])
         let folder = try #require(try await joined.tree().locate(DrivePath("/photos")))
         #expect(!folder.isMount && folder.isFolder)
         _ = try await joined.upload(try file("new"), as: "new.jpg", in: folder.id)
@@ -288,7 +293,32 @@ import Testing
         pds.insertRawRecord(rkey: original.id, space: space, record)
         try await joined.unshare(mount)
         #expect(try await listing() == before)
-        #expect(!pds.exists(space))
+        #expect(pds.exists(space))
+        #expect(pds.policy(of: space)?.policy == .personal)
+    }
+
+    /// Something in the home drive that can't be read has nothing to do with what's shared, even
+    /// if it says it's in that folder: it's left alone.
+    @Test(arguments: [false, true])
+    func anUnreadableRecordInTheDriveDoesNotStopSharing(inTheFolder: Bool) async throws {
+        let (photos, notes) = try await populate()
+        let before = try await listing()
+        var record: [String: Any] = ["$type": Lexicon.node, "kind": "future"]
+        if inTheFolder { record["parent"] = photos.id }
+        let unreadable = home.tids.next()
+        pds.insertRawRecord(rkey: unreadable, record)
+        let cid = try #require(pds.cid(of: unreadable))
+        #expect(try await home.tree().unreadable[unreadable] != nil)
+
+        let mount = try await joined.share(photos)
+        #expect(try await listing() == before)
+        try await joined.unshare(mount)
+        #expect(try await listing() == before)
+        _ = try await joined.share(notes)
+        #expect(try await joined.endSharing() == ["/notes.txt"])
+        #expect(try await listing() == before)
+        #expect(pds.cid(of: unreadable) == cid)
+        #expect(try await home.tree().unreadable[unreadable] != nil)
     }
 
     @Test func anEditDuringUnsharingKeepsTheSourceForRetry() async throws {
@@ -305,7 +335,8 @@ import Testing
         #expect(try await home.tree().nodes[mount.id]?.isMount == true)
         try await joined.unshare(mount)
         #expect(try await listing()["/photos/new.txt"] == "arrived during the copy")
-        #expect(!pds.exists(share.space))
+        #expect(pds.exists(share.space))
+        #expect(pds.policy(of: share.space)?.policy == .personal)
     }
 
     /// Cut off partway through copying back, unsharing again finishes it, with nothing doubled.
@@ -370,6 +401,8 @@ import Testing
         let tree = try await joined.tree()
         #expect(tree.nodes.values.allSatisfy { !$0.isMount })
         #expect(try await listing() == before, "a shared file comes back as the file")
-        #expect(try await home.client.listSpaces(type: Lexicon.driveSpace) == [home.space])
+        #expect(Set(try await home.client.listSpaces(type: Lexicon.driveSpace)) == Set(spaces))
+        #expect(Set(try await joined.privateShares().map(\.name)) == ["photos", "notes.txt"])
+        #expect(spaces.allSatisfy { pds.policy(of: $0)?.policy == .personal })
     }
 }

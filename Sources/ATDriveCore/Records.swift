@@ -342,7 +342,9 @@ public struct DriveSettings: Codable, Sendable, Equatable {
     public var name: String?
     /// Shares only: it's one file (the space holds just that file), shown as the file rather than
     /// a folder (`JoinedSnapshot.join`).
-    public var file: Bool
+    public enum ShareKind: Sendable { case file, folder, unspecified }
+    public private(set) var shareKind: ShareKind
+    public var file: Bool { shareKind == .file }
 
     public init(
         retentionDays: Int = defaultRetentionDays, driveID: String? = DriveSettings.newDriveID(),
@@ -351,7 +353,7 @@ public struct DriveSettings: Codable, Sendable, Equatable {
     ) {
         self.sharingKey = sharingKey
         self.name = name
-        self.file = file
+        shareKind = file ? .file : (name == nil ? .unspecified : .folder)
         self.retentionDays = retentionDays
         self.driveID = driveID
         self.generation = generation
@@ -390,7 +392,8 @@ public struct DriveSettings: Codable, Sendable, Equatable {
         generation = try container.decodeIfPresent(Int.self, forKey: .generation) ?? 0
         sharingKey = try container.decodeIfPresent(Bytes.self, forKey: .sharingKey)
         name = try container.decodeIfPresent(String.self, forKey: .name)
-        file = try container.decodeIfPresent(Bool.self, forKey: .file) ?? false
+        let file = try container.decodeIfPresent(Bool.self, forKey: .file)
+        shareKind = file.map { $0 ? .file : .folder } ?? .unspecified
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -404,7 +407,7 @@ public struct DriveSettings: Codable, Sendable, Equatable {
         try container.encode(generation, forKey: .generation)
         try container.encodeIfPresent(sharingKey, forKey: .sharingKey)
         try container.encodeIfPresent(name, forKey: .name)
-        if file { try container.encode(file, forKey: .file) }
+        if shareKind != .unspecified { try container.encode(file, forKey: .file) }
     }
 
     /// Every key these settings name as having been the drive's, retired or former, by
