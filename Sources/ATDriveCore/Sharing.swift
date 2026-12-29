@@ -109,6 +109,23 @@ public struct OwnShare: Sendable, Equatable {
     public var hasLink: Bool { if case .members(true, _)? = policy { true } else { false } }
 }
 
+/// A space with everything in it accounted for: it matches its signed commit, and this device can
+/// read every record. Deleting a space, or relying on a copy in one, takes this instead of a
+/// `DriveSnapshot`, so neither can happen with something in it overlooked.
+///
+/// It's asked of a share's own space, never of the home drive. A record there that can't be read
+/// may stay that way for good (a removed device can still write one), and moving something else
+/// out of the drive or back into it doesn't touch it.
+struct CompleteSnapshot: Sendable {
+    let snapshot: DriveSnapshot
+    var tree: DriveTree { snapshot.tree }
+
+    init?(_ snapshot: DriveSnapshot) {
+        guard snapshot.verified, snapshot.tree.unreadable.isEmpty else { return nil }
+        self.snapshot = snapshot
+    }
+}
+
 extension JoinedDrive {
     /// The name a mount has while its share is being made: its folder still shows under its own.
     static func sharingName(_ name: String) -> String { "\(name) (sharing…)" }
@@ -122,6 +139,9 @@ extension JoinedDrive {
     ///
     /// The private mount records the source ID and operation. Its display name
     /// can collide with any user's file or mount and is never evidence of ownership.
+    ///
+    /// Only what this device can read moves. A record it can't read stays in the home drive,
+    /// private, even if it turns out to belong in the folder.
     @discardableResult
     public func share(_ requested: Node, plain: Bool = false) async throws -> Node {
         var snapshot = try await update(nil)
@@ -137,7 +157,7 @@ extension JoinedDrive {
         let pending = snapshot.home.tree.nodes.values.filter {
             $0.isMount && $0.record.mount?.owner == owner && $0.record.transfer?.source == node.id
         }
-        guard pending.count <= 1, snapshot.home.verified, snapshot.home.tree.unreadable.isEmpty else {
+        guard pending.count <= 1, snapshot.home.verified else {
             throw ATDriveError.mountUnavailable(path: path, why: "the source or pending share couldn't be verified")
         }
         let mount: Node
@@ -154,7 +174,7 @@ extension JoinedDrive {
             snapshot = try await update(snapshot)
         }
         guard let target = drive(ofMount: mount.id), let state = snapshot.mounts[mount.id], state.problem == nil,
-            let destination = state.snapshot, destination.verified, destination.tree.unreadable.isEmpty,
+            let destination = state.snapshot.flatMap(CompleteSnapshot.init),
             target.mode == (encrypted ? .encrypted : .plain), mount.record.transfer?.operation == target.spaceKey,
             mount.record.transfer?.writtenVersion == mount.record.version,
             snapshot.home.tree.nodes[mount.id]?.cid == mount.cid,
@@ -164,8 +184,8 @@ extension JoinedDrive {
         }
         let source = snapshot.home.tree
         let originals = node.isFolder ? source.descendants(of: node.id) : [node]
-        guard source.unreadable.isEmpty, !originals.contains(where: \.isMount) else {
-            throw ATDriveError.mountUnavailable(path: path, why: "the source changed or couldn't be read")
+        guard !originals.contains(where: \.isMount) else {
+            throw ATDriveError.mountUnavailable(path: path, why: "the source changed")
         }
         let plan = try CopyPlan(
             operation: target.spaceKey, keepIDs: true, existing: Array(destination.tree.nodes.values))
@@ -186,8 +206,7 @@ extension JoinedDrive {
                 id, written in copies[id] = written
             }
         }
-        let saved = try await target.update(destination)
-        guard saved.verified, saved.tree.unreadable.isEmpty, snapshot.home.verified,
+        guard let saved = CompleteSnapshot(try await target.update(destination.snapshot)), snapshot.home.verified,
             saved.tree.nodes.count == originals.count + retired.count,
             retired.values.allSatisfy({ saved.tree.nodes[$0.id]?.cid == $0.cid }),
             Self.verifiedCopies(originals, copies, in: saved.tree),
@@ -225,14 +244,13 @@ extension JoinedDrive {
             throw ATDriveError.mountUnavailable(
                 path: mount.name, why: snapshot.mounts[mount.id]?.problem?.description ?? "it can't be read")
         }
-        guard snapshot.home.verified, snapshot.home.tree.unreadable.isEmpty,
-            source.verified, source.settings != nil, source.tree.unreadable.isEmpty,
+        guard snapshot.home.verified, let whole = CompleteSnapshot(source), source.settings != nil,
             source.settings?.file != true || snapshot.sharedFile(of: mount.id) != nil
         else {
             throw ATDriveError.mountUnavailable(
                 path: stored.name, why: "some records could not be verified or read. The private space was kept")
         }
-        try await unmount(stored, share: share, source: source, snapshot: snapshot)
+        try await unmount(stored, share: share, source: whole, snapshot: snapshot)
     }
 
     /// Nobody but its owner can read a space of this account's any more: `personalspace` (which
@@ -336,7 +354,7 @@ extension JoinedDrive {
     }
 
     /// Account for every source node and recheck both sides before removing the space.
-    private func unmount(_ mount: Node, share: Drive, source: DriveSnapshot, snapshot: JoinedSnapshot)
+    private func unmount(_ mount: Node, share: Drive, source: CompleteSnapshot, snapshot: JoinedSnapshot)
         async throws
     {
         let joined = snapshot.tree
@@ -392,12 +410,12 @@ extension JoinedDrive {
         }
 
         let destination = try await home.update(snapshot.home)
-        guard destination.verified, destination.tree.unreadable.isEmpty,
+        guard destination.verified,
             destination.tree.nodes[root.id]?.cid == root.cid,
             destination.tree.descendants(of: root.id).count == (file == nil ? copies.count : 0),
             Self.verifiedCopies(Array(source.tree.nodes.values), copies, in: destination.tree),
             destination.tree.nodes[mount.id]?.cid == mount.cid,
-            let revision = source.revision, try await share.latestRevision() == revision
+            let revision = source.snapshot.revision, try await share.latestRevision() == revision
         else {
             throw ATDriveError.mountUnavailable(
                 path: mount.name, why: "the share or its copy changed during unsharing. The private space was kept")

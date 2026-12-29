@@ -273,6 +273,29 @@ import Testing
 
     // MARK: Removing
 
+    /// A removed device that's still signed in can write a record nothing can read any more, and
+    /// sealing the drive again doesn't clear it. It mustn't be able to stop sharing that way.
+    @Test func aRemovedDeviceCannotStopSharing() async throws {
+        let tablet = try await unlocked("tablet")
+        let keyring = try #require(laptop.keyring)
+        let folder = try await laptop.createFolder(named: "photos", in: nil)
+        _ = try await laptop.upload(try file("a photo"), as: "a.jpg", in: folder.id)
+        _ = try await laptop.remove(try #require(tablet.identity?.id), recoveryKey: recoveryKey)
+        _ = try await laptop.convert()
+        let late = try await pds.device("removed tablet", keyring: keyring)
+            .upload(try file("late"), as: "late.txt", in: folder.id)
+        #expect(try await laptop.tree().unreadable[late.id]?.reason == .formerKey)
+
+        let joined = JoinedDrive(home: laptop, access: pds.access())
+        let mount = try await joined.share(folder)
+        #expect(mount.isMount)
+        try await joined.unshare(mount)
+        let tree = try await joined.tree()
+        let paths = Set(tree.nodes.values.map { tree.path(of: $0).description })
+        #expect(paths == ["/photos", "/photos/a.jpg"])
+        #expect(tree.nodes.values.allSatisfy { !$0.isMount })
+    }
+
     @Test func removeThenRotate() async throws {
         let phone = try await unlocked("phone")
         let tablet = try await unlocked("tablet")

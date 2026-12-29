@@ -291,6 +291,30 @@ import Testing
         #expect(!pds.exists(space))
     }
 
+    /// Something in the home drive that can't be read has nothing to do with what's shared, even
+    /// if it says it's in that folder: it's left alone.
+    @Test(arguments: [false, true])
+    func anUnreadableRecordInTheDriveDoesNotStopSharing(inTheFolder: Bool) async throws {
+        let (photos, notes) = try await populate()
+        let before = try await listing()
+        var record: [String: Any] = ["$type": Lexicon.node, "kind": "future"]
+        if inTheFolder { record["parent"] = photos.id }
+        let unreadable = home.tids.next()
+        pds.insertRawRecord(rkey: unreadable, record)
+        let cid = try #require(pds.cid(of: unreadable))
+        #expect(try await home.tree().unreadable[unreadable] != nil)
+
+        let mount = try await joined.share(photos)
+        #expect(try await listing() == before)
+        try await joined.unshare(mount)
+        #expect(try await listing() == before)
+        _ = try await joined.share(notes)
+        #expect(try await joined.endSharing() == ["/notes.txt"])
+        #expect(try await listing() == before)
+        #expect(pds.cid(of: unreadable) == cid)
+        #expect(try await home.tree().unreadable[unreadable] != nil)
+    }
+
     @Test func anEditDuringUnsharingKeepsTheSourceForRetry() async throws {
         let (photos, _) = try await populate()
         let mount = try await joined.share(photos)
