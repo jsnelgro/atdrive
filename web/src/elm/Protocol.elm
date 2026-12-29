@@ -44,6 +44,7 @@ type FromWorker
     | SignedIn { account : Account, returnTo : Maybe String }
     | GotProfile Profile
     | SignedOut
+    | SignOutFailed { message : String }
     | GoSignIn { url : String }
     | SignInFailed { message : String }
     | PendingShares (List Pending)
@@ -414,6 +415,9 @@ encodeFromWorker fromWorker =
         SignedOut ->
             Encode.object [ ( "type", Encode.string "signedOut" ) ]
 
+        SignOutFailed { message } ->
+            Encode.object [ ( "type", Encode.string "signOutFailed" ), ( "message", Encode.string message ) ]
+
         GoSignIn { url } ->
             Encode.object [ ( "type", Encode.string "goSignIn" ), ( "url", Encode.string url ) ]
 
@@ -543,6 +547,9 @@ fromWorkerDecoder =
 
                     "signedOut" ->
                         Decode.succeed SignedOut
+
+                    "signOutFailed" ->
+                        Decode.map (\m -> SignOutFailed { message = m }) (Decode.field "message" Decode.string)
 
                     "goSignIn" ->
                         Decode.map (\u -> GoSignIn { url = u }) (Decode.field "url" Decode.string)

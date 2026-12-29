@@ -97,7 +97,7 @@ describe('store ownership', () => {
 
     it('wipes the account’s data from a tab that has no session yet', async () => {
       await pinned(alice)
-      await execute(sql, 'wipe', alice)
+      await execute(sql, 'wipeBeforeOpen', alice)
       expect(ops.pins(sql)).toEqual([])
       expect(ops.account(sql)).toBeUndefined()
     })
@@ -105,7 +105,7 @@ describe('store ownership', () => {
     it('wipes after an open that was already on its way', async () => {
       await pinned(alice)
       const opening = execute(sql, 'open', alice).catch(() => 'refused')
-      await execute(sql, 'wipe', alice)
+      await execute(sql, 'wipeBeforeOpen', alice)
       await opening
       expect(ops.pins(sql)).toEqual([])
       expect(ops.session(sql)).toBeUndefined()
@@ -113,13 +113,13 @@ describe('store ownership', () => {
 
     it('wipes whatever is here when no one is signed in', async () => {
       await pinned(alice)
-      await execute(sql, 'wipe', { account: null })
+      await execute(sql, 'wipeBeforeOpen', { account: null })
       expect(ops.pins(sql)).toEqual([])
     })
 
     it('leaves the data of someone who signed in since', async () => {
       await pinned(bob)
-      await expect(execute(sql, 'wipe', alice)).rejects.toThrow(/session changed/)
+      await expect(execute(sql, 'wipeBeforeOpen', alice)).rejects.toThrow(/session changed/)
       expect(ops.pins(sql)).toEqual([pin.id])
     })
   })
@@ -351,4 +351,32 @@ describe('the chunk cache', () => {
     await expect(execute(sql, 'chunksUsed', { used: [chunk] }, a)).rejects.toThrow(/session changed/)
     expect(ops.allChunks(sql)).toEqual([])
   })
+})
+
+it('preserves a new login when the previous sign-out is replayed for the same DID', async () => {
+  const alice = { account: 'did:plc:a' }
+  const first = await execute(sql, 'open', alice)
+  await execute(sql, 'wipe', alice, first)
+  const second = await execute(sql, 'open', alice)
+  expect(second).not.toBe(first)
+  await execute(sql, 'setPin', { id: 'new-login-pin', on: true }, second)
+
+  // A worker can resend an unanswered request when the database leader changes.
+  await execute(sql, 'wipe', alice, first).catch((error: Error) => {
+    expect(error.message).toMatch(/session changed/)
+  })
+  expect(ops.pins(sql)).toEqual(['new-login-pin'])
+  expect(ops.session(sql)).toBe(second)
+})
+
+it('rotates sessions on reauthorization and refuses a wipe queued under the old session', async () => {
+  const alice = { account: 'did:plc:a' }
+  const first = await execute(sql, 'open', { ...alice, login: 'first' })
+  await execute(sql, 'setPin', { id: 'keep', on: true }, first)
+  const opening = execute(sql, 'open', { ...alice, login: 'second' })
+  const stale = execute(sql, 'wipe', alice, first)
+  expect(await opening).toBe('second')
+  await expect(stale).rejects.toThrow(/session changed/)
+  await expect(execute(sql, 'wipe', alice)).rejects.toThrow(/session changed/)
+  expect(ops.pins(sql)).toEqual(['keep'])
 })

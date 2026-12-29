@@ -12,7 +12,7 @@
 import { isCidForBytes, parseCid } from '@atproto/lex-data'
 import type { CacheError, Handlers } from '../../../generated/ts/services.ts'
 import * as chunks from '../store/chunks.ts'
-import { cacheChanged, call } from '../store/db.ts'
+import { cacheChanged, call, writeChunk } from '../store/db.ts'
 import { fromBase64 } from '../util/bytes.ts'
 import { decryptChunk } from './crypto.ts'
 import { session, signed } from './space.ts'
@@ -80,7 +80,8 @@ async function cached(chunk: Chunk): Promise<Uint8Array | undefined> {
   if (!bytes) return undefined
   try {
     const plain = await openChunk(chunk, bytes)
-    if (enabled && generation === started) used(chunk.cid, bytes.length)
+    if (!enabled || generation !== started) return undefined
+    used(chunk.cid, bytes.length)
     return plain
   } catch {
     // Cut short or changed: fetched again, and written over.
@@ -111,10 +112,12 @@ export function getChunk(sessionId: string, repo: string, chunk: Chunk): Promise
 async function readChunk(sessionId: string, repo: string, chunk: Chunk): Promise<Uint8Array> {
   const started = generation
   const hit = await cached(chunk)
+  if (started !== generation) throw new Error('The cache session changed')
   if (hit) return hit
   const bytes = await fetchChunk(sessionId, repo, chunk)
   const plain = await openChunk(chunk, bytes)
-  if (enabled && generation === started) void keepChunk(chunk.cid, bytes, started).catch(() => {})
+  if (started !== generation) throw new Error('The cache session changed')
+  if (enabled) void keepChunk(chunk.cid, bytes, started).catch(() => {})
   return plain
 }
 
@@ -125,13 +128,13 @@ async function keepChunk(cid: string, bytes: Uint8Array, started: number): Promi
   }
   checkSession()
   try {
-    await chunks.write(cid, bytes)
+    await writeChunk(cid, bytes)
   } catch (e) {
     if (!chunks.isQuotaError(e)) throw e
     checkSession()
     await call('makeRoom', { bytes: bytes.length * 4 + 1024 * 1024 })
     checkSession()
-    await chunks.write(cid, bytes)
+    await writeChunk(cid, bytes)
   }
   checkSession()
   await call('chunkAdded', { cid, size: bytes.length })

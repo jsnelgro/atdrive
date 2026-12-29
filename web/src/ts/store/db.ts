@@ -8,6 +8,7 @@
 // it is. The elected worker also syncs (Worker.elm hears `leader`).
 
 import type { StoreName } from '../../../generated/ts/services.ts'
+import { duringLogin, type Login } from '../login.ts'
 import { randomId } from '../util/bytes.ts'
 import * as chunks from './chunks.ts'
 import * as ops from './ops.ts'
@@ -45,16 +46,19 @@ let limits: Limits = { total: 512 * 1024 * 1024, recent: 256 * 1024 * 1024 }
 
 /** What the owner does, by name: each runs on its database. */
 const handlers = {
-  open: (sql: Sql, a: { account: string }) =>
+  open: (sql: Sql, a: { account: string; login?: string }) =>
     writing(async () => {
       // An open replayed after a leader change must not evict a later login.
-      if (signedInAccount && (await signedInAccount()) !== a.account) throw stale()
-      const previous = ops.session(sql)
-      const { wiped } = ops.open(sql, a.account)
-      if (wiped) {
-        invalidate(previous)
-        await chunks.removeAll()
+      if (signedInLogin) {
+        const live = await signedInLogin()
+        if (!live || a.account !== live.did || a.login !== live.id) throw stale()
       }
+      const previous = ops.session(sql)
+      // If removing old files fails, keep the old owner so a retry must
+      // repeat cleanup before it can enable the new account's cache.
+      if (ops.account(sql) !== a.account) await chunks.removeAll()
+      ops.open(sql, a.account, a.login)
+      if (previous !== ops.session(sql)) invalidate(previous)
       return ops.session(sql)!
     }),
   spaces: (sql: Sql) => ops.spaces(sql),
@@ -106,18 +110,24 @@ const handlers = {
       ops.keep(sql, a.keep)
       return { evicted: await evict(sql, 0) }
     }),
-  // Signing out. A tab may do that before it has a session (it's still opening the database, just
-  // after a reload), so it says whose data goes. Only what's another account's stays: that one
-  // signed in since. `null`: no one is signed in, so nothing here is anyone's.
-  wipe: (sql: Sql, a: { account: string | null }) =>
+  // An open tab must present its session, just as it would for any other write.
+  wipe: (sql: Sql, a: { account: string }) => writeForSession(sql, () => wipe(sql, a.account)),
+  // A tab still opening the database has no session yet. Only the sign-out which
+  // already removed the login may request cleanup that way.
+  wipeBeforeOpen: (sql: Sql, a: { account: string | null }) =>
     writing(async () => {
-      const owner = ops.account(sql)
-      if (a.account !== null && owner !== undefined && owner !== a.account) throw stale()
-      const previous = ops.session(sql)
-      ops.wipe(sql)
-      invalidate(previous)
-      await chunks.removeAll()
+      if (signedInLogin && (await signedInLogin())) throw stale()
+      return wipe(sql, a.account)
     }),
+}
+
+async function wipe(sql: Sql, account: string | null) {
+  const owner = ops.account(sql)
+  if (account !== null && owner !== undefined && owner !== account) throw stale()
+  const previous = ops.session(sql)
+  ops.wipe(sql)
+  invalidate(previous)
+  await chunks.removeAll()
 }
 
 /**
@@ -150,10 +160,8 @@ const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 let indexing = 0
 
 export type Op = keyof typeof handlers
-/** These name an account in their arguments: they start and end a session. All the others work
- * within one. */
-type SessionOp = 'open' | 'wipe'
-const isSessionOp = (op: Op): op is SessionOp => op === 'open' || op === 'wipe'
+type SessionOp = 'open' | 'wipe' | 'wipeBeforeOpen'
+const isSessionOp = (op: Op): op is SessionOp => op === 'open' || op === 'wipe' || op === 'wipeBeforeOpen'
 type Args<O extends Op> = Parameters<(typeof handlers)[O]>[1]
 type Result<O extends Op> = Awaited<ReturnType<(typeof handlers)[O]>>
 
@@ -172,7 +180,7 @@ let emit: (event: StoreEvent) => void = () => {}
 let database: Sql | undefined
 let failure: Error | undefined
 let leader = false
-let signedInAccount: (() => Promise<string | undefined>) | undefined
+let signedInLogin: (() => Promise<Login | undefined>) | undefined
 let onInvalidated: () => void = () => {}
 // This tab's view, separate from the account whose database we may own for other tabs.
 let current: string | undefined
@@ -248,9 +256,9 @@ async function run<O extends Op>(op: O, args: Args<O>, session?: string): Promis
 
 /** The same checks apply locally, across tabs and on replay after a leader change. */
 export async function execute<O extends Op>(sql: Sql, op: O, args: Args<O>, session?: string): Promise<Result<O>> {
-  if (!isSessionOp(op) && (!session || ops.session(sql) !== session)) throw stale()
+  if (op !== 'open' && op !== 'wipeBeforeOpen' && (!session || ops.session(sql) !== session)) throw stale()
   const result = await (handlers[op] as (sql: Sql, a: Args<O>) => unknown)(sql, args)
-  if (op !== 'wipe' && ops.session(sql) !== (op === 'open' ? result : session)) throw stale()
+  if (op !== 'wipe' && op !== 'wipeBeforeOpen' && ops.session(sql) !== (op === 'open' ? result : session)) throw stale()
   return result as Result<O>
 }
 
@@ -262,6 +270,23 @@ let nextId = 1
 
 function send(id: number, p: Pending) {
   channel?.postMessage({ kind: 'call', id, from: tab, op: p.op, args: p.args, session: p.session } satisfies Message)
+}
+
+/** No account lookup failure can authorize deleting someone else's data. */
+export function clearForLogout(account: string | null) {
+  if (current && account) return call('wipe', { account })
+  return call('wipeBeforeOpen', { account })
+}
+
+/** Serialize each OPFS write with login changes, including those in other tabs.
+ * A writer queued behind logout or another login must never recreate a wiped file.
+ * Do not queue a database operation while holding this lock. */
+export function writeChunk(cid: string, bytes: Uint8Array) {
+  const owner = current
+  return duringLogin(async () => {
+    if (!owner || owner !== (await signedInLogin?.())?.id || current !== owner) throw stale()
+    await chunks.write(cid, bytes)
+  })
 }
 
 /** Runs `op` on the database, wherever it is. */
@@ -318,9 +343,9 @@ export function cacheChanged() {
 }
 
 /** Starts: asks for the lock (granted at once if no other tab has it), and listens. */
-export function start(onEvent: (event: StoreEvent) => void, account: () => Promise<string | undefined>, invalidateCache: () => void) {
+export function start(onEvent: (event: StoreEvent) => void, login: () => Promise<Login | undefined>, invalidateCache: () => void) {
   emit = onEvent
-  signedInAccount = account
+  signedInLogin = login
   onInvalidated = invalidateCache
   channel = new BroadcastChannel(CHANNEL)
   channel.onmessage = (e: MessageEvent<Message>) => {

@@ -427,9 +427,20 @@ update msg model =
         PendingFound _ ->
             ( model, Cmd.none )
 
-        SignOutDone _ ->
-            ( { model | account = Nothing, drive = Nothing, uploads = noUploads }, reply SignedOut )
-                |> andThen (announce (Encode.object [ ( "type", Encode.string "signedOut" ) ]))
+        SignOutDone response ->
+            let
+                result =
+                    case response of
+                        ConcurrentTask.Success () ->
+                            SignedOut
+
+                        ConcurrentTask.Error impossible ->
+                            Basics.never impossible
+
+                        ConcurrentTask.UnexpectedError error ->
+                            SignOutFailed { message = unexpected error }
+            in
+            ( { model | account = Nothing, drive = Nothing, uploads = noUploads }, reply result )
 
         Prepared { request, file } response ->
             case response of

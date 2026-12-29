@@ -10,8 +10,8 @@ const DIRECTORY = 'chunks'
 /** The folder, looked up each time rather than kept: a handle outlives its folder. The tab that
  * owns the database deletes the folder (signing out, or another account signing in), and a worker
  * still holding a handle to it then wrote into nothing, every chunk, for as long as it ran. */
-async function dir(): Promise<FileSystemDirectoryHandle> {
-  return (await navigator.storage.getDirectory()).getDirectoryHandle(DIRECTORY, { create: true })
+async function dir(create = false): Promise<FileSystemDirectoryHandle> {
+  return (await navigator.storage.getDirectory()).getDirectoryHandle(DIRECTORY, { create })
 }
 
 /** CIDs are base32 (`bafk…`), but a name from elsewhere is never used as a path. */
@@ -46,7 +46,7 @@ export function isQuotaError(e: unknown): boolean {
  */
 export async function write(cid: string, bytes: Uint8Array): Promise<void> {
   if (!safe(cid)) throw new Error(`not a CID: ${cid}`)
-  const d = await dir()
+  const d = await dir(true)
   const handle = await d.getFileHandle(cid, { create: true })
   let access: FileSystemSyncAccessHandle | undefined
   try {
@@ -74,7 +74,7 @@ export async function remove(cid: string): Promise<void> {
 /** Every chunk file there is. */
 export async function list(): Promise<string[]> {
   const names: string[] = []
-  const d = await dir()
+  const d = await dir(true)
   for await (const name of (d as unknown as { keys(): AsyncIterable<string> }).keys()) names.push(name)
   return names
 }
@@ -82,5 +82,9 @@ export async function list(): Promise<string[]> {
 /** Deletes every chunk file. */
 export async function removeAll(): Promise<void> {
   const root = await navigator.storage.getDirectory()
-  await root.removeEntry(DIRECTORY, { recursive: true }).catch(() => {})
+  try {
+    await root.removeEntry(DIRECTORY, { recursive: true })
+  } catch (e) {
+    if (!(e instanceof DOMException && e.name === 'NotFoundError')) throw e
+  }
 }

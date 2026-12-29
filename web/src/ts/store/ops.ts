@@ -74,15 +74,16 @@ export function wipe(sql: Sql): void {
  * whatever was written after a sign-out wiped it (a sync still under way then), which belongs
  * to no one. Says whether it wiped.
  */
-export function open(sql: Sql, did: string): { wiped: boolean } {
+export function open(sql: Sql, did: string, login?: string): { wiped: boolean } {
   const wiped = account(sql) !== did
   if (wiped) {
     wipe(sql)
     sql.run("INSERT INTO meta (key, value) VALUES ('account', ?)", [did])
   }
-  // Shared by tabs and by successive database owners. Signing out clears meta, so even
-  // the same account signing back in won't inherit requests from the earlier session.
-  sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('session', ?)", [crypto.randomUUID()])
+  // Preserve this account's offline data during reauthorization, but reject work
+  // from its previous login. Tabs sharing the same login share the same session.
+  if (login) sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('session', ?)", [login])
+  else sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('session', ?)", [crypto.randomUUID()])
   return { wiped }
 }
 

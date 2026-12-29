@@ -1431,6 +1431,11 @@ fromTheWorker fromWorkerMessage model =
             else
                 route model.url signedIn
 
+        ( SignOutFailed { message }, _ ) ->
+            ( { model | page = Failed { title = "Couldn't confirm sign-out", detail = message }, profile = Nothing, pending = [], panel = Nothing, uploads = [] }
+            , uploading False
+            )
+
         ( SignedOut, _ ) ->
             let
                 signedOut =
