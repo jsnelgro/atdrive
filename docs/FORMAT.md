@@ -93,8 +93,26 @@ turned off; on an encrypted one, the keys it had before, while `converting` or `
 being sealed again), `formerKeys` (encrypted drives: `{id, fingerprint}` of keys nothing is
 sealed with any more, never the keys),
 `sharingKey?` (home drives: the account's raw X25519 sharing key), `name?` (shares: the shared
-file's or folder's name), `file?` (shares: `true` when it's one file, which the space holds at
-its top; the share is shown as that file rather than a folder).
+file's or folder's name), `file?` (new shares write `true` for one file or `false` for a
+folder). A missing kind on an older share is ambiguous. Keep the folder even when it
+contains a single file with the same name.
+
+**Share transfers** use separate keys in the home drive's settings collection.
+Starting a share creates the mount, empty markers `sharing-<source>` and
+`stage-<source>-<mount-version>`, and `private-share-<mount-version>` in one
+transaction. The last record contains `{name, privateMount}`, sealed on an encrypted
+drive. It holds the owner's space address and keys without a public link key. A retry
+must find the matching mount and both markers. A replacement deletes the old stage
+marker and keeps the old recovery record. Publication deletes both markers and that
+stage's recovery record atomically with retiring the source root. Only a destination
+with exactly the current creation versions and their chunk lists can be published.
+
+Unsharing revokes access and writes a fresh `private-share-<tid>` atomically with
+removing the mount. The space remains private because the PDS cannot condition
+deletion on a revision. These recovery records survive history pruning. Turning off
+encryption leaves sealed copies readable under the published retired keys, just like
+other data sealed before the change. Conversion reseals them before retiring those
+keys on the next switch to encryption or key rotation.
 
 **Changing the settings** is a compare-and-swap that spaces don't have, made with markers: the
 `applyWrites` that updates `settings/self` to generation `n` also creates `settings/generation-<n>`

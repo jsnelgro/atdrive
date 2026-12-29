@@ -155,7 +155,7 @@ extension JoinedDrive {
     @discardableResult
     public func turnLinkOn(_ mount: Node) async throws -> ShareLinkAddress {
         let mount = try await current(mount)
-        let (info, share) = try await ownShare(mount)
+        let (info, share) = try await publishedShare(mount)
         var linkKey = info.linkKey?.data
         if let keyring = share.keyring {
             if linkKey == nil {
@@ -204,7 +204,9 @@ extension JoinedDrive {
     /// The link of a share of this account's, if it's on.
     public func link(of mount: Node) async throws -> ShareLinkAddress? {
         let mount = try await current(mount)
-        guard let info = mount.record.mount, info.owner == owner else { return nil }
+        guard let info = mount.record.mount, info.owner == owner,
+            latestSnapshot?.home.tree.nodes[mount.id]?.record.transfer == nil
+        else { return nil }
         guard case .members(true, _) = try await home.client.getSpacePolicy(info.space) else { return nil }
         return ShareLinkAddress(space: info.space, key: info.linkKey?.data)
     }
@@ -215,6 +217,20 @@ extension JoinedDrive {
         guard mount.isMount, let info = mount.record.mount else { throw SharingError.notShared(mount.name) }
         guard info.owner == owner else { throw SharingError.notYours(mount.name) }
         return (info, try await drive(forShare: mount))
+    }
+
+    /// An owner may inspect and revoke an older client's incomplete transfer.
+    /// Granting access requires the published home mount, including for a
+    /// joined file view that carries the file's own transfer receipt.
+    func publishedShare(_ mount: Node) async throws -> (MountInfo, Drive) {
+        let (info, share) = try await ownShare(mount)
+        guard let snapshot = latestSnapshot?.home, let stored = snapshot.tree.nodes[mount.id],
+            stored.record.mount == info, share.space == info.space, stored.record.transfer == nil,
+            stored.record.version.flatMap({ snapshot.repo.cid(Lexicon.settings, ShareRecovery.key($0)) }) == nil
+        else {
+            throw ATDriveError.mountUnavailable(path: mount.name, why: "sharing has not finished")
+        }
+        return (info, share)
     }
 
     /// A mount as the drive has it now: what a caller holds may be from before a change (a new
