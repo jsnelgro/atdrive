@@ -747,13 +747,19 @@ public final class JoinedDrive: Sendable {
     /// it.
     @discardableResult
     public func move(_ node: Node, to parent: String?, as name: String) async throws -> Node {
-        try await moveWithReplacements(node, to: parent, as: name) { latest.value?.tree ?? DriveTree([]) }.node
+        try await moveWithReplacements(node, to: parent, as: name) { self.latest.value?.tree ?? DriveTree([]) }.node
     }
 
-    /// A sync pass also needs the new joined ID and record of every copied descendant.
-    /// Ask for the current tree only when moving a folder between spaces.
+    /// A sync move may never recursively copy a source tree. Its children
+    /// have separate decisions about their contents, visibility and deletion.
+    func moveWithinSpace(_ node: Node, to parent: String?, as name: String) async throws -> Node {
+        try await moveWithReplacements(node, to: parent, as: name, currentTree: nil).node
+    }
+
+    /// Supplying a tree permits a cross-space copy. Resolve it lazily, only
+    /// after checking both spaces and the type of the node.
     func moveWithReplacements(
-        _ node: Node, to parent: String?, as name: String, currentTree: () -> DriveTree
+        _ node: Node, to parent: String?, as name: String, currentTree: (() -> DriveTree)?
     ) async throws -> (node: Node, replacements: [String: Node]) {
         if node.isMount, let info = node.record.mount, info.owner != owner {
             let shown = latest.value?.tree.nodes[node.id]?.name ?? node.name
@@ -766,6 +772,7 @@ public final class JoinedDrive: Sendable {
             if node.isMount, node.record.mount?.owner == owner { await nameShare(node.id, name) }
             return (node.isMount ? view(of: moved) : moved, [:])
         }
+        guard let currentTree else { throw ATDriveError.integrity("a sync move cannot cross spaces") }
         guard !node.isMount else { throw SharingError.nested(name) }
         let tree = node.isFolder ? currentTree() : DriveTree([node])
         let inside = node.isFolder ? tree.descendants(of: node.id) : []

@@ -246,12 +246,18 @@ import Testing
         await #expect(throws: XRPCError.self) { try await sync.sync() }
         pds.failingAfter.removeAll()
         let saved = try #require(try StateFolder(root: sync.root).load())
-        #expect(saved.items[root.id] == nil && saved.items[inside.id] == nil)
+        // Neither end is stale. The source stays live and tracked until the
+        // destination is complete, even when the folders started out empty.
+        #expect(saved.items[root.id] != nil && saved.items[inside.id]?.parent == root.id)
+        #expect(Set(saved.items.keys) == Set(try await joined.tree().nodes.keys))
         let sub = try #require(try await home.tree().locate(DrivePath("/docs/sub")))
         #expect(saved.items[sub.id]?.parent == sub.record.parent)
         try await sync.sync()
         let children = try await home.tree().children(of: sub.id)
         #expect(children.map(\.name) == ["child"])
+        let complete = try #require(try StateFolder(root: sync.root).load())
+        #expect(complete.items[root.id] == nil && complete.items[inside.id] == nil)
+        #expect(Set(complete.items.keys) == Set(try await joined.tree().nodes.keys))
         #expect(try await sync.sync().changes == 0)
     }
 
