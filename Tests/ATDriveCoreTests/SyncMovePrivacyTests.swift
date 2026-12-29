@@ -162,3 +162,41 @@ extension MountTests {
         #expect(try await sync.sync().changes == 0)
     }
 }
+
+extension MountTests {
+    @Test(arguments: [false, true])
+    func aTransferRetryKeepsIgnoredSourceContents(sourceBlocked: Bool) async throws {
+        let (destination, _) = try await mountSpace("shared", plain: true)
+        _ = try await joined.update(nil)
+        let docs = try await joined.createFolder(named: "docs", in: nil)
+        let ignored = try await joined.upload(try file("ignored private bytes"), as: ".DS_Store", in: docs.id)
+        _ = try await joined.upload(try file("public"), as: "public", in: docs.id)
+        let source = folder.appendingPathComponent("docs")
+        let target = folder.appendingPathComponent("shared/docs")
+        do {
+            let first = try sync()
+            try await first.sync()
+            try FileManager.default.moveItem(at: source, to: target)
+            if sourceBlocked {
+                let outside = try temporaryDirectory()
+                try FileManager.default.createSymbolicLink(at: source, withDestinationURL: outside)
+            }
+            pds.failingAfter["com.atproto.space.applyWrites"] = 1
+            await #expect(throws: XRPCError.self) { try await first.sync() }
+            pds.failingAfter.removeAll()
+            #expect(try await home.tree().nodes[ignored.id]?.record.parent == docs.id)
+            let checkpoint = try #require(try StateFolder(root: first.root).load())
+            #expect((checkpoint.items[docs.id]?.pending == .restoreSourceFolder) == sourceBlocked)
+        }
+        if sourceBlocked { try FileManager.default.removeItem(at: source) }
+        let restarted = try sync()
+        try await restarted.sync()
+        let final = try await home.tree()
+        #expect(final.nodes[ignored.id]?.record.parent == docs.id)
+        #expect(final.nodes[docs.id]?.isFolder == true)
+        #expect(try await destination.tree().locate(DrivePath("/docs/public")) != nil)
+        let checkpoint = try #require(try StateFolder(root: restarted.root).load())
+        #expect(checkpoint.items[docs.id]?.pending == nil)
+        #expect(try await restarted.sync().changes == 0)
+    }
+}
