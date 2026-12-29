@@ -205,7 +205,7 @@ extension JoinedDrive {
     public func link(of mount: Node) async throws -> ShareLinkAddress? {
         let mount = try await current(mount)
         guard let info = mount.record.mount, info.owner == owner,
-            latestSnapshot?.home.tree.nodes[mount.id]?.record.transfer == nil
+            try await canGrantAccess(to: info, at: mount.id)
         else { return nil }
         guard case .members(true, _) = try await home.client.getSpacePolicy(info.space) else { return nil }
         return ShareLinkAddress(space: info.space, key: info.linkKey?.data)
@@ -224,9 +224,7 @@ extension JoinedDrive {
     /// joined file view that carries the file's own transfer receipt.
     func publishedShare(_ mount: Node) async throws -> (MountInfo, Drive) {
         let (info, share) = try await ownShare(mount)
-        guard let snapshot = latestSnapshot?.home, let stored = snapshot.tree.nodes[mount.id],
-            stored.record.mount == info, share.space == info.space, stored.record.transfer == nil,
-            stored.record.version.flatMap({ snapshot.repo.cid(Lexicon.settings, ShareRecovery.key($0)) }) == nil
+        guard share.space == info.space, try await canGrantAccess(to: info, at: mount.id)
         else {
             throw ATDriveError.mountUnavailable(path: mount.name, why: "sharing has not finished")
         }

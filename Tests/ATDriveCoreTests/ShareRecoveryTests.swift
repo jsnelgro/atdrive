@@ -261,3 +261,78 @@ extension ShareTests {
         #expect(try await home.tree().nodes[original.id]?.cid == original.cid)
     }
 }
+
+extension ShareTests {
+    /// History and a second mount can both point to a private space without
+    /// carrying the pending operation's receipt or its original version ID.
+    @Test(arguments: [false, true])
+    func privateSpacesCannotBeGrantedThroughAnotherMount(restored: Bool) async throws {
+        let original = try await home.upload(try file("private draft"), as: "note.txt", in: nil)
+        pds.failingAfter["com.atproto.space.applyWrites"] = 3
+        await #expect(throws: (any Error).self) { try await joined.share(original) }
+        pds.failingAfter = [:]
+        let staged = try await joined.update(nil)
+        let pending = try #require(staged.home.tree.nodes.values.first { $0.isMount })
+        let info = try #require(pending.record.mount)
+        try await joined.delete([pending])
+        let id: String
+        if restored {
+            let deleted = try await home.update(nil)
+            try await home.restoreFromTrash([pending.id], in: deleted)
+            id = pending.id
+        } else {
+            var alias = info
+            alias.space = XRPCClient.wire(info.space)
+            id = try await joined.mount(alias, named: "alternative", in: nil).id
+        }
+        let restarted = JoinedDrive(home: home, access: pds.access())
+        let after = try await restarted.update(nil)
+        let mount = try #require(after.home.tree.nodes[id])
+        #expect(mount.record.transfer == nil)
+        #expect(mount.record.version != pending.record.version)
+        let reader = pds.addAccount("reader")
+        await #expect(throws: ATDriveError.self) { try await restarted.turnLinkOn(mount) }
+        await #expect(throws: ATDriveError.self) { try await restarted.addMembers([reader], to: mount) }
+        #expect(try await restarted.link(of: mount) == nil)
+        #expect(pds.policy(of: info.space)?.policy == .personal)
+        #expect(pds.policy(of: info.space)?.members == [])
+        #expect(try await restarted.privateShares().count == 1)
+    }
+}
+
+extension ShareTests {
+    @Test(arguments: [false, true])
+    func missingRetirementHistoryCannotPublishAnEmptyFolder(pruned: Bool) async throws {
+        let (photos, _) = try await populate()
+        // The private space now holds the only live copies of all five items.
+        pds.failingAfter["com.atproto.space.applyWrites"] = 8
+        await #expect(throws: (any Error).self) { try await joined.share(photos) }
+        pds.failingAfter = [:]
+        let during = try await joined.update(nil)
+        let pending = try #require(during.home.tree.nodes.values.first { $0.record.transfer?.source == photos.id })
+        let staged = try #require(during.mounts[pending.id]?.snapshot)
+        try #require(staged.tree.nodes.count == 5)
+        try #require(during.home.tree.descendants(of: photos.id).isEmpty)
+        if pruned {
+            let afterRetention = Date().addingTimeInterval(100 * 24 * 60 * 60)
+            _ = try await home.prune(during.home, now: afterRetention)
+        } else {
+            for id in staged.tree.nodes.keys {
+                let last = try #require(during.home.history.versions(of: id).last)
+                try #require(last.record.change == .shared)
+                pds.insertRawRecord(
+                    rkey: last.id, collection: Lexicon.version, ["$type": Lexicon.version, "change": "future"])
+            }
+        }
+        let restarted = JoinedDrive(home: home, access: pds.access())
+        await #expect(throws: ATDriveError.self) { try await restarted.share(photos) }
+        let after = try await restarted.update(nil)
+        #expect(after.home.tree.nodes[photos.id] != nil)
+        #expect(after.home.tree.nodes[pending.id]?.cid == pending.cid)
+        #expect(after.mounts[pending.id]?.snapshot?.tree.nodes.count == 5)
+        #expect(try await home.client.listSpaces(type: Lexicon.driveSpace).count == 2)
+        let backup = try #require(try await restarted.privateShares().first)
+        let recovered = try await restarted.recoverPrivateShare(backup.id, into: temporaryDirectory())
+        #expect(try String(contentsOf: recovered.appendingPathComponent("c.jpg"), encoding: .utf8) == "c c c")
+    }
+}

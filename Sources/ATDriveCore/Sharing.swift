@@ -271,12 +271,20 @@ extension JoinedDrive {
                 {
                     stale = true
                 }
-            } else if source.nodes[id] == nil, let last = snapshot.home.history.versions(of: id).last,
-                last.record.change == .shared, last.record.prev == copy.record.transfer?.sourceRevision
-            {
-                retired[id] = copy
+            } else if source.nodes[id] != nil {
+                stale = true  // moved outside the source folder
             } else {
-                stale = true
+                // The staged copy may now be the only one. Missing or
+                // unreadable retirement history never proves a user deletion.
+                guard let last = snapshot.home.history.versions(of: id).last else { throw unavailable }
+                switch last.record.change {
+                case .shared where last.record.prev == copy.record.transfer?.sourceRevision:
+                    retired[id] = copy
+                case .deleted:
+                    stale = true
+                default:
+                    throw unavailable
+                }
             }
         }
         if stale {

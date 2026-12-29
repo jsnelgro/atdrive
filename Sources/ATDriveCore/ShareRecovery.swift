@@ -143,16 +143,43 @@ extension JoinedDrive {
         try await recoveries().map { ($0.id, $0.record.name) }
     }
 
+    /// A restored or second mount has a different version and may have no
+    /// receipt at all. The private space itself must be absent from recovery
+    /// before *any* mount can grant access. Also check pre-marker transfers.
+    func canGrantAccess(to info: MountInfo, at id: String) async throws -> Bool {
+        let space = XRPCClient.local(info.space)
+        guard info.owner == owner, XRPCClient.spaceParts(space)?.type == Lexicon.driveSpace,
+            space != XRPCClient.local(home.space),
+            let snapshot = latestSnapshot?.home, snapshot.verified,
+            let stored = snapshot.tree.nodes[id], stored.record.mount == info,
+            stored.record.transfer == nil,
+            stored.record.version.flatMap({ snapshot.repo.cid(Lexicon.settings, ShareRecovery.key($0)) }) == nil,
+            !snapshot.tree.nodes.values.contains(where: {
+                guard $0.record.transfer != nil, let pending = $0.record.mount else { return false }
+                return XRPCClient.local(pending.space) == space
+            })
+        else { return false }
+        let privateSpaces = try await recoveries(in: snapshot)
+        return !privateSpaces.contains { XRPCClient.local($0.record.privateMount.space) == space }
+    }
+
     private func recoveries() async throws -> [(id: String, record: ShareRecovery)] {
-        let snapshot = try await home.update(nil)
+        try await recoveries(in: home.update(nil))
+    }
+
+    private func recoveries(in snapshot: DriveSnapshot) async throws -> [(id: String, record: ShareRecovery)] {
         guard snapshot.verified else { throw DriveAccessError.damaged("home drive") }
+        var expected = Set(
+            snapshot.repo.records[Lexicon.settings]?.keys.filter { $0.hasPrefix(ShareRecovery.prefix) } ?? [])
+        guard !expected.isEmpty else { return [] }
         var records: [(id: String, record: ShareRecovery)] = []
         var cursor: String?
         repeat {
             let page = try await home.client.listRawSpaceRecords(
                 space: home.space, repo: owner, collection: Lexicon.settings, cursor: cursor)
             for item in page.records where item.rkey.hasPrefix(ShareRecovery.prefix) {
-                guard item.cid == snapshot.repo.cid(Lexicon.settings, item.rkey),
+                guard expected.remove(item.rkey) != nil,
+                    item.cid == snapshot.repo.cid(Lexicon.settings, item.rkey),
                     let record = home.read(
                         item.value, as: ShareRecovery.self, collection: Lexicon.settings, rkey: item.rkey)
                 else { throw DriveAccessError.damaged("private share") }
@@ -160,6 +187,8 @@ extension JoinedDrive {
             }
             cursor = page.records.isEmpty ? nil : page.cursor
         } while cursor != nil
+        // A truncated listing cannot prove that access is safe to grant.
+        guard expected.isEmpty else { throw DriveAccessError.damaged("private share") }
         return records.sorted { $0.id < $1.id }
     }
 
