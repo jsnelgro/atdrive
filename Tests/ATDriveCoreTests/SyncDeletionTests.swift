@@ -28,7 +28,11 @@ struct SyncDeletionTests {
     }
 
     @Test func deepDeletionHasOneEntryPerNodeInPostorder() {
-        let nodes = (0..<1000).map { folder(String($0), in: $0 == 0 ? nil : String($0 - 1)) }
+        // Typed, and a step at a time: as one expression the compiler gave up on it.
+        let nodes: [Node] = (0..<1000).map { (index: Int) -> Node in
+            let parent: String? = index == 0 ? nil : String(index - 1)
+            return folder(String(index), in: parent)
+        }
         let result = SyncDeletions(Set(nodes.map(\.id)), in: DriveTree(nodes)) { _ in false }
         #expect(result.roots == ["0"])
         #expect(result.ordered == nodes.reversed().map(\.id))
