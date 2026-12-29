@@ -1,4 +1,3 @@
-import CFileMoves
 import Foundation
 
 /// What `lstat` says about a file: enough to tell, without reading it, whether it may have
@@ -77,10 +76,16 @@ enum LocalFS {
 
     static func isFolder(_ path: String) -> Bool { status(path)?.kind == .folder }
 
-    /// Renames `from` to `to`, unless something is already at `to`.
+    /// Renames `from` to `to`, unless something is already at `to` (`ExclusiveMove`). If it
+    /// couldn't, `errno` says why.
     @discardableResult
     static func move(_ from: String, to: String) -> Bool {
-        atdrive_move_exclusive(from, to) == 0
+        switch ExclusiveMove.move(from, to: to) {
+        case .success: return true
+        case .failure(let error):
+            errno = error.code
+            return false
+        }
     }
 
     @discardableResult
