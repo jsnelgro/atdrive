@@ -798,8 +798,10 @@ public struct DriveChanges: Sendable {
     public var revision: String? { commit?.rev }
 }
 
+/// Never opens a file that's already there. The partial becomes the download, so it's made with
+/// the permissions of any new file: 0666, less what the umask takes away.
 private func createPartial(at partial: URL) throws -> FileHandle {
-    let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
     guard descriptor >= 0 else {
         let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path, NSUnderlyingErrorKey: cause])

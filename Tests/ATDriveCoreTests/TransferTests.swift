@@ -246,6 +246,21 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == ["source", name])
     }
 
+    /// Whatever the umask is: compared with a file made the usual way.
+    @Test func aDownloadHasTheSamePermissionsAsAnyNewFile() async throws {
+        func permissions(_ url: URL) throws -> Int? {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            return (attributes[.posixPermissions] as? NSNumber)?.intValue
+        }
+        let ordinary = directory.appendingPathComponent("ordinary")
+        #expect(FileManager.default.createFile(atPath: ordinary.path, contents: nil))
+        let node = try await laptop.upload(file(Data("shared".utf8)), as: "file", in: nil)
+        let destination = directory.appendingPathComponent("downloaded")
+        try await laptop.download(node, to: destination)
+        let (expected, actual) = (try permissions(ordinary), try permissions(destination))
+        #expect(expected != nil && actual == expected)
+    }
+
     @Test func aDownloadFetchesOnlyWhatTheLocalCopyLacks() async throws {
         let phone = device("phone")
         let data = Self.noise(400_000, seed: 7)
