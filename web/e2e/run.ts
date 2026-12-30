@@ -1347,7 +1347,9 @@ try {
   await check('kept offline, every kind of preview shows with the network off, and search works', async () => {
     await openIn(off, 'Media')
     await keepFolder(off)
-    await until('Media is fetched', async () => (await off.locator('li .mark.available').count()) === 5, 30_000)
+    await Promise.all(['Annual report.pdf', 'pixel.png', 'tone.wav', 'app.ts', 'plan.md'].map((name) =>
+      off.locator('li', { hasText: name }).getByLabel('Available offline').waitFor({ timeout: 30_000 }),
+    ))
     // Online once, so pdf.js itself is loaded: reloading offline needs the release cache (#105).
     await downloadUrl(off, 'Annual report.pdf')
     await off.locator('pdf-view .pdf-page canvas').first().waitFor({ timeout: 20_000 })
@@ -1359,9 +1361,9 @@ try {
     await off.locator('#search').fill('tone')
     await off.locator('.rows.results').getByRole('link', { name: /tone\.wav/ }).waitFor({ timeout: 10_000 })
     await off.getByRole('button', { name: 'Clear' }).click()
-    await offline.setOffline(false)
-    await homeIn(off)
   })
+  // check() records a failure and continues. Restore the network even if a preview failed.
+  await offline.setOffline(false)
 
   await check('with its servers out of reach, a new tab opens the drive from what this browser keeps', async () => {
     // Its PDS and the PLC directory refuse everything; the page itself still loads (offline,
@@ -1388,6 +1390,9 @@ try {
   })
 
   await check('a second tab opens the drive from what the first keeps, and hears of changes', async () => {
+    // Both tabs must be at the root to see second.txt, wherever the preview check left us.
+    await off.goto(origin)
+    await off.getByRole('link', { name: /^Trip( |$)/ }).waitFor({ timeout: 20_000 })
     const second = await offline.newPage({ viewport: { width: 1200, height: 800 } })
     currentPage = second
     if (process.env.E2E_DEBUG) second.on('worker', (w) => w.on('console', (m) => console.log('  worker 2:', m.text())))

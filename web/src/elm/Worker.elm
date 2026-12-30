@@ -144,9 +144,7 @@ type alias Drive =
     , sync : SyncState
     , pins : Set String
     , offline : Maybe Protocol.OfflineState
-    , refreshing : Bool
-    , queue : List String
-    , fetching : Bool
+    , offlineWork : OfflineWork
     , failedFetches : Set String
     , fetchProblem : Maybe String
     , askedPending : Bool
@@ -157,6 +155,25 @@ type alias Drive =
     , spaceSessions : Spaces.Sessions
     , readingSpaces : Bool
     }
+
+
+{-| A scan owns its snapshot. A pin or tree change invalidates it, or discards the
+rest of a download queue. Only the current file may finish before we scan again.
+-}
+type OfflineWork
+    = Idle
+    | Checking
+    | CheckAgain
+    | Fetching (List String) AfterBatch
+
+
+type AfterBatch
+    = Stop
+    | Recheck
+
+
+type alias Login =
+    { did : String, generation : Int }
 
 
 type HomeState
@@ -193,9 +210,7 @@ newDrive did =
     , sync = { running = False, again = False, startedAt = 0, syncedAt = Nothing, unreachable = Nothing, synced = Set.empty }
     , pins = Set.empty
     , offline = Nothing
-    , refreshing = False
-    , queue = []
-    , fetching = False
+    , offlineWork = Idle
     , failedFetches = Set.empty
     , fetchProblem = Nothing
     , askedPending = False
@@ -257,9 +272,9 @@ type Msg
     | SyncAt Bool Time.Posix
     | Synced String (ConcurrentTask.Response Never (List SpaceSynced))
     | Acted String (ConcurrentTask.Response Never (Maybe String))
-    | Pinned String (ConcurrentTask.Response Never ())
-    | OfflineRefreshed String (ConcurrentTask.Response Never Refreshed)
-    | Fetched String String (ConcurrentTask.Response Never ( Maybe Sync.Target, Result Cache.Error () ))
+    | Pinned Login (ConcurrentTask.Response Never ())
+    | OfflineRefreshed Login (ConcurrentTask.Response Never Refreshed)
+    | Fetched Login String (ConcurrentTask.Response Never ( Maybe Sync.Target, Result Cache.Error () ))
     | Searched Int Int String (ConcurrentTask.Response Store.Error (List String))
     | Saved String Bool (ConcurrentTask.Response Never ())
     | SpacesRead String (ConcurrentTask.Response Never ( Spaces.Snapshot, Spaces.Sessions ))
@@ -584,48 +599,41 @@ update msg model =
         Acted _ _ ->
             ( model, Cmd.none )
 
-        Pinned did _ ->
-            forDrive did model <|
+        Pinned owner _ ->
+            forLogin owner model <|
                 \drive ->
                     refreshOffline ( drive, model )
                         |> settle
                         |> andThen (announce (Encode.object [ ( "type", Encode.string "pins" ) ]))
 
-        OfflineRefreshed did (ConcurrentTask.Success refreshed) ->
-            forDrive did model <| \drive -> offlineRefreshed refreshed { drive | refreshing = False } model
-
-        OfflineRefreshed did _ ->
-            forDrive did model <| \drive -> ( { drive | refreshing = False }, model ) |> noCmd
-
-        Fetched did file (ConcurrentTask.Success ( target, result )) ->
-            forDrive did model <|
+        OfflineRefreshed owner response ->
+            forLogin owner model <|
                 \drive ->
-                    let
-                        withTarget =
-                            case target of
-                                Just t ->
-                                    { drive | targets = Dict.insert t.space t drive.targets, fetching = False }
+                    case drive.offlineWork of
+                        CheckAgain ->
+                            -- Even a failed scan must pass on the outstanding request.
+                            refreshOffline ( { drive | offlineWork = Idle }, model ) |> settle
 
-                                Nothing ->
-                                    { drive | fetching = False }
-                    in
-                    case result of
-                        Ok () ->
-                            fetchNext ( withTarget, model )
+                        Checking ->
+                            case response of
+                                ConcurrentTask.Success refreshed ->
+                                    offlineRefreshed refreshed { drive | offlineWork = Idle } model
 
-                        Err (Cache.Network _) ->
-                            -- Offline: tried again after the next sync.
-                            ( { withTarget | queue = [] }, model ) |> reportOffline
+                                _ ->
+                                    ( { drive | offlineWork = Idle }, model ) |> noCmd
 
-                        Err (Cache.Full _) ->
-                            ( { withTarget | queue = [], fetchProblem = Just "There's no more room in this browser to keep files offline. Keep less offline, or free up space on this computer." }, model )
-                                |> reportOffline
+                        _ ->
+                            ( model, Cmd.none )
 
-                        Err (Cache.Failed { message }) ->
-                            fetchNext ( { withTarget | failedFetches = Set.insert file withTarget.failedFetches, fetchProblem = Just message }, model )
+        Fetched owner file response ->
+            forLogin owner model <|
+                \drive ->
+                    case drive.offlineWork of
+                        Fetching rest after ->
+                            fetched file response rest after { drive | offlineWork = Idle } model
 
-        Fetched did _ _ ->
-            forDrive did model <| \drive -> fetchNext ( { drive | fetching = False }, model )
+                        _ ->
+                            ( model, Cmd.none )
 
         Searched request limit query response ->
             case response of
@@ -913,7 +921,7 @@ fromThePage toWorker model =
         KeepOffline { id, on } ->
             case model.drive of
                 Just drive ->
-                    attempt (Pinned drive.did)
+                    attempt (Pinned (login drive model))
                         (Store.setPin { id = id, on = on } |> ConcurrentTask.onError (\_ -> ConcurrentTask.succeed ()))
                         { model
                             | drive =
@@ -925,6 +933,7 @@ fromThePage toWorker model =
 
                                             else
                                                 Set.remove id drive.pins
+                                        , offlineWork = invalidate drive.offlineWork
                                         , fetchProblem = Nothing
                                         , failedFetches = Set.empty
                                     }
@@ -1112,11 +1121,14 @@ fromTheServices value model =
         Ok "cacheChanged" ->
             case model.drive of
                 Just drive ->
-                    if drive.fetching then
-                        ( model, Cmd.none )
+                    case drive.offlineWork of
+                        Fetching rest _ ->
+                            -- Newly cached chunks change availability, but the remaining
+                            -- files are still wanted. Check once after the batch.
+                            ( { drive | offlineWork = Fetching rest Recheck }, model ) |> noCmd
 
-                    else
-                        refreshOffline ( drive, model ) |> settle
+                        _ ->
+                            refreshOffline ( drive, model ) |> settle
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -1482,9 +1494,12 @@ resetTransfers model =
 
 forgetAccount : Model -> Model
 forgetAccount model =
-    -- Late replies must never match a new account's batches.
+    -- Drop unfinished continuations before starting the sign-out tasks. For
+    -- example, an old quota lookup must not configure a later login's cache.
+    -- The generation also guards completions already on their way to update.
     { model
         | generation = model.generation + 1
+        , tasks = ConcurrentTask.cancelAll model.tasks
         , account = Nothing
         , drive = Nothing
         , share = Nothing
@@ -2302,6 +2317,36 @@ announce event =
 -- OFFLINE
 
 
+login : Drive -> Model -> Login
+login drive model =
+    { did = drive.did, generation = model.generation }
+
+
+forLogin : Login -> Model -> (Drive -> ( Model, Cmd Msg )) -> ( Model, Cmd Msg )
+forLogin owner model f =
+    if owner.generation == model.generation then
+        forDrive owner.did model f
+
+    else
+        ( model, Cmd.none )
+
+
+invalidate : OfflineWork -> OfflineWork
+invalidate work =
+    case work of
+        Idle ->
+            Idle
+
+        Checking ->
+            CheckAgain
+
+        CheckAgain ->
+            CheckAgain
+
+        Fetching _ _ ->
+            Fetching [] Recheck
+
+
 {-| Works out what's available offline, and (in the tab that syncs) keeps the cache to its
 limits and what's kept offline, and fetches what of that is missing.
 -}
@@ -2309,8 +2354,8 @@ refreshOffline : ( Drive, Model ) -> ( ( Drive, Model ), Cmd Msg )
 refreshOffline ( drive, model ) =
     case homeOf drive of
         Just home ->
-            if drive.refreshing then
-                ( ( drive, model ), Cmd.none )
+            if drive.offlineWork /= Idle then
+                ( ( { drive | offlineWork = invalidate drive.offlineWork }, model ), Cmd.none )
 
             else
                 let
@@ -2367,10 +2412,13 @@ refreshOffline ( drive, model ) =
                                             )
                                 )
 
+                    checking =
+                        { drive | offlineWork = Checking }
+
                     ( m, cmd ) =
-                        attempt (OfflineRefreshed drive.did) task { model | drive = Just { drive | refreshing = True } }
+                        attempt (OfflineRefreshed (login drive model)) task { model | drive = Just checking }
                 in
-                ( ( { drive | refreshing = True }, m ), cmd )
+                ( ( checking, m ), cmd )
 
         Nothing ->
             ( ( drive, model ), Cmd.none )
@@ -2394,29 +2442,74 @@ offlineRefreshed refreshed drive model =
                         }
             }
 
-        queued =
-            if syncs model drive && drive.stored && drive.queue == [] && not drive.fetching then
-                { withState | queue = refreshed.missing |> List.filter (\id -> not (Set.member id drive.failedFetches)) }
+        missing =
+            if syncs model drive && drive.stored then
+                List.filter (\id -> not (Set.member id drive.failedFetches)) refreshed.missing
 
             else
-                withState
+                []
     in
-    fetchNext ( queued, model )
+    fetchNext missing Stop ( withState, model )
+
+
+fetched : String -> ConcurrentTask.Response Never ( Maybe Sync.Target, Result Cache.Error () ) -> List String -> AfterBatch -> Drive -> Model -> ( Model, Cmd Msg )
+fetched file response rest after drive model =
+    case response of
+        ConcurrentTask.Success ( target, result ) ->
+            let
+                withTarget =
+                    case target of
+                        Just t ->
+                            { drive | targets = Dict.insert t.space t drive.targets }
+
+                        Nothing ->
+                            drive
+
+                -- Stop this batch. A newer request must still run, without
+                -- immediately retrying this file on the same failing store.
+                stop problem =
+                    case after of
+                        Stop ->
+                            reportOffline ( { withTarget | fetchProblem = problem }, model )
+
+                        Recheck ->
+                            refreshOffline
+                                ( { withTarget | failedFetches = Set.insert file withTarget.failedFetches, fetchProblem = problem }, model )
+                                |> settle
+            in
+            case result of
+                Ok () ->
+                    fetchNext rest after ( withTarget, model )
+
+                Err (Cache.Network _) ->
+                    stop withTarget.fetchProblem
+
+                Err (Cache.Full _) ->
+                    stop (Just "There's no more room in this browser to keep files offline. Keep less offline, or free up space on this computer.")
+
+                Err (Cache.Failed { message }) ->
+                    fetchNext rest after ( { withTarget | failedFetches = Set.insert file withTarget.failedFetches, fetchProblem = Just message }, model )
+
+        _ ->
+            fetchNext rest after ( drive, model )
 
 
 {-| Fetches the next file kept offline whose chunks aren't all cached, one at a time.
 -}
-fetchNext : ( Drive, Model ) -> ( Model, Cmd Msg )
-fetchNext ( drive, model ) =
-    case ( drive.fetching, drive.queue, homeOf drive ) of
-        ( False, id :: rest, Just home ) ->
+fetchNext : List String -> AfterBatch -> ( Drive, Model ) -> ( Model, Cmd Msg )
+fetchNext queue after ( drive, model ) =
+    case ( queue, homeOf drive ) of
+        ( id :: rest, Just home ) ->
             case Tree.get id home.tree of
                 Just node ->
                     let
                         source =
                             Home.source home id
+
+                        fetching =
+                            { drive | offlineWork = Fetching rest after }
                     in
-                    attempt (Fetched drive.did id)
+                    attempt (Fetched (login drive model) id)
                         (targetFor drive source.space
                             |> ConcurrentTask.andThen
                                 (\t ->
@@ -2434,21 +2527,19 @@ fetchNext ( drive, model ) =
                                             ConcurrentTask.succeed ( Nothing, Err (Cache.Network { message = "its owner's server isn't known" }) )
                                 )
                         )
-                        { model | drive = Just { drive | fetching = True, queue = rest } }
-                        |> andAlso (reportOfflineCmd { drive | queue = rest, fetching = True })
+                        { model | drive = Just fetching }
+                        |> andAlso (reportOfflineCmd fetching)
 
                 Nothing ->
-                    fetchNext ( { drive | queue = rest }, model )
-
-        ( False, [], Just _ ) ->
-            if drive.fetching then
-                ( { model | drive = Just drive }, Cmd.none )
-
-            else
-                ( { model | drive = Just drive }, reportOfflineCmd drive )
+                    fetchNext rest after ( drive, model )
 
         _ ->
-            ( { model | drive = Just drive }, Cmd.none )
+            case after of
+                Recheck ->
+                    refreshOffline ( drive, model ) |> settle
+
+                Stop ->
+                    reportOffline ( drive, model )
 
 
 reportOffline : ( Drive, Model ) -> ( Model, Cmd Msg )
@@ -2465,13 +2556,12 @@ reportOfflineCmd drive =
                     { state
                         | pinned = Set.toList drive.pins
                         , fetching =
-                            List.length drive.queue
-                                + (if drive.fetching then
-                                    1
+                            case drive.offlineWork of
+                                Fetching rest _ ->
+                                    1 + List.length rest
 
-                                   else
+                                _ ->
                                     0
-                                  )
                         , problem = drive.fetchProblem
                     }
                 )
