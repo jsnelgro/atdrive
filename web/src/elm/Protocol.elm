@@ -23,6 +23,7 @@ type ToWorker
     = OpenLink { request : Int, link : String }
     | OpenHome { request : Int }
     | UnlockHome { request : Int, how : Unlocking }
+    | ReleaseFile String
     | PrepareFile { request : Int, file : String, from : Source }
     | Restore
     | SignIn { input : String, returnTo : String, spaces : Bool }
@@ -44,6 +45,7 @@ type FromWorker
     | SignedIn { account : Account, returnTo : Maybe String }
     | GotProfile Profile
     | SignedOut
+    | SignOutFailed { message : String }
     | GoSignIn { url : String }
     | SignInFailed { message : String }
     | PendingShares (List Pending)
@@ -196,6 +198,9 @@ encodeToWorker toWorker =
         OpenLink { request, link } ->
             Encode.object [ ( "type", Encode.string "openLink" ), ( "request", Encode.int request ), ( "link", Encode.string link ) ]
 
+        ReleaseFile url ->
+            Encode.object [ ( "type", Encode.string "releaseFile" ), ( "url", Encode.string url ) ]
+
         PrepareFile { request, file, from } ->
             Encode.object
                 [ ( "type", Encode.string "prepareFile" )
@@ -272,6 +277,9 @@ toWorkerDecoder =
                         Decode.map2 (\r l -> OpenLink { request = r, link = l })
                             (Decode.field "request" Decode.int)
                             (Decode.field "link" Decode.string)
+
+                    "releaseFile" ->
+                        Decode.map ReleaseFile (Decode.field "url" Decode.string)
 
                     "prepareFile" ->
                         Decode.map3 (\r f from -> PrepareFile { request = r, file = f, from = from })
@@ -415,6 +423,9 @@ encodeFromWorker fromWorker =
         SignedOut ->
             Encode.object [ ( "type", Encode.string "signedOut" ) ]
 
+        SignOutFailed { message } ->
+            Encode.object [ ( "type", Encode.string "signOutFailed" ), ( "message", Encode.string message ) ]
+
         GoSignIn { url } ->
             Encode.object [ ( "type", Encode.string "goSignIn" ), ( "url", Encode.string url ) ]
 
@@ -544,6 +555,9 @@ fromWorkerDecoder =
 
                     "signedOut" ->
                         Decode.succeed SignedOut
+
+                    "signOutFailed" ->
+                        Decode.map (\m -> SignOutFailed { message = m }) (Decode.field "message" Decode.string)
 
                     "goSignIn" ->
                         Decode.map (\u -> GoSignIn { url = u }) (Decode.field "url" Decode.string)

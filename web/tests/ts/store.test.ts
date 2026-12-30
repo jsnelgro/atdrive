@@ -1,8 +1,16 @@
 import init from '@sqlite.org/sqlite-wasm'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { execute } from '../../src/ts/store/db.ts'
+import * as chunks from '../../src/ts/store/chunks.ts'
 import * as ops from '../../src/ts/store/ops.ts'
 import type { Sql } from '../../src/ts/store/ops.ts'
 import { sqlOf } from '../../src/ts/store/sql.ts'
+
+vi.mock('../../src/ts/store/chunks.ts', () => ({
+  removeAll: async () => {},
+  remove: vi.fn(async () => {}),
+  fileSize: vi.fn(),
+}))
 
 // The same queries the worker runs on its database in OPFS, on one in memory.
 const sqlite3 = await init()
@@ -47,6 +55,83 @@ describe('the database', () => {
     ops.setPin(sql, 'late', true)
     expect(ops.open(sql, 'did:plc:a')).toEqual({ wiped: true })
     expect(ops.pins(sql)).toEqual([])
+  })
+})
+
+describe('store ownership', () => {
+  const alice = { account: 'did:plc:a' }
+  const bob = { account: 'did:plc:b' }
+  const space = 'at://did:plc:a/space/app.atdrive.drive/self'
+  const many = Array.from({ length: ops.PART + 1 }, (_, i) => record('document' + i, 'c' + i))
+  const save = { space, repo: alice.account, rev: 'r1', state: 's1', replace: true, put: many, delete: [] }
+
+  it.each(['save', 'index'])('serializes opening B during A’s multi-part %s', async (op) => {
+    const a = await execute(sql, 'open', alice)
+    const work = op === 'save'
+      ? execute(sql, 'saveSpace', save, a)
+      : execute(sql, 'indexNames', { space, names: many.map(({ rkey }) => ({ id: rkey, name: rkey })) }, a)
+    // Let the writer reach its first pause.
+    await Promise.resolve()
+    const [, b] = await Promise.all([work, execute(sql, 'open', bob)])
+    expect(ops.account(sql)).toBe(bob.account)
+    expect(await execute(sql, 'spaces', undefined, b)).toEqual([])
+    expect(await execute(sql, 'search', { query: 'document', limit: 50 }, b)).toEqual([])
+  })
+
+  it('checks ownership when a queued writer starts and when another tab replays a request', async () => {
+    const a = await execute(sql, 'open', alice)
+    const switching = execute(sql, 'open', bob)
+    const queued = execute(sql, 'saveSpace', save, a)
+    const b = await switching
+    await expect(queued).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'setPin', { id: 'late', on: true }, a)).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'spaces', undefined, a)).rejects.toThrow(/session changed/)
+    await expect(execute(sql, 'wipe', alice, a)).rejects.toThrow(/session changed/)
+    expect(await execute(sql, 'pins', undefined, b)).toEqual([])
+    expect(await execute(sql, 'spaces', undefined, b)).toEqual([])
+  })
+
+  describe('signing out', () => {
+    const pin = { id: 'secret plans', on: true }
+    const pinned = async (account: { account: string }) => execute(sql, 'setPin', pin, await execute(sql, 'open', account))
+
+    it('wipes the account’s data from a tab that has no session yet', async () => {
+      await pinned(alice)
+      await execute(sql, 'wipeBeforeOpen', alice)
+      expect(ops.pins(sql)).toEqual([])
+      expect(ops.account(sql)).toBeUndefined()
+    })
+
+    it('wipes after an open that was already on its way', async () => {
+      await pinned(alice)
+      const opening = execute(sql, 'open', alice).catch(() => 'refused')
+      await execute(sql, 'wipeBeforeOpen', alice)
+      await opening
+      expect(ops.pins(sql)).toEqual([])
+      expect(ops.session(sql)).toBeUndefined()
+    })
+
+    it('wipes whatever is here when no one is signed in', async () => {
+      await pinned(alice)
+      await execute(sql, 'wipeBeforeOpen', { account: null })
+      expect(ops.pins(sql)).toEqual([])
+    })
+
+    it('leaves the data of someone who signed in since', async () => {
+      await pinned(bob)
+      await expect(execute(sql, 'wipeBeforeOpen', alice)).rejects.toThrow(/session changed/)
+      expect(ops.pins(sql)).toEqual([pin.id])
+    })
+  })
+
+  it('keeps a session across leadership changes and rotates it on sign-out', async () => {
+    const first = await execute(sql, 'open', alice)
+    expect(await execute(sql, 'open', alice)).toBe(first)
+    await execute(sql, 'wipe', alice, first)
+    const second = await execute(sql, 'open', alice)
+    expect(second).not.toBe(first)
+    await expect(execute(sql, 'put', { key: 'old', value: 1 }, first)).rejects.toThrow(/session changed/)
+    expect(await execute(sql, 'get', { key: 'old' }, second)).toBeNull()
   })
 })
 
@@ -236,11 +321,62 @@ describe('the chunk cache', () => {
     expect(ops.evict(sql, limits, MiB + 1)).toEqual(['a', 'b'])
   })
 
-  it('adds back a chunk the index lost when it is used', async () => {
-    ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 10)
+  it('repairs a lost row only when the backing file still has the expected size', async () => {
+    const session = await execute(sql, 'open', { account: 'did:plc:a' })
+    const used = [{ cid: 'lost', size: 7 }, { cid: 'short', size: 10 }, { cid: 'gone', size: 1 }]
+    vi.mocked(chunks.fileSize).mockResolvedValueOnce(7).mockResolvedValueOnce(3).mockRejectedValueOnce(new Error('missing'))
+    await execute(sql, 'chunksUsed', { used }, session)
     ops.chunksUsed(sql, [{ cid: 'lost', size: 7 }], 20)
     expect(sql.all('SELECT cid, size, used FROM chunks')).toEqual([{ cid: 'lost', size: 7, used: 20 }])
     ops.chunkRemoved(sql, 'lost')
     expect(ops.allChunks(sql)).toEqual([])
   })
+
+  it('finishes eviction before checking a delayed hit and ignores a previous account’s hits', async () => {
+    const a = await execute(sql, 'open', { account: 'did:plc:a' })
+    const chunk = { cid: 'old', size: 1024 }
+    ops.chunkAdded(sql, chunk.cid, chunk.size)
+    let present = true
+    vi.mocked(chunks.remove).mockImplementationOnce(async () => {
+      await Promise.resolve()
+      present = false
+    })
+    vi.mocked(chunks.fileSize).mockImplementationOnce(async () => present ? chunk.size : undefined)
+    const eviction = execute(sql, 'makeRoom', { bytes: 1 }, a)
+    const hit = execute(sql, 'chunksUsed', { used: [chunk] }, a)
+    await Promise.all([eviction, hit])
+    expect(ops.cachedAmong(sql, [chunk.cid])).toEqual([])
+    expect(ops.totals(sql)).toEqual({ cached: 0, kept: 0 })
+    await execute(sql, 'open', { account: 'did:plc:b' })
+    await expect(execute(sql, 'chunksUsed', { used: [chunk] }, a)).rejects.toThrow(/session changed/)
+    expect(ops.allChunks(sql)).toEqual([])
+  })
+})
+
+it('preserves a new login when the previous sign-out is replayed for the same DID', async () => {
+  const alice = { account: 'did:plc:a' }
+  const first = await execute(sql, 'open', alice)
+  await execute(sql, 'wipe', alice, first)
+  const second = await execute(sql, 'open', alice)
+  expect(second).not.toBe(first)
+  await execute(sql, 'setPin', { id: 'new-login-pin', on: true }, second)
+
+  // A worker can resend an unanswered request when the database leader changes.
+  await execute(sql, 'wipe', alice, first).catch((error: Error) => {
+    expect(error.message).toMatch(/session changed/)
+  })
+  expect(ops.pins(sql)).toEqual(['new-login-pin'])
+  expect(ops.session(sql)).toBe(second)
+})
+
+it('rotates sessions on reauthorization and refuses a wipe queued under the old session', async () => {
+  const alice = { account: 'did:plc:a' }
+  const first = await execute(sql, 'open', { ...alice, login: 'first' })
+  await execute(sql, 'setPin', { id: 'keep', on: true }, first)
+  const opening = execute(sql, 'open', { ...alice, login: 'second' })
+  const stale = execute(sql, 'wipe', alice, first)
+  expect(await opening).toBe('second')
+  await expect(stale).rejects.toThrow(/session changed/)
+  await expect(execute(sql, 'wipe', alice)).rejects.toThrow(/session changed/)
+  expect(ops.pins(sql)).toEqual(['keep'])
 })

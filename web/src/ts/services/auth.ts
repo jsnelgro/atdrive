@@ -15,7 +15,8 @@ import {
 import type { Handlers } from '../../../generated/ts/services.ts'
 import { config } from '../config.ts'
 import { clientMetadata, scopeFor } from '../oauthMetadata.ts'
-import { DB_DIRECTORY } from '../store/db.ts'
+import { changingLogin, sameLogin, type Login } from '../login.ts'
+import { announce, DB_DIRECTORY } from '../store/db.ts'
 import { forgetDevices, rememberDevices } from './device.ts'
 import { wipeStore } from './store.ts'
 
@@ -25,6 +26,7 @@ const DB_NAME = 'atdrive-auth'
 const STORES = ['state', 'session', 'dpopNonce', 'account'] as const
 type StoreName = (typeof STORES)[number]
 
+const missing = new Error('No account database')
 let db: Promise<IDBDatabase> | undefined
 /** The database; made only if `create` (signing in). An open that waited behind signing out's
  * delete would otherwise make it anew, empty: it's refused instead (`AbortError`). */
@@ -33,6 +35,9 @@ function open(create: boolean): Promise<IDBDatabase> {
     const request = indexedDB.open(DB_NAME, 1)
     request.onupgradeneeded = () => {
       if (!create) {
+        // Only our deliberate abort means the database is absent. A browser
+        // abort on an existing database must not authorize a wildcard wipe.
+        reject(missing)
         request.transaction?.abort()
         return
       }
@@ -74,12 +79,16 @@ async function run<T>(store: StoreName, mode: IDBTransactionMode, f: (s: IDBObje
   try {
     database = await open(store === 'state')
   } catch (e) {
-    if (store !== 'state' && e instanceof DOMException && e.name === 'AbortError') return undefined as T
+    if (store !== 'state' && e === missing) return undefined as T
     throw e
   }
   return new Promise((resolve, reject) => {
-    const request = f(database.transaction(store, mode).objectStore(store))
-    request.onsuccess = () => resolve(request.result)
+    const transaction = database.transaction(store, mode)
+    const request = f(transaction.objectStore(store))
+    // Don't release the login lock on a write until its transaction commits.
+    if (mode === 'readwrite') transaction.oncomplete = () => resolve(request.result)
+    else request.onsuccess = () => resolve(request.result)
+    transaction.onabort = () => reject(transaction.error)
     request.onerror = () => reject(request.error)
   })
 }
@@ -147,26 +156,54 @@ function oauth(): OAuthClient {
 
 const accounts = store('account', (did: string) => did, (did) => did)
 
-let current: OAuthSession | undefined
+// Older installations stored only the DID. They retain a stable identity until
+// the next OAuth callback, which always installs a fresh, unpredictable ID.
+export async function currentLogin(): Promise<Login | undefined> {
+  const row = await run<Stored<string> & { login?: string } | undefined>('account', 'readonly', (s) => s.get('current'))
+  if (row === undefined) return undefined
+  if (!row || typeof row.value !== 'string' || !row.value ||
+      (row.login !== undefined && (typeof row.login !== 'string' || !row.login))) {
+    throw new Error('Invalid stored login')
+  }
+  return { did: row.value, id: row.login ?? 'legacy/' + row.value }
+}
 
-/** The signed-in session, for the other services: requests to the account's PDS through it are
- * authenticated (DPoP-bound access token, refreshed as needed). */
-/** Signed out in this worker: what's still running fails, rather than opening the account
- * database again (which would make it anew, empty, after signing out deleted it). */
+// Keep this tab bound to one login. A background task never follows another tab
+// into a different account, or a later login for the same account.
+let bound: Login | undefined
+let current: OAuthSession | undefined
 let signedOut = false
 
-export async function signedIn(): Promise<OAuthSession> {
-  if (signedOut) {
-    // Signed out here: not signed in again unless another tab has since.
-    if (!(await exists())) throw new Error('not signed in')
-    signedOut = false
+export const activeLogin = () => bound
+
+function forgetLogin() {
+  signedOut = true
+  bound = undefined
+  current = undefined
+  client = undefined
+}
+
+/** Ignore late sign-out announcements for a login this tab doesn't use. */
+export function acceptAnnouncement(event: unknown): boolean {
+  if (!event || typeof event !== 'object' || !('type' in event) || event.type !== 'signedOut') return true
+  if (!bound || !('login' in event) || event.login !== bound.id) return false
+  forgetLogin()
+  return true
+}
+
+export async function signedIn(expected = bound): Promise<OAuthSession> {
+  const live = await currentLogin()
+  if (!live || signedOut || (expected && !sameLogin(expected, live)) || (bound && !sameLogin(bound, live))) {
+    throw new Error('not signed in to this login')
   }
-  // Who's signed in is asked each time: another tab may have signed out, or in as someone else.
-  const did = await accounts.get('current')
-  if (!did) throw new Error('not signed in')
-  if (current?.did === did) return current
-  current = await oauth().restore(did)
-  return current
+  bound ??= live
+  if (current?.did === live.did) return current
+  const restored = await oauth().restore(live.did)
+  if (restored.did !== live.did || !sameLogin(live, await currentLogin()) || !sameLogin(live, bound)) {
+    throw new Error('not signed in to this login')
+  }
+  current = restored
+  return restored
 }
 
 /** The session is gone for good (refreshing it was refused, or it was revoked), not just out of
@@ -205,25 +242,32 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     }
   },
 
-  'auth:callback': async ({ params }) => {
+  'auth:callback': ({ params }) => changingLogin(async () => {
     try {
-      signedOut = false
-      rememberDevices()
+      const previous = await currentLogin()
       const { session, state } = await oauth().callback(new URLSearchParams(params))
-      await accounts.set('current', session.did)
-      current = session
+      const owner = { did: session.did, id: crypto.randomUUID() }
       const signedInAccount = await account(session)
       await accounts.set('pds', signedInAccount.pds)
       await accounts.set('scope', signedInAccount.scope)
+      await run('account', 'readwrite', (s) => s.put({ value: owner.did, login: owner.id }, 'current'))
+      signedOut = false
+      rememberDevices()
+      bound = owner
+      current = session
+      if (previous) announce({ type: 'signedOut', login: previous.id })
       return { account: signedInAccount, returnTo: state ?? null }
     } catch (e) {
       return { error: authError(e) }
     }
-  },
+  }),
 
-  'auth:restore': async () => {
-    const did = await accounts.get('current')
-    if (!did) return null
+  'auth:restore': () => changingLogin(async () => {
+    const owner = await currentLogin()
+    if (!owner || signedOut) return null
+    const { did } = owner
+    if (bound && !sameLogin(bound, owner)) return null
+    bound = owner
     try {
       const restored = await account(await signedIn())
       await accounts.set('pds', restored.pds)
@@ -232,8 +276,9 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
     } catch (e) {
       if (sessionGone(e)) {
         // Revoked, or expired for good: no session.
-        current = undefined
-        await accounts.del('current').catch(() => {})
+        forgetLogin()
+        await accounts.del('current')
+        announce({ type: 'signedOut', login: owner.id })
         return null
       }
       // Offline, or the PDS unreachable: still signed in as far as anyone can tell, so the drive
@@ -244,41 +289,55 @@ export const authHandlers: Pick<Handlers, 'auth:signIn' | 'auth:callback' | 'aut
       if (pds) return { did, pds, scope }
       return { error: { kind: 'unavailable', message: e instanceof Error ? e.message : String(e) } }
     }
-  },
+  }),
 
-  'auth:signOut': async () => {
-    try {
-      const did = await accounts.get('current')
-      if (did) await oauth().revoke(did)
-    } catch {
-      // Revoking is a courtesy: what matters is that nothing stays here.
-    }
-    signedOut = true
-    current = undefined
-    client = undefined
-    // The local database and the chunk cache (wherever the database is open: another tab's
-    // worker may own it).
-    await wipeStore().catch((e: unknown) => console.warn('the local database wasn\'t wiped:', e))
-    const closing = db
-    db = undefined
-    ;(await closing)?.close()
-    // Deleted, not just asked to be: wait until it is (a connection elsewhere closes itself on
-    // `versionchange`).
-    await new Promise<void>((resolve) => {
-      const request = indexedDB.deleteDatabase(DB_NAME)
-      request.onsuccess = request.onerror = () => resolve()
+  'auth:signOut': () => {
+    const departing = bound
+    return changingLogin(async () => {
+      // Never turn a failed identity lookup into permission to wipe everything.
+      const live = await currentLogin()
+      if (live && (!departing || !sameLogin(departing, live))) {
+        if (bound === departing) forgetLogin()
+        return
+      }
+      const did = live?.did
+      // Revoke local access first. A slow network revocation must not let
+      // another tab continue a delegated preview or an upload meanwhile.
+      await accounts.del('current')
+      const revoking = client
+      forgetLogin()
+      if (live) announce({ type: 'signedOut', login: live.id })
+      try {
+        if (did) await revoking?.revoke(did)
+      } catch {
+        // Revoking is a courtesy: what matters is that nothing stays here.
+      }
+      // The local database and the chunk cache (wherever the database is open: another tab's
+      // worker may own it).
+      const wiped = await wipeStore(did ?? null).then(() => true, () => false)
+      const closing = db
+      db = undefined
+      ;(await closing)?.close()
+      // Deleted, not just asked to be: wait until it is (a connection elsewhere closes itself on
+      // `versionchange`).
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.deleteDatabase(DB_NAME)
+        request.onsuccess = () => resolve()
+        request.onerror = () => reject(request.error)
+      })
+      // This browser's devices (and what they trusted): signing out forgets them, so signing in
+      // again means approving this browser again.
+      await forgetDevices()
+      // Everything else this origin keeps (OPFS, caches), as signing out promises. The database's
+      // own files stay open in the worker that owns it: wiped above, not deleted.
+      try {
+        const root = await navigator.storage.getDirectory()
+        for await (const name of (root as unknown as { keys(): AsyncIterable<string> }).keys())
+          if (name !== DB_DIRECTORY) await root.removeEntry(name, { recursive: true }).catch(() => {})
+      } catch {
+        // No OPFS, or nothing in it.
+      }
+      if (!wiped) throw new Error('Could not confirm the local drive was cleared. Clear site data before sharing this browser.')
     })
-    // This browser's devices (and what they trusted): signing out forgets them, so signing in
-    // again means approving this browser again.
-    await forgetDevices()
-    // Everything else this origin keeps (OPFS, caches), as signing out promises. The database's
-    // own files stay open in the worker that owns it: wiped above, not deleted.
-    try {
-      const root = await navigator.storage.getDirectory()
-      for await (const name of (root as unknown as { keys(): AsyncIterable<string> }).keys())
-        if (name !== DB_DIRECTORY) await root.removeEntry(name, { recursive: true }).catch(() => {})
-    } catch {
-      // No OPFS, or nothing in it.
-    }
   },
 }

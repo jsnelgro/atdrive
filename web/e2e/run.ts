@@ -1283,11 +1283,18 @@ try {
       const pool = await (await root.getDirectoryHandle('.atdrive-db', { create: true })).getDirectoryHandle('.opaque', { create: true })
       await pool.getFileHandle('left-over', { create: true })
     })
+    // A signed-out worker can own SQLite, but must never adopt another
+    // tab's login just because that tab needs to sync.
+    const anonymous = await offline.newPage()
+    await anonymous.goto(origin)
+    await anonymous.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     await off.goto(origin)
     await off.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
     await signIn(off, 'alice.test')
     await off.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
     await off.getByText(/^Synced /).waitFor({ timeout: 30_000 })
+    expect(await anonymous.getByRole('button', { name: 'Sign in', exact: true }).isVisible(), 'the first tab stayed signed out')
+    await anonymous.close()
     await openIn(off, 'From Bob')
     await off.getByRole('link', { name: 'soup.txt' }).waitFor({ timeout: 20_000 })
     await homeIn(off)
@@ -1402,12 +1409,22 @@ try {
     await second.screenshot({ path: join(out, 'second-tab.png') })
   })
 
-  await check('signing out empties the cache', async () => {
+  await check('signing out empties the cache and closes a members-only preview in another tab', async () => {
     const second = offline.pages()[0]!
+    const viewer = await offline.newPage()
+    await viewer.goto(link(garden.space))
+    await viewer.getByRole('heading', { name: 'Garden' }).waitFor({ timeout: 20_000 })
+    const download = await downloadUrl(viewer, 'tomatoes.txt')
+    const text = viewer.locator('.preview.source').getByText('Water daily.')
+    await text.waitFor({ timeout: 10_000 })
     await second.getByRole('button', { name: 'Account' }).click()
     await second.getByRole('button', { name: 'Sign out' }).click()
     await second.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     await until('the cache is emptied', async () => (await cachedChunks(second)) === 0)
+    await viewer.getByRole('heading', { name: 'Not shared, or no longer there' }).waitFor({ timeout: 20_000 })
+    expect(!(await text.isVisible()), 'the private preview was cleared')
+    expect((await get(viewer, download)).status === 404, 'the old download URL was revoked')
+    await viewer.close()
   })
   await offline.close()
 

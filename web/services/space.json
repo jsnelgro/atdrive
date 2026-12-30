@@ -410,9 +410,12 @@
       }
     },
     "applyWrites": {
-      "description": "Writes to one of the signed-in account's own spaces (`space`, its at:// address), in its own repo there, as one transaction: all of them or, if it fails, none. A create fails with `RecordAlreadyExists` if the record exists, an update or delete with `RecordNotFound` if it doesn't, and a record referring to a blob the PDS doesn't have with `BlobNotFound` (each a `failed` error naming it). Returns each write's new CID, none for a delete.",
+      "description": "Requires the preparing upload's login. Writes to one of the signed-in account's own spaces (`space`, its at:// address), in its own repo there, as one transaction: all of them or, if it fails, none. A create fails with `RecordAlreadyExists` if the record exists, an update or delete with `RecordNotFound` if it doesn't, and a record referring to a blob the PDS doesn't have with `BlobNotFound` (each a `failed` error naming it). Returns each write's new CID, none for a delete.",
       "args": {
         "properties": {
+          "upload": {
+            "type": "string"
+          },
           "space": {
             "type": "string"
           },

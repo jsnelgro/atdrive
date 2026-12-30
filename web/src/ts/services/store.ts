@@ -2,7 +2,9 @@
 // tab's worker, or the one that owns it, `store/db.ts`). What's kept and when is Elm's to decide.
 
 import type { Handlers } from '../../../generated/ts/services.ts'
-import { announce, call, isLeader, wantSync } from '../store/db.ts'
+import { duringLogin } from '../login.ts'
+import { announce, call, clearForLogout, isLeader, wantSync } from '../store/db.ts'
+import { activeLogin } from './auth.ts'
 import { enableCache } from './cache.ts'
 
 export const storeHandlers: Pick<
@@ -22,7 +24,10 @@ export const storeHandlers: Pick<
   | 'store:wantSync'
 > = {
   'store:open': guard(async ({ account }) => {
-    await call('open', { account })
+    enableCache(false)
+    const owner = activeLogin()
+    if (owner?.did !== account) throw new Error('The login changed. Reopen the drive.')
+    await duringLogin(() => call('open', { account, login: owner.id }))
     enableCache(true)
   }),
   'store:role': () => ({ leader: isLeader() }),
@@ -50,8 +55,8 @@ export function guard<A, R>(f: (args: A) => Promise<R>): (args: A) => Promise<R 
   }
 }
 
-/** Signing out: everything kept goes, and caching stops. */
-export async function wipeStore(): Promise<void> {
+/** Signing `account` out (`null` if no one is signed in): everything kept goes, and caching stops. */
+export async function wipeStore(account: string | null): Promise<void> {
   enableCache(false)
-  await call('wipe', undefined)
+  await clearForLogout(account)
 }
