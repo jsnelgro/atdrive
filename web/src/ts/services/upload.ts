@@ -12,9 +12,11 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { cidForRawBytes } from '@atproto/lex-data'
 import type { Handlers, UploadError, UploadStoredChunk } from '../../../generated/ts/services.ts'
+import { sameLogin, type Login } from '../login.ts'
 import { randomId, toBase64, toHex } from '../util/bytes.ts'
 import { Chunker, type Gear, gearTable } from '../util/fastcdc.ts'
 import { tid } from '../util/tid.ts'
+import { activeLogin, currentLogin } from './auth.ts'
 import { type ChunkSealing, chunkSealing } from './crypto.ts'
 import { deviceName } from './device.ts'
 import { isNetworkFailure, ownCall } from './space.ts'
@@ -31,11 +33,12 @@ const PROGRESS_EVERY = 250
  * a folder they chose; its name, otherwise). */
 export type Chosen = { file: File; path: string }
 
-const files = new Map<string, File>()
-const prepared = new Map<string, { known: Set<string>; sealing?: ChunkSealing; gear: Promise<Gear> }>()
-const cancels = new Map<string, AbortController>()
+// Cancellation belongs to the chosen file, across store, record preparation and any retry.
+const files = new Map<string, { owner: Login; file: File; controller: AbortController; committing: boolean }>()
+let generation = 0
+const prepared = new Map<string, { owner: Login; known: Set<string>; sealing?: ChunkSealing; gear: Promise<Gear> }>()
 
-type Progress = { type: 'uploading'; file: string; done: number }
+type Progress = { type: 'uploading'; file: string; done: number; committing?: boolean }
 let report: (event: Progress) => void = () => {}
 
 /** Where to say how far storing a file has got (the worker's `fromServices`). */
@@ -45,9 +48,11 @@ export function reportUploading(to: typeof report) {
 
 /** Holds files the person chose; returns what Elm needs to know of each, under a new ID. */
 export function choose(chosen: Chosen[]): { id: string; path: string; size: number; modified: number }[] {
+  const owner = activeLogin()
+  if (!owner) return []
   return chosen.map(({ file, path }) => {
     const id = randomId()
-    files.set(id, file)
+    files.set(id, { owner, file, controller: new AbortController(), committing: false })
     return { id, path, size: file.size, modified: file.lastModified }
   })
 }
@@ -59,8 +64,8 @@ class Stopped extends Error {
 }
 
 /** Uploads one blob to the account's PDS. Returns its CID and size as the PDS stored it. */
-export async function uploadBlob(bytes: Uint8Array): Promise<{ cid: string; size: number }> {
-  const response = await ownCall('com.atproto.repo.uploadBlob', { body: bytes, headers: { 'content-type': CHUNK_TYPE } })
+export async function uploadBlob(bytes: Uint8Array, signal: AbortSignal, owner: Login): Promise<{ cid: string; size: number }> {
+  const response = await ownCall('com.atproto.repo.uploadBlob', { body: bytes, headers: { 'content-type': CHUNK_TYPE }, signal, owner })
   const { blob } = (await response.json()) as { blob?: { ref?: { $link?: string }; size?: number } }
   const cid = blob?.ref?.$link
   if (!cid || typeof blob?.size !== 'number') throw new Error('com.atproto.repo.uploadBlob answered something unexpected')
@@ -73,7 +78,7 @@ export const network = { uploadBlob }
 /** Stores one file's contents: see the module's comment. */
 export async function store(
   file: File,
-  how: { known: Set<string>; sealing?: ChunkSealing; gear: Gear },
+  how: { owner: Login; known: Set<string>; sealing?: ChunkSealing; gear: Gear },
   signal: AbortSignal,
   progress: (done: number) => void,
 ): Promise<{ chunks: UploadStoredChunk[]; size: number; sha256: string; reused: string[]; uploaded: string[] }> {
@@ -88,6 +93,10 @@ export async function store(
   let failure: unknown
   let done = 0
 
+  const checkActive = () => {
+    if (signal.aborted) throw new Stopped({ kind: 'cancelled' })
+  }
+
   const upload = async (plaintext: Uint8Array, index: number) => {
     const encrypted = how.sealing ? await how.sealing.encrypt(plaintext) : undefined
     const bytes = encrypted ? encrypted.ciphertext : plaintext
@@ -97,8 +106,8 @@ export async function store(
     else if (claimed.has(cid)) await claimed.get(cid)
     else {
       const sending = (async () => {
-        if (signal.aborted) throw new Stopped({ kind: 'cancelled' })
-        const stored = await network.uploadBlob(bytes)
+        checkActive()
+        const stored = await network.uploadBlob(bytes, signal, how.owner)
         if (stored.cid !== cid || stored.size !== bytes.length)
           throw new Error(`the server stored a chunk as ${stored.cid}, not ${cid}`)
         uploaded.add(cid)
@@ -106,6 +115,7 @@ export async function store(
       claimed.set(cid, sending)
       await sending
     }
+    checkActive()
     done += plaintext.length
     progress(done)
   }
@@ -113,7 +123,7 @@ export async function store(
   const schedule = async (plaintext: Uint8Array) => {
     while (inFlight.size >= PARALLEL) await Promise.race(inFlight)
     if (failure) throw failure
-    if (signal.aborted) throw new Stopped({ kind: 'cancelled' })
+    checkActive()
     const index = refs.length
     refs.push(undefined as unknown as UploadStoredChunk)
     const task: Promise<void> = upload(plaintext, index)
@@ -127,6 +137,7 @@ export async function store(
   const reader = file.stream().getReader()
   try {
     for (;;) {
+      checkActive()
       let read: ReadableStreamReadResult<Uint8Array>
       try {
         read = await reader.read()
@@ -140,12 +151,13 @@ export async function store(
     }
     const last = chunker.finish()
     if (last) await schedule(last)
-    while (inFlight.size) await Promise.race(inFlight)
-    if (failure) throw failure
   } finally {
     reader.releaseLock()
     await Promise.allSettled(inFlight)
+    // A transport can finish despite cancellation or reject with its own abort error.
+    checkActive()
   }
+  if (failure) throw failure
   if (done !== file.size) throw new Stopped({ kind: 'gone' })
   return { chunks: refs, size: done, sha256: toHex(hasher.digest()), reused: [...reused], uploaded: [...uploaded] }
 }
@@ -159,53 +171,101 @@ function uploadError(e: unknown): UploadError {
   return { kind: 'failed', message: e instanceof Error ? e.message : String(e) }
 }
 
+/** Counts only, for checking ownership without exposing any File or key material. */
+export const uploadCounts = () => ({ files: files.size, batches: prepared.size })
+
+function release(id: string) {
+  files.get(id)?.controller.abort()
+  files.delete(id)
+}
+
+/** Cancel every job for a displaced login, even if its broadcast is delayed. */
+async function stillOwns(owner: Login): Promise<boolean> {
+  const current = await currentLogin().catch(() => undefined)
+  if (sameLogin(owner, current) && sameLogin(owner, activeLogin())) return true
+  for (const [id, file] of files) if (sameLogin(owner, file.owner)) release(id)
+  for (const [id, batch] of prepared) if (sameLogin(owner, batch.owner)) prepared.delete(id)
+  return false
+}
+
+/** The transaction must use the same login that prepared the batch. */
+export async function uploadOwner(upload: string): Promise<Login> {
+  const batch = prepared.get(upload)
+  if (!batch || !(await stillOwns(batch.owner)) || !prepared.has(upload)) throw new Error('This upload has ended')
+  return batch.owner
+}
+
 export const uploadHandlers: Pick<
   Handlers,
-  'upload:prepare' | 'upload:store' | 'upload:cancel' | 'upload:release' | 'upload:finish' | 'upload:stamp'
+  'upload:prepare' | 'upload:store' | 'upload:beforeWrite' | 'upload:cancel' | 'upload:release' | 'upload:finish' | 'upload:reset' | 'upload:stamp'
 > = {
-  'upload:prepare': ({ known, encryption }) => {
+  'upload:prepare': async ({ known, encryption }) => {
+    const owner = activeLogin()
+    const started = generation
+    if (!owner || !(await stillOwns(owner)) || started !== generation) return { error: 'staleLogin' }
     const sealing = encryption ? chunkSealing(encryption.keyring, encryption.keyID) : undefined
     if (encryption && !sealing) return { error: 'unknownKey' }
     const id = randomId()
-    prepared.set(id, { known: new Set(known), ...(sealing ? { sealing } : {}), gear: gearTable(sealing?.chunkerSeed) })
+    prepared.set(id, { owner, known: new Set(known), ...(sealing ? { sealing } : {}), gear: gearTable(sealing?.chunkerSeed) })
     return { upload: id }
   },
 
   'upload:store': async ({ upload, file: fileID, forget }) => {
     const how = prepared.get(upload)
-    const file = files.get(fileID)
-    if (!how || !file) return { error: { kind: 'gone' } }
-    const controller = new AbortController()
-    cancels.set(fileID, controller)
+    const chosen = files.get(fileID)
+    if (!how || !chosen) return { error: { kind: 'gone' } }
+    const { owner, file, controller } = chosen
+    if (!sameLogin(owner, how.owner) || !(await stillOwns(owner)) || controller.signal.aborted) return { error: { kind: 'cancelled' } }
+    if (chosen.committing) {
+      // The PDS refused a missing blob. The retry can be cancelled again.
+      chosen.committing = false
+      report({ type: 'uploading', file: fileID, done: 0 })
+    }
     let told = 0
     try {
       const known = forget?.length ? new Set([...how.known].filter((cid) => !forget.includes(cid))) : how.known
-      return await store(file, { known, ...(how.sealing ? { sealing: how.sealing } : {}), gear: await how.gear }, controller.signal, (done) => {
+      const result = await store(file, { owner, known, ...(how.sealing ? { sealing: how.sealing } : {}), gear: await how.gear }, controller.signal, (done) => {
         const now = performance.now()
         if (now - told < PROGRESS_EVERY && done < file.size) return
         told = now
         report({ type: 'uploading', file: fileID, done })
       })
+      if (!(await stillOwns(owner)) || controller.signal.aborted) return { error: { kind: 'cancelled' } }
+      return result
     } catch (e) {
+      if (!(await stillOwns(owner))) return { error: { kind: 'cancelled' } }
       return { error: uploadError(e) }
-    } finally {
-      cancels.delete(fileID)
+    }
+  },
+
+  'upload:beforeWrite': async ({ upload, file, final }) => {
+    const chosen = files.get(file)
+    const batch = prepared.get(upload)
+    if (!chosen || !batch) return { error: { kind: 'gone' } }
+    if (!sameLogin(chosen.owner, batch.owner) || !(await stillOwns(chosen.owner)) || chosen.controller.signal.aborted) return { error: { kind: 'cancelled' } }
+    if (final) {
+      chosen.committing = true
+      report({ type: 'uploading', file, done: chosen.file.size, committing: true })
     }
   },
 
   'upload:cancel': ({ file }) => {
-    cancels.get(file)?.abort()
+    const chosen = files.get(file)
+    if (chosen && !chosen.committing) chosen.controller.abort()
   },
 
   'upload:release': ({ files: ids }) => {
-    for (const id of ids) {
-      files.delete(id)
-      cancels.get(id)?.abort()
-    }
+    for (const id of ids) release(id)
   },
 
   'upload:finish': ({ upload }) => {
     prepared.delete(upload)
+  },
+
+  'upload:reset': () => {
+    generation++
+    for (const id of files.keys()) release(id)
+    prepared.clear()
   },
 
   'upload:stamp': ({ count }) => ({

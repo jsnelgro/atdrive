@@ -31,12 +31,15 @@ import type { Handlers, SpaceOp, SpaceStoredRecord } from '../../../generated/ts
 import { fromBase64, randomId, toBase64 } from '../util/bytes.ts'
 import { SetHash } from '../util/lthash.ts'
 import { bodyChunks, readRepoArchive } from '../util/repoArchive.ts'
+import type { Login } from '../login.ts'
 import { signedIn } from './auth.ts'
+import { uploadOwner } from './upload.ts'
 import { type Call, isCredentialRefused, NetworkError, spaceError, xrpc, XrpcError } from './xrpc.ts'
 
 type DidString = `did:${string}:${string}`
 
 type Common = {
+  generation: number
   /** The space's `at://` address, and the form the PDS takes in parameters (`at:space/…`). */
   space: string
   wire: string
@@ -60,6 +63,17 @@ export type Session =
   | (Common & { kind: 'own' })
 
 const sessions = new Map<string, Session>()
+let generation = 0
+
+/** Invalidate cached credentials as well as delayed authorizations and readers. */
+export function forgetSessions() {
+  generation++
+  sessions.clear()
+}
+
+function checkSession(s: Session) {
+  if (s.generation !== generation) throw new Error('This space belongs to a previous session')
+}
 
 /** How often reading a whole repo says how far it's got (ms). */
 const READING_EVERY = 250
@@ -104,14 +118,15 @@ function expiry(token: string): number {
 
 /** A request to the signed-in account's own PDS, authenticated with its OAuth session. A body
  * of bytes is sent as it is (with the `content-type` in `headers`); any other, as JSON. */
-export async function ownCall(method: string, { params, body, headers }: Call = {}): Promise<Response> {
+export async function ownCall(method: string, { params, body, headers, signal, owner }: Call & { signal?: AbortSignal; owner?: Login } = {}): Promise<Response> {
   const url = new URL(`/xrpc/${method}`, 'http://pds')
   for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v)
   let response: Response
   try {
-    const s = await signedIn()
+    const s = await signedIn(owner)
     const raw = body instanceof Uint8Array
     response = await s.fetchHandler(url.pathname + url.search, {
+      signal,
       method: body === undefined ? 'GET' : 'POST',
       headers: { ...(body === undefined || raw ? {} : { 'content-type': 'application/json' }), ...headers },
       body: body === undefined ? undefined : raw ? (body.slice().buffer as ArrayBuffer) : JSON.stringify(body),
@@ -149,15 +164,18 @@ async function authorize(s: CredentialSession): Promise<void> {
   // A new key for each credential (0016, "Credential key binding"), and a new delegation token:
   // each is good once, for a minute.
   const keypair = await P256Keypair.create()
+  checkSession(s)
   const delegationToken = s.delegated
     ? ((await (await ownCall('com.atproto.space.getDelegationToken', { params: { space: s.wire } })).json()) as {
         token: string
       }).token
     : undefined
+  checkSession(s)
   const response = await xrpc(s.host, 'com.atproto.space.authorizeSpaceSync', {
     body: { space: s.wire, credentialKey: keypair.did(), ...(delegationToken ? { delegationToken } : {}) },
   })
   const { credential } = (await response.json()) as { credential: string }
+  checkSession(s)
   s.credential = { token: credential, keypair, expires: expiry(credential) }
 }
 
@@ -183,6 +201,7 @@ export async function signed(
   call: Call = {},
   host?: string,
 ): Promise<Response> {
+  checkSession(s)
   if (s.kind === 'own') return ownCall(method, call)
   for (const renew of [false, true]) {
     const { token, keypair } = await credential(s, renew)
@@ -192,7 +211,10 @@ export async function signed(
       keypair,
     })
     try {
-      return await xrpc(host ?? s.reader ?? s.host, method, { ...call, headers: { ...call.headers, ...headers } })
+      checkSession(s)
+      const response = await xrpc(host ?? s.reader ?? s.host, method, { ...call, headers: { ...call.headers, ...headers } })
+      checkSession(s)
+      return response
     } catch (e) {
       if (renew || !isCredentialRefused(e)) throw e
     }
@@ -200,7 +222,7 @@ export async function signed(
   throw new Error('unreachable')
 }
 
-const common = (space: string): Common => ({ space, wire: wire(space), authority: space.slice(5).split('/')[0]! })
+const common = (space: string): Common => ({ generation, space, wire: wire(space), authority: space.slice(5).split('/')[0]! })
 
 type OpsPage = {
   ops: { rev: string; collection: string; rkey: string; cid?: string | null; prev?: string | null; value?: unknown }[]
@@ -302,6 +324,7 @@ export const spaceHandlers: Pick<
       const s: CredentialSession = { kind: 'credential', ...common(space), host: pds, delegated: delegated ?? false }
       // The host's refusal (not shared, deleted, suspended) comes from here.
       await authorize(s)
+      checkSession(s)
       const id = randomId()
       sessions.set(id, s)
       return { session: id }
@@ -501,11 +524,13 @@ export const spaceHandlers: Pick<
 
   // Writes to one of the signed-in account's own spaces, in its own repo there, as one
   // transaction (`applySpaceWrites` in the Swift client): all of them, or none.
-  'space:applyWrites': async ({ space, writes }) => {
+  'space:applyWrites': async ({ space, writes, upload }) => {
     try {
-      const { did } = await signedIn()
+      const owner = await uploadOwner(upload)
+      const { did } = owner
       if (common(space).authority !== did) throw new Error("only your own spaces are written from here")
       const response = await ownCall('com.atproto.space.applyWrites', {
+        owner,
         body: {
           space: wire(space),
           repo: did,

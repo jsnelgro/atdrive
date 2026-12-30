@@ -11,7 +11,7 @@ export type ChunkSizes = { minSize: number; averageSize: number; maxSize: number
 
 /** What the drive uses: 256 KiB to 4 MiB, about 1 MiB on average. The maximum stays under
  * self-hosted PDSes' 5 MB blob limit. */
-export const STANDARD: ChunkSizes = { minSize: 256 << 10, averageSize: 1 << 20, maxSize: 4 << 20 }
+export const STANDARD = Object.freeze({ minSize: 256 << 10, averageSize: 1 << 20, maxSize: 4 << 20 })
 
 /** The gear table: one random 64-bit value per byte value, as high and low halves. */
 export type Gear = { hi: Uint32Array; lo: Uint32Array }
@@ -47,6 +47,7 @@ function topBits(n: number): { hi: number; lo: number } {
  * doesn't depend on how the stream is split into pieces.
  */
 export class Chunker {
+  private readonly sizes: Readonly<ChunkSizes>
   private readonly small: { hi: number; lo: number }
   private readonly large: { hi: number; lo: number }
   /** The current chunk's pieces, until its end is found. */
@@ -57,9 +58,10 @@ export class Chunker {
 
   constructor(
     private readonly gear: Gear,
-    private readonly sizes: ChunkSizes = STANDARD,
+    sizes: ChunkSizes = STANDARD,
   ) {
     const { minSize, averageSize, maxSize } = sizes
+    this.sizes = { minSize, averageSize, maxSize }
     if (!(0 < minSize && minSize <= averageSize && averageSize <= maxSize)) throw new Error('chunk sizes out of order')
     if ((averageSize & (averageSize - 1)) !== 0 || averageSize < 8) throw new Error("the average chunk size isn't a power of two, 8 or more")
     // Below the average size a chunk ends where log2(average) + 2 bits are zero, above it
@@ -69,7 +71,7 @@ export class Chunker {
     this.large = topBits(Math.max(bits - 2, 1))
   }
 
-  /** Adds the next piece of the stream; returns the chunks it completes, in order. */
+  /** Adds a piece and returns the chunks it completes. The caller may reuse the input immediately. */
   update(data: Uint8Array): Uint8Array[] {
     const chunks: Uint8Array[] = []
     let start = 0
@@ -78,7 +80,9 @@ export class Chunker {
       chunks.push(this.take())
       start = end
     }
-    if (start < data.length) this.pending.push(data.subarray(start))
+    // Only the unfinished tail survives this call. Copy it even for Buffer inputs,
+    // whose slice() would give another view of the caller's storage.
+    if (start < data.length) this.pending.push(new Uint8Array(data.subarray(start)))
     return chunks
   }
 
@@ -94,7 +98,7 @@ export class Chunker {
   private take(): Uint8Array {
     const parts = this.pending
     this.pending = []
-    if (parts.length === 1) return parts[0]!.slice()
+    if (parts.length === 1) return new Uint8Array(parts[0]!)
     const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
     let offset = 0
     for (const part of parts) {

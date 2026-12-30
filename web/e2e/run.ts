@@ -1064,10 +1064,8 @@ try {
     await row$('Spaces').waitFor({ state: 'detached', timeout: 10_000 })
   })
 
-  /** Uploads to the folder that's open, from its Upload menu: files (name and contents), or a
-   * folder on disk; then waits for every one to be uploaded. */
-  const upload = async (p: Page, chosen: { files: { name: string; contents: Uint8Array }[] } | { folder: string }, count: number) => {
-    const before = await p.locator('.uploads .upload-item .done').count()
+  type Selection = { files: { name: string; contents: Uint8Array }[] } | { folder: string }
+  const chooseFiles = async (p: Page, chosen: Selection) => {
     await p.locator('#upload-button').click()
     const menu = p.getByRole('menu', { name: /^Upload to / })
     await menu.waitFor({ timeout: 10_000 })
@@ -1078,6 +1076,11 @@ try {
     } else {
       await menu.locator('input[type=file][webkitdirectory]').setInputFiles(chosen.folder)
     }
+  }
+  /** Uploads into the open folder and waits for every file to finish. */
+  const upload = async (p: Page, chosen: Selection, count: number) => {
+    const before = await p.locator('.uploads .upload-item .done').count()
+    await chooseFiles(p, chosen)
     const panel = p.locator('.uploads')
     await panel.waitFor({ timeout: 10_000 })
     // The panel lists earlier uploads too, until it's closed.
@@ -1116,6 +1119,37 @@ try {
     'video.bin': noise(2_500_000, 7),
     'todo.md': new TextEncoder().encode('# Another todo\n'),
   }
+
+  await check('cancelling queued files and pending final blobs publishes no file records', async () => {
+    const endpoint = pds.url + '/xrpc/com.atproto.repo.uploadBlob**'
+    const names = ['cancel-a.bin', 'cancel-b.bin', 'cancel-c.bin']
+    const panel = signedIn.locator('.uploads')
+    let requests = 0
+    await signedIn.route(endpoint, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue()
+      // Keep the request pending. The browser aborts it when the user cancels.
+      requests++
+    })
+    try {
+      await chooseFiles(signedIn, { files: names.map((name, i) => ({ name, contents: noise(3, i + 1) })) })
+      // Both slots are occupied by one-blob files. The third is still waiting.
+      for (const start = Date.now(); requests < 2 && Date.now() - start < 10_000;) await signedIn.waitForTimeout(50)
+      expect(requests === 2, 'both blob requests started')
+      const waiting = panel.locator('.upload-item').filter({ hasText: 'Waiting' })
+      const queued = await waiting.locator('.upload-name').textContent({ timeout: 10_000 })
+      await waiting.locator('.cancel').click()
+      for (const name of names) {
+        if (name !== queued) await panel.getByRole('button', { name: 'Cancel ' + name, exact: true }).click()
+      }
+      await panel.getByText('Cancelled', { exact: true }).nth(2).waitFor({ timeout: 10_000 })
+      expect(requests === 2, 'the queued file never started')
+    } finally {
+      await signedIn.unroute(endpoint)
+    }
+    const nodes = await nodesByName(alice, home.space)
+    expect(names.every((name) => !nodes[name]), 'no cancelled file was published')
+    await panel.getByRole('button', { name: 'Close' }).click()
+  })
 
   await check('files chosen upload into the folder that is open, and download byte for byte', async () => {
     await openFolder('Docs')
@@ -1249,11 +1283,18 @@ try {
       const pool = await (await root.getDirectoryHandle('.atdrive-db', { create: true })).getDirectoryHandle('.opaque', { create: true })
       await pool.getFileHandle('left-over', { create: true })
     })
+    // A signed-out worker can own SQLite, but must never adopt another
+    // tab's login just because that tab needs to sync.
+    const anonymous = await offline.newPage()
+    await anonymous.goto(origin)
+    await anonymous.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     await off.goto(origin)
     await off.waitForFunction(() => navigator.serviceWorker?.controller !== null, null, { timeout: 10_000 })
     await signIn(off, 'alice.test')
     await off.getByRole('heading', { name: 'My drive' }).waitFor({ timeout: 30_000 })
     await off.getByText(/^Synced /).waitFor({ timeout: 30_000 })
+    expect(await anonymous.getByRole('button', { name: 'Sign in', exact: true }).isVisible(), 'the first tab stayed signed out')
+    await anonymous.close()
     await openIn(off, 'From Bob')
     await off.getByRole('link', { name: 'soup.txt' }).waitFor({ timeout: 20_000 })
     await homeIn(off)
@@ -1368,12 +1409,22 @@ try {
     await second.screenshot({ path: join(out, 'second-tab.png') })
   })
 
-  await check('signing out empties the cache', async () => {
+  await check('signing out empties the cache and closes a members-only preview in another tab', async () => {
     const second = offline.pages()[0]!
+    const viewer = await offline.newPage()
+    await viewer.goto(link(garden.space))
+    await viewer.getByRole('heading', { name: 'Garden' }).waitFor({ timeout: 20_000 })
+    const download = await downloadUrl(viewer, 'tomatoes.txt')
+    const text = viewer.locator('.preview.source').getByText('Water daily.')
+    await text.waitFor({ timeout: 10_000 })
     await second.getByRole('button', { name: 'Account' }).click()
     await second.getByRole('button', { name: 'Sign out' }).click()
     await second.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 20_000 })
     await until('the cache is emptied', async () => (await cachedChunks(second)) === 0)
+    await viewer.getByRole('heading', { name: 'Not shared, or no longer there' }).waitFor({ timeout: 20_000 })
+    expect(!(await text.isVisible()), 'the private preview was cleared')
+    expect((await get(viewer, download)).status === 404, 'the old download URL was revoked')
+    await viewer.close()
   })
   await offline.close()
 
