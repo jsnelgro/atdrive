@@ -40,8 +40,13 @@ public enum IgnoredFiles {
             }
         }
         func text(_ node: Node?) async throws -> String? {
-            guard let node, (node.record.size ?? 0) <= IgnoreRules.maximumFileSize else { return nil }
-            return try await read(node)
+            guard let node else { return nil }
+            guard (node.record.size ?? 0) <= IgnoreRules.maximumFileSize else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            let contents = try await read(node)
+            guard contents.utf8.count <= IgnoreRules.maximumFileSize else { throw CocoaError(.fileReadTooLarge) }
+            return contents
         }
         var rules = IgnoreRules(settings)
         for (folder, files) in byFolder {

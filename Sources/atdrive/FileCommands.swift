@@ -124,7 +124,7 @@ struct Put: AsyncParsableCommand {
 
     func run() async throws {
         // A config.toml that can't be read stops it, rather than upload what it may ignore.
-        let ignore = includeIgnored || !recursive ? IgnoreSettings.none : try ConfigFile.standard().load().ignore
+        let ignore: IgnoreSettings? = includeIgnored || !recursive ? nil : try ConfigFile.standard().load().ignore
         let drive = try await Context.load().joined
         let sources = paths.count == 1 ? paths : Array(paths.dropLast())
         let destination = DrivePath(paths.count == 1 ? "/" : paths.last!)
@@ -176,14 +176,14 @@ struct Uploader {
     var state: DriveState
     let recursive: Bool
     /// What's left out inside a folder being uploaded (and `SyncIgnore`'s names, always).
-    let ignore: IgnoreSettings
+    let ignore: IgnoreSettings?
     /// Chunks the drive has: those current files use, and those uploaded since.
     var known: Set<String>
     /// The folder being uploaded (named on the command line), and its ignore rules so far.
     private var top = ""
-    private var rules = IgnoreRules(.none)
+    private var rules: IgnoreRules?
 
-    init(drive: JoinedDrive, state: DriveState, recursive: Bool, ignore: IgnoreSettings, known: Set<String>) {
+    init(drive: JoinedDrive, state: DriveState, recursive: Bool, ignore: IgnoreSettings?, known: Set<String>) {
         self.drive = drive
         self.state = state
         self.recursive = recursive
@@ -197,7 +197,7 @@ struct Uploader {
         if isDirectory {
             guard recursive else { throw ATDriveError.needsRecursive(local.relativePath) }
             top = local.standardizedFileURL.path
-            rules = IgnoreRules(ignore)
+            rules = ignore.map(IgnoreRules.init)
             try await uploadFolder(local, as: name, in: parent, at: path, relative: "")
         } else {
             try await uploadFile(local, as: name, in: parent, at: path)
@@ -225,6 +225,9 @@ struct Uploader {
     private mutating func uploadFolder(
         _ local: URL, as name: String, in parent: String?, at path: DrivePath, relative: String
     ) async throws {
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: local, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+        try rules?.read(folder: relative, in: top, names: Set(entries.map(\.lastPathComponent)))
         let folder: Node
         switch state.child(named: name, in: parent) {
         case let existing? where existing.isFolder:
@@ -236,16 +239,13 @@ struct Uploader {
             state.add(folder)
             print("+ \(path)/")
         }
-        let entries = try FileManager.default.contentsOfDirectory(
-            at: local, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
-        rules.read(folder: relative, in: top, names: Set(entries.map(\.lastPathComponent)))
         for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let values = try entry.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
             let childName = entry.lastPathComponent
             let childPath = path.appending(childName)
             let childRelative = relative.isEmpty ? childName : "\(relative)/\(childName)"
             if SyncIgnore.isIgnored(childName, atTop: relative.isEmpty) { continue }
-            if values.isSymbolicLink != true, rules.matches(childRelative, isFolder: values.isDirectory == true) {
+            if values.isSymbolicLink != true, rules?.matches(childRelative, isFolder: values.isDirectory == true) == true {
                 print("- \(childPath)\(values.isDirectory == true ? "/" : "")  (ignored)")
                 continue
             }
