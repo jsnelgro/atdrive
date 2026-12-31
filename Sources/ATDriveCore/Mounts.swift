@@ -336,8 +336,38 @@ public struct JoinedSnapshot: Sendable {
     /// people's shares have their owners' names (`sharedNames`).
     static func join(_ home: DriveTree, _ mounts: [String: MountState], spaces: SpacesFolder? = nil) -> DriveTree {
         let names = sharedNames(home, mounts)
-        var nodes = Array(home.nodes.values)
+        var nodes: [Node] = []
         var unreadable = Array(home.unreadable.values)
+        var folders: [(String, DriveTree)] = []
+        var count = home.nodes.count
+        // Decide the fate of each mount once, before appending any children.
+        // A single-file share replaces the mount itself and has no subtree.
+        nodes.reserveCapacity(count)
+        for mount in home.nodes.values {
+            let id = mount.id
+            guard let state = mounts[id] else {
+                nodes.append(mount)
+                continue
+            }
+            if state.problem?.isDeletion == true { continue }
+            guard let tree = state.snapshot?.tree else {
+                if state.isHeld {
+                    unreadable.append(UnreadableNode(id: id, cid: mount.cid, reason: .unavailable, value: nil))
+                } else {
+                    nodes.append(mount)
+                }
+                continue
+            }
+            let displayed = renamed(mount, names[id])
+            if let file = sharedFile(state) {
+                nodes.append(fileView(mount: displayed, file: file))
+            } else {
+                nodes.append(displayed)
+                folders.append((id, tree))
+                count += tree.nodes.count
+            }
+        }
+        nodes.reserveCapacity(count)
         if let spaces {
             if let folder = spaces.nodes(named: SpacesFolder.name(spaces.settings.folder, besides: home)) {
                 nodes += folder
@@ -346,28 +376,7 @@ public struct JoinedSnapshot: Sendable {
                 unreadable.append(UnreadableNode(id: SpacesFolder.id, cid: "spaces", reason: .unavailable, value: nil))
             }
         }
-        for (id, state) in mounts.sorted(by: { $0.key < $1.key }) where home.nodes[id] != nil {
-            if state.problem?.isDeletion == true {
-                nodes.removeAll { $0.id == id }
-                continue
-            }
-            guard let tree = state.snapshot?.tree else {
-                if state.isHeld, let mount = home.nodes[id] {
-                    nodes.removeAll { $0.id == id }
-                    unreadable.append(
-                        UnreadableNode(id: id, cid: mount.cid, reason: .unavailable, value: nil))
-                }
-                continue
-            }
-            if let file = sharedFile(state), let mount = home.nodes[id] {
-                nodes.removeAll { $0.id == id }
-                nodes.append(fileView(mount: renamed(mount, names[id]), file: file))
-                continue
-            }
-            if let name = names[id], let mount = home.nodes[id] {
-                nodes.removeAll { $0.id == id }
-                nodes.append(renamed(mount, name))
-            }
+        for (id, tree) in folders.sorted(by: { $0.0 < $1.0 }) {
             for node in tree.nodes.values {
                 var record = node.record
                 record.parent = tree.parent(of: node.id).map { NodeID.join(id, $0) } ?? id
