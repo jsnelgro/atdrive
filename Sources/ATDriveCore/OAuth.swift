@@ -97,11 +97,12 @@ public enum OAuthLogin {
     /// holds the result. Pass `pastedRedirect` to accept that address from the user as well:
     /// whichever arrives first wins. (The code in it is useless without this process's PKCE
     /// verifier and DPoP key, so pasting it is safe.) `spaces` asks for `spacesScope` too.
+    /// Pass a store to install a fresh login as part of the authorization exchange.
     public static func signIn(
         identifier: String, resolver: IdentityResolver = IdentityResolver(),
         environment: [String: String] = ProcessInfo.processInfo.environment, spaces: Bool = false,
         transport: any HTTPTransport = URLSessionTransport(), timeout: TimeInterval = 600,
-        open: @Sendable (URL) async throws -> Void,
+        savingTo store: SessionStore? = nil, open: @Sendable (URL) async throws -> Void,
         pastedRedirect: (@Sendable () async throws -> String)? = nil
     ) async throws -> Session {
         let listener = try LoopbackServer()
@@ -117,7 +118,7 @@ public enum OAuthLogin {
         } else {
             params = try await listener.waitForRedirect(timeout: timeout)
         }
-        return try await pending.complete(with: params, transport: transport)
+        return try await pending.complete(with: params, transport: transport, savingTo: store)
     }
 
     /// The sign-in result from an address the user copied out of their browser
@@ -172,6 +173,14 @@ public enum OAuthLogin {
     }
 }
 
+/// Only the authorization code exchange can create a replacement login. A
+/// session loaded from disk or returned by a refresh cannot be installed as one.
+struct NewLogin {
+    let session: Session
+
+    fileprivate init(_ session: Session) { self.session = session }
+}
+
 /// A sign-in waiting for the user to approve it in the browser.
 public struct PendingAuthorization: Sendable {
     /// Open this in a browser.
@@ -186,7 +195,10 @@ public struct PendingAuthorization: Sendable {
     let nonce: String?
 
     /// Step 3: exchange the redirect's code for tokens.
-    public func complete(with params: [String: String], transport: any HTTPTransport = URLSessionTransport())
+    public func complete(
+        with params: [String: String], transport: any HTTPTransport = URLSessionTransport(),
+        savingTo store: SessionStore? = nil
+    )
         async throws -> Session
     {
         guard params["state"] == state else { throw ATDriveError.loginFailed("unexpected sign-in response") }
@@ -217,16 +229,19 @@ public struct PendingAuthorization: Sendable {
         guard tokens.sub == identity.did else {
             throw ATDriveError.identity("signed in as \(tokens.sub), expected \(identity.did)")
         }
-        guard let refreshToken = tokens.refresh_token else {
-            throw ATDriveError.loginFailed("the server didn't issue a refresh token")
+        guard tokens.isUsable, let refreshToken = tokens.refresh_token else {
+            throw ATDriveError.loginFailed("the server didn't issue usable DPoP tokens")
         }
-        return Session(
+        let session = Session(
             did: identity.did, handle: identity.handle ?? identity.did, service: identity.pds,
             accessJwt: tokens.access_token, refreshJwt: refreshToken,
             oauth: OAuthInfo(
                 issuer: server.issuer, tokenEndpoint: server.tokenEndpoint,
                 revocationEndpoint: server.revocationEndpoint, clientID: clientID,
                 dpopKey: key.rawRepresentation, expiresAt: tokens.expiresAt))
+        try Task.checkCancellation()
+        try store?.save(NewLogin(session))
+        return session
     }
 }
 
@@ -241,12 +256,16 @@ public struct OAuthInfo: Codable, Sendable, Equatable {
     public var expiresAt: Date?
 }
 
-struct TokenResponse: Decodable {
+struct TokenResponse: Decodable, Sendable {
     var access_token: String
     var token_type: String
     var refresh_token: String?
     var expires_in: Double?
     var sub: String
+
+    var isUsable: Bool {
+        token_type.lowercased() == "dpop" && !access_token.isEmpty && refresh_token?.isEmpty != true
+    }
 
     var expiresAt: Date? { expires_in.map { Date().addingTimeInterval($0) } }
 }

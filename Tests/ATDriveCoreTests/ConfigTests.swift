@@ -383,7 +383,7 @@ import Testing
             oauth: OAuthInfo(
                 issuer: "https://pds.test", tokenEndpoint: URL(string: "https://pds.test/token")!,
                 revocationEndpoint: nil, clientID: "c", dpopKey: Data([1, 2]), expiresAt: nil))
-        try store.save(session)
+        try store.seedForTest(session)
         #expect(try store.load() == session)
         let file = directory.appendingPathComponent("state/session.json")
         let fileMode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber

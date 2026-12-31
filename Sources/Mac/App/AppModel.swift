@@ -175,10 +175,11 @@ final class AppModel {
         let handle = handle
         signingIn = Task {
             do {
-                let session = try await OAuthLogin.signIn(identifier: handle, spaces: config.spacesEnabled) { url in
+                let session = try await OAuthLogin.signIn(
+                    identifier: handle, spaces: config.spacesEnabled, savingTo: store
+                ) { url in
                     await MainActor.run { _ = NSWorkspace.shared.open(url) }
                 }
-                try store.save(session)
                 state = .openingDrive(handle: session.handle)
                 await openDrive(handle: session.handle)
             } catch is CancellationError {

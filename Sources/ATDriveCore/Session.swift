@@ -25,6 +25,16 @@ public struct Session: Codable, Sendable, Equatable {
         self.refreshJwt = refreshJwt
         self.oauth = oauth
     }
+
+    /// A refresh rotates tokens without replacing the account, PDS or proof key.
+    func refreshed(with tokens: TokenResponse) throws -> Session {
+        guard tokens.sub == did, tokens.isUsable else { throw ATDriveError.sessionEnded }
+        var updated = self
+        updated.accessJwt = tokens.access_token
+        updated.refreshJwt = tokens.refresh_token ?? refreshJwt
+        updated.oauth.expiresAt = tokens.expiresAt
+        return updated
+    }
 }
 
 /// Owns the live session: signs each request (DPoP for OAuth), keeps the servers' DPoP nonces,
@@ -32,14 +42,15 @@ public struct Session: Codable, Sendable, Equatable {
 /// the same moment), and reports each change so it can be saved.
 public actor SessionManager {
     public private(set) var session: Session
-    private let onChange: @Sendable (Session) -> Void
+    private enum Persistence: Sendable {
+        case local(@Sendable (Session) -> Void)
+        case shared(SessionStore)
+    }
+    private let persistence: Persistence
     private let transport: any HTTPTransport
     private var refreshing: Task<Void, Error>?
     /// Latest DPoP nonce per server origin.
     private var nonces: [String: String] = [:]
-    /// Where the session is saved, for a session other processes share.
-    private let store: SessionStore?
-
     /// A session only this process uses; `onChange` gets each refresh, to save it.
     public init(
         _ session: Session, transport: any HTTPTransport = URLSessionTransport(),
@@ -47,8 +58,7 @@ public actor SessionManager {
     ) {
         self.session = session
         self.transport = transport
-        self.onChange = onChange
-        store = nil
+        persistence = .local(onChange)
     }
 
     /// A session saved in `store`, which other processes may use too: the Mac app, its Finder
@@ -60,8 +70,7 @@ public actor SessionManager {
     public init(_ session: Session, store: SessionStore, transport: any HTTPTransport = URLSessionTransport()) {
         self.session = session
         self.transport = transport
-        self.onChange = { _ in }
-        self.store = store
+        persistence = .shared(store)
     }
 
     /// Headers that authenticate a request to the PDS, and the access token they use.
@@ -94,36 +103,27 @@ public actor SessionManager {
         // must not clear a newer refresh or restore an earlier token.
         let task = Task {
             defer { refreshing = nil }
-            let updated = try await Self.refreshed(current, store: store, nonce: nonce, transport: transport)
+            let updated: Session
+            switch persistence {
+            case .local:
+                let tokens = try await Self.requestTokens(current, nonce: nonce, transport: transport)
+                updated = try current.refreshed(with: tokens)
+            case .shared(let store):
+                updated = try await store.refresh(current) { [transport] latest in
+                    try await Self.requestTokens(latest, nonce: nonce, transport: transport)
+                }
+            }
             if session != updated {
                 session = updated
-                onChange(updated)
+                if case .local(let onChange) = persistence { onChange(updated) }
             }
         }
         refreshing = task
         try await task.value
     }
 
-    /// `session` refreshed, or the session another process has already refreshed it to.
-    private static func refreshed(
-        _ session: Session, store: SessionStore?, nonce: String?, transport: any HTTPTransport
-    ) async throws -> Session {
-        guard let store else { return try await refreshedOAuth(session, nonce: nonce, transport: transport) }
-        return try await store.storage.withLock {
-            let latest = try store.sessionForRefresh(session)
-            if latest.accessJwt != session.accessJwt,
-                latest.oauth.expiresAt.map({ $0.timeIntervalSinceNow > 60 }) ?? true
-            {
-                return latest
-            }
-            let updated = try await refreshedOAuth(latest, nonce: nonce, transport: transport)
-            try store.saveRefresh(updated, replacing: latest)
-            return updated
-        }
-    }
-
-    private static func refreshedOAuth(_ session: Session, nonce: String?, transport: any HTTPTransport)
-        async throws -> Session
+    private static func requestTokens(_ session: Session, nonce: String?, transport: any HTTPTransport)
+        async throws -> TokenResponse
     {
         let oauth = session.oauth
         let data: Data
@@ -139,12 +139,7 @@ public actor SessionManager {
             // Sessions for apps like this one end after two weeks; time to sign in again.
             throw ATDriveError.sessionEnded
         }
-        let tokens = try JSONDecoder().decode(TokenResponse.self, from: data)
-        var updated = session
-        updated.accessJwt = tokens.access_token
-        updated.refreshJwt = tokens.refresh_token ?? session.refreshJwt
-        updated.oauth.expiresAt = tokens.expiresAt
-        return updated
+        return try JSONDecoder().decode(TokenResponse.self, from: data)
     }
 
     private static func origin(_ url: URL) -> String {
