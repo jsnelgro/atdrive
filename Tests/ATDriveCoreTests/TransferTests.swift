@@ -147,8 +147,14 @@ import Testing
 
     /// Keys are replaced when a device is removed, and converting stores every file again with
     /// the new key: new chunks, which the same contents uploaded afterwards then reuse.
-    @Test(.enabled(if: TestMode.encrypted)) func chunksAreStoredAgainWhenKeysRotate() async throws {
-        let recoveryKey = try #require(recoveryKey)
+    @Test func chunksAreStoredAgainWhenKeysRotate() async throws {
+        let recoveryKey: RecoveryKey
+        if TestMode.encrypted {
+            recoveryKey = try #require(self.recoveryKey)
+        } else {
+            recoveryKey = try await laptop.enableEncryption()
+            #expect(try await laptop.convert().isSettled)
+        }
         let data = Self.noise(200_000, seed: 5)
         let before = try await laptop.upload(try file(data), as: "a.bin", in: nil)
         let phone = pds.device("phone", transfers: Self.small)

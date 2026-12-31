@@ -7,7 +7,7 @@ import Testing
 /// into folders of their own (see `LiveTests`):
 ///
 ///     ATDRIVE_LIVE_STATE=~/.atdrive-live-a ATDRIVE_LIVE_STATE_B=~/.atdrive-live-b \
-///         scripts/test.sh --filter LiveSharingTests
+///         scripts/test-live.sh --filter LiveSharingTests
 ///
 /// The first account shares a new folder with the second, by link and as a member; the second
 /// reads it; then it's unshared and its space deleted. Each account's drive must exist.
@@ -28,7 +28,9 @@ struct LiveSharingTests {
 
         let name = "atdrive-live-share-\(TID.next())"
         let folder = try await owner.createFolder(named: name, in: nil)
-        let file = try temporaryDirectory().appendingPathComponent("hello.txt")
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("hello.txt")
         try Data("shared over the live PDS".utf8).write(to: file)
         _ = try await owner.upload(file, as: "hello.txt", in: folder.id)
         var mount = try await owner.share(folder)

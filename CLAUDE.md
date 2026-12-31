@@ -17,10 +17,11 @@ client in `web/` (Elm and TypeScript; `web/README.md`).
   Testing on 6.0 can't take `try` inside `#expect(...)`: compute the value first.
 - `scripts/test.sh`: unit tests (`--filter Name` to run some), run twice: the drive-logic suites
   on a plain drive, then on an encrypted one (`ATDRIVE_TEST_MODE=plain` or `=encrypted` runs one;
-  `TestMode` in `FakePDS.swift`). Anything about how the drive behaves has to pass on both. They
-  hit a real PDS only when enabled: `OAuthLiveTests` with `ATDRIVE_LIVE_HANDLE`, the others with
-  `ATDRIVE_LIVE_STATE` (and `ATDRIVE_LIVE_STATE_B`, a second account, for sharing): a folder
-  `ATDRIVE_STATE_DIR=<folder> atdrive login <handle>` saved a session to.
+  `TestMode` in `FakePDS.swift`). Anything about how the drive behaves has to pass on both.
+  Both `scripts/test.sh` and plain `swift test` select only the offline suite.
+- `scripts/test-live.sh` selects `Tests/ATDriveIntegrationTests` and runs the live checks once,
+  serially. Use `scripts/test-live.sh list` to compile and list them without running them. See
+  README.md for the PDS account and Secret Service settings. Use dedicated test accounts.
 - `scripts/build.sh`: release binary at `build/atdrive`. The Swift runtime is static on Linux.
 - `scripts/build-static.sh`: fully static Linux binaries (musl, Swift's Static Linux SDK, x86_64
   and aarch64) packed into `dist/`, as released. Needs a Swift 6.4.x toolchain listed in the script
