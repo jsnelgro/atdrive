@@ -242,7 +242,7 @@ struct StateFolder {
         try replace(URL(fileURLWithPath: file), with: URL(fileURLWithPath: temporary))
     }
 
-    /// Takes the lock for as long as the returned descriptor stays open.
+    /// Keep the descriptor until the owner calls unlock(_:) on it.
     func lock() throws -> Int32 {
         let descriptor = open(lockFile, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
         guard descriptor >= 0 else {
@@ -253,5 +253,12 @@ struct StateFolder {
             throw SyncError.alreadyRunning(root)
         }
         return descriptor
+    }
+
+    /// A forked child can still have a copy of this descriptor until it calls exec.
+    /// Release the lock now so an immediate restart needn't wait for that copy to close.
+    static func unlock(_ descriptor: Int32) {
+        while flock(descriptor, LOCK_UN) != 0 && errno == EINTR {}
+        close(descriptor)
     }
 }

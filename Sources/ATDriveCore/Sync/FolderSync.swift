@@ -44,7 +44,7 @@ public final class FolderSync {
     private var state: SyncState
     /// A pass may already have changed files on both sides when saving fails.
     private var pendingCheckpoint: SyncState?
-    private var lockDescriptor: Int32
+    private let lockDescriptor: Int32
     /// The drive as last fetched.
     private var remote: JoinedSnapshot?
     /// Whether this process wrote to the drive since `remote` was fetched: it's brought up to
@@ -96,7 +96,7 @@ public final class FolderSync {
         // Only this user: it holds the drive's metadata (names, history, and on an encrypted
         // drive the keys to chunks), and downloads in progress.
         chmod(folder.path, 0o700)
-        lockDescriptor = try folder.lock()
+        let descriptor = try folder.lock()
         do {
             if let saved = try folder.load() {
                 guard saved.owner == drive.owner, saved.space == drive.space else {
@@ -108,9 +108,10 @@ public final class FolderSync {
                 try folder.save(state)
             }
         } catch {
-            close(lockDescriptor)
+            StateFolder.unlock(descriptor)
             throw error
         }
+        lockDescriptor = descriptor
         // A head start for the first pass, which still brings it up to date before using it:
         // it may predate this folder's last writes.
         remote = folder.loadSnapshot(drive: drive.home).map { JoinedSnapshot(home: $0) }
@@ -126,7 +127,7 @@ public final class FolderSync {
             folder: url, drive: JoinedDrive(home: drive, access: nil), settle: settle, ignore: ignore, log: log)
     }
 
-    deinit { close(lockDescriptor) }
+    deinit { StateFolder.unlock(lockDescriptor) }
 
     /// Switches to a new session for the same account (after signing in again).
     public func use(_ drive: Drive) throws { try use(JoinedDrive(home: drive, access: nil)) }

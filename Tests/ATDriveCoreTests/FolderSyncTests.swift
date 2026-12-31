@@ -21,6 +21,28 @@ import Testing
 
     func open() throws -> FolderSync { try FolderSync(folder: folder, drive: drive, settle: 0) }
 
+    @Test func restartDoesNotWaitForAnInheritedLockDescriptor() throws {
+        let state = StateFolder(root: folder.path)
+        try FileManager.default.createDirectory(atPath: state.path, withIntermediateDirectories: true)
+
+        // A duplicate shares the same open file description as a descriptor inherited at fork.
+        let inherited: Int32
+        do {
+            let owner = try state.lock()
+            defer { StateFolder.unlock(owner) }
+            inherited = dup(owner)
+        }
+        try #require(inherited >= 0)
+        defer { close(inherited) }
+
+        let restarted = try state.lock()
+        defer { StateFolder.unlock(restarted) }
+        #expect(throws: SyncError.alreadyRunning(state.root)) {
+            let unexpected = try state.lock()
+            StateFolder.unlock(unexpected)
+        }
+    }
+
     // MARK: The folder
 
     func write(_ path: String, _ contents: String) throws {
