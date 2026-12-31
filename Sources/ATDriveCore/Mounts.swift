@@ -789,20 +789,19 @@ public final class JoinedDrive: Sendable {
     /// files are downloaded and uploaded again in the target's form.
     func copy(
         _ node: Node, in tree: DriveTree, from source: Drive, to target: Drive, parent: String?, as name: String,
-        keepingIDs: Bool = false
+        copied: (String, Node) -> Void = { _, _ in }
     ) async throws -> Node {
         let local = try self.local(node, writing: false).1
-        let id = keepingIDs ? local.id : nil
         let written: Node
         if node.isFolder {
-            written = try await target.writeCopy(of: local.record, id: id, in: parent, as: name)
+            written = try await target.writeCopy(of: local.record, in: parent, as: name)
             for child in tree.children(of: node.id) {
                 _ = try await copy(
                     child, in: tree, from: source, to: target, parent: written.id, as: child.name,
-                    keepingIDs: keepingIDs)
+                    copied: copied)
             }
         } else if source.mode == target.mode {
-            written = try await target.writeCopy(of: local.record, id: id, in: parent, as: name)
+            written = try await target.writeCopy(of: local.record, in: parent, as: name)
         } else {
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
                 "atdrive-copy-\(UUID().uuidString)")
@@ -812,6 +811,7 @@ public final class JoinedDrive: Sendable {
                 scratch, as: name, in: parent, modified: local.record.modifiedDate)
             written = uploaded
         }
+        copied(local.id, written)
         return written
     }
 
