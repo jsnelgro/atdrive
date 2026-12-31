@@ -89,12 +89,17 @@ struct LocalView {
     var frozen: Set<String> = []
     /// Whether some file was too recently written to sync yet.
     var waiting = false
+    /// A scan could not determine all the files that need uploading.
+    var incomplete = false
+    /// Concurrent changes not yet seen locally stay in the source space.
+    var sourceEdits: Set<String> = []
     var skipped: [String] = []
     /// Every folder (absolute paths), for the watcher.
     var folders: [String] = []
 
     init(scan: FolderScan, base: SyncBase, root: String, now: Date = Date(), settle: TimeInterval) {
         skipped = scan.skipped
+        incomplete = !scan.unreadable.isEmpty
         folders = [root] + scan.items.filter(\.value.isFolder).keys.map { "\(root)/\($0)" }
         let byPath = Dictionary(base.paths.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         var idAt: [String: String] = [:]
@@ -154,6 +159,7 @@ struct LocalView {
             } else {
                 waiting = true
             }
+            if hash == nil { incomplete = true }
             if let hash {
                 hashes[path] = hash
             } else if let id = idAt[path], let saved {
@@ -304,7 +310,7 @@ struct SyncPlan {
 
     init(
         base: [String: SyncEntry], local: LocalView, remote: [String: SyncEntry], unknown: Set<String> = [],
-        readOnly: ReadOnlyFolders = ReadOnlyFolders()
+        readOnly: ReadOnlyFolders = ReadOnlyFolders(), keepingFolders: Set<String> = []
     ) {
         var candidates: [String: (entry: SyncEntry, local: Bool)] = [:]
         var remap: [String: String] = [:]
@@ -392,13 +398,18 @@ struct SyncPlan {
                 }
             case (let before?, nil, let there?):  // deleted here
                 if there.isFolder {
-                    candidates[id] = (there, false)
+                    if keepingFolders.contains(id) {
+                        add(id, there)
+                    } else {
+                        candidates[id] = (there, false)
+                    }
                 } else if !ConflictRules.deleteStands(base: before.sha256, other: there.sha256) {
                     add(id, there)  // edited on the drive: kept
                 }
             case (let before?, let here?, let there?):
                 var location = ConflictRules.location(
                     base: before.location, local: here.location, remote: there.location)
+                if local.sourceEdits.contains(id) { location = there.location }
                 if location != there.location, readOnly.mount(containing: location.parent, local: local.entries) != nil
                 {
                     // Moved into a read-only folder here: it goes back.

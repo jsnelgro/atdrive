@@ -118,6 +118,12 @@ struct SyncState: Codable {
         var folder: Bool
         var sha256: String?
         var stat: FileStat
+
+        /// After a cross-space move the destination may have its own ID
+        /// before a folder holding ignored source files can be recreated
+        /// here. Its absence is not a user deletion, even after a restart.
+        enum Pending: String, Codable { case restoreSourceFolder }
+        var pending: Pending?
     }
 
     static let currentVersion = 1

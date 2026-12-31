@@ -82,7 +82,7 @@ extension Drive {
                 record.continuationsFrom = lost.continuationsFrom
                 record.modifiedAt = lost.modifiedAt
                 written = try await commit(
-                    [change(.update, node: race.node, record: record, .edited, prev: current?.record.version)]
+                    [.write(change(.edit, node: race.node, record: record, prev: current?.record.version))]
                 ).written.first
             case .conflictedCopy:
                 let copy = race.lost.id
@@ -97,7 +97,7 @@ extension Drive {
                 }
                 named[parent, default: []].insert(record.name)
                 written = try await commit(
-                    [change(.create, node: copy, record: record, .created, prev: nil, newContents: true)]
+                    [.write(change(.create, node: copy, record: record, prev: nil, newContents: true))]
                 ).written.first
             }
             if let written {
@@ -454,14 +454,15 @@ struct Restoration {
                 record.modifiedAt = target.modifiedAt
             }
             if record != current.record || place[id]?.parent != parent {
-                changes.append(drive.change(.update, node: id, record: record, .restored, prev: current.record.version))
+                changes.append(
+                    .write(drive.change(.restore(.update), node: id, record: record, prev: current.record.version)))
             }
         } else {
             var record = target
             record.parent = parent
             record.name = name
             let prev = lineages.of(id)?.head.id
-            changes.append(drive.change(.create, node: id, record: record, .restored, prev: prev))
+            changes.append(.write(drive.change(.restore(.create), node: id, record: record, prev: prev)))
             present.insert(id)
             if target.kind != .file { folders.insert(id) }
         }

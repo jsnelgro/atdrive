@@ -19,7 +19,7 @@ public struct FileStat: Codable, Sendable, Equatable {
 public enum SyncIgnore {
     /// The folder at the top of a synced folder that holds the sync's own state.
     public static let stateFolder = ".atdrive"
-    /// A download in progress (`.<name>.atdrive-partial`), renamed into place when it's done.
+    /// A download in progress (`.<UUID>.atdrive-partial`), renamed into place when it's done.
     public static let partialSuffix = ".atdrive-partial"
 
     public static func isIgnored(_ name: String, atTop: Bool) -> Bool {

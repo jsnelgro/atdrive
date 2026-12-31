@@ -155,7 +155,7 @@ public final class FolderSync {
         // The ignore rules come from the folder as it is now, and go for all three views alike.
         let scan = try FolderScan(root: root, ignore: ignore)
         let base = SyncBase(state.items, ignore: scan.ignore)
-        let local = LocalView(scan: scan, base: base, root: root, settle: settle)
+        var local = LocalView(scan: scan, base: base, root: root, settle: settle)
         for path in local.skipped { report(SyncEvent(.skipped, "/" + path, "not a regular file or folder")) }
         var checked = false
         if checkRemote || remote == nil || remoteIsStale || local.differs(from: base) {
@@ -207,8 +207,13 @@ public final class FolderSync {
             readOnly.keepsCopies[SpacesFolder.id] = false
             readOnly.locked.insert(SpacesFolder.id)
         }
+        var preserved = try local.separateTransfers(in: snapshot, base: base, remote: view, readOnly: readOnly)
+        for (id, item) in base.items where item.folder && item.pending == .restoreSourceFolder {
+            preserved.insert(id)
+        }
         let plan = SyncPlan(
-            base: base.entries, local: local, remote: view.entries, unknown: view.unknown, readOnly: readOnly)
+            base: base.entries, local: local, remote: view.entries, unknown: view.unknown,
+            readOnly: readOnly, keepingFolders: preserved)
         let run = SyncRun(
             plan: plan, base: base, local: local, remote: view, root: root, folder: folder, drive: drive,
             snapshot: snapshot
@@ -222,7 +227,7 @@ public final class FolderSync {
             failure = error
         }
         if run.wroteRemote { remoteIsStale = true }
-        let items = run.agreedItems()
+        let items = run.agreedItems(keepingFolders: preserved)
         if items != state.items {
             var next = state
             next.items = items
@@ -351,7 +356,13 @@ public final class FolderSync {
 /// network), then updates the drive, then downloads. Keeps track of where everything is as it
 /// goes, and which merged items got all the way there (only those are saved as agreed).
 final class SyncRun {
-    enum Step { case local, remote, download }
+    private typealias PlanID = SyncIdentities.PlanID
+
+    private struct Item {
+        let entry: SyncEntry
+        let path: String
+        var progress: SyncProgress
+    }
 
     let plan: SyncPlan
     let base: SyncBase
@@ -362,26 +373,13 @@ final class SyncRun {
     let drive: JoinedDrive
     let log: (SyncEvent) -> Void
 
-    /// Merged ID → local ID, growing as things are created here.
-    private var localSource: [String: String]
-    /// Local ID → merged ID, as planned.
-    private let mergedOf: [String: String]
-    /// The folder's layout by local ID, kept current as things move.
-    private var localParent: [String: String?]
-    private var localName: [String: String]
-    private var stats: [String: FileStat]
-    /// Local IDs whose stat was taken right after this pass wrote them.
-    private var wroteHere: Set<String> = []
-    private var staged: [String: String] = [:]
-    /// Merged temporary ID → node ID, once created on the drive.
-    private var created: [String: String] = [:]
-    private var nodes: [String: Node]
-    private var pending: [String: Set<Step>] = [:]
-    private var blocked: Set<String> = []
-    private var deletedHere: Set<String> = []
+    /// Immutable reverse lookup for the scan, including conflict copies.
+    private let mergedOf: [LocalID: PlanID]
+    private var identities: SyncIdentities
+    private var items: [PlanID: Item] = [:]
+    private var order: [PlanID] = []
+    private var deletedHere: Set<LocalID> = []
     private var deletedThere: Set<String> = []
-    private var order: [String] = []
-    private var mergedPaths: [String: String] = [:]
     private var counter = 0
     private(set) var wroteRemote = false
     private(set) var changes = 0
@@ -404,27 +402,26 @@ final class SyncRun {
         self.drive = drive
         self.snapshot = snapshot
         self.log = log
-        localSource = plan.localSource
-        mergedOf = Dictionary(plan.localSource.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        localParent = local.entries.mapValues(\.parent)
-        localName = local.entries.mapValues(\.name)
-        stats = local.stats
-        nodes = remote.tree.nodes
+        mergedOf = Dictionary(plan.localSource.map { (LocalID($1), PlanID($0)) }, uniquingKeysWith: { a, _ in a })
+        identities = SyncIdentities(remote.tree)
 
         // Parents before children.
         var children: [String?: [String]] = [:]
         for (id, entry) in plan.merged { children[entry.parent, default: []].append(id) }
         var queue: [(String?, String)] = [(nil, "")]
-        while !queue.isEmpty {
-            let (parent, path) = queue.removeFirst()
+        var index = 0
+        while index < queue.count {
+            let (parent, path) = queue[index]
+            index += 1
             for id in (children[parent] ?? []).sorted() {
-                let childPath = path.isEmpty ? plan.merged[id]!.name : "\(path)/\(plan.merged[id]!.name)"
-                mergedPaths[id] = childPath
-                order.append(id)
+                let entry = plan.merged[id]!
+                let childPath = path.isEmpty ? entry.name : "\(path)/\(entry.name)"
+                let key = PlanID(id)
+                items[key] = Item(entry: entry, path: childPath, progress: initialProgress(id, entry))
+                order.append(key)
                 queue.append((id, childPath))
             }
         }
-        for id in order { pending[id] = plan.held.contains(id) ? [] : steps(for: id) }
         for (copy, original) in plan.splitFrom where plan.movedOut[copy] == nil {
             log(SyncEvent(.conflict, display(original), display(copy)))
             changes += 1
@@ -439,61 +436,124 @@ final class SyncRun {
             changes += 1
         }
         for (id, before) in plan.renamed where plan.splitFrom[id] == nil {
-            let folder = mergedPaths[id]!.parentPath
+            let folder = items[PlanID(id)]!.path.parentPath
             log(SyncEvent(.renamed, "/" + (folder.isEmpty ? before : "\(folder)/\(before)"), display(id)))
             changes += 1
         }
     }
 
-    private func steps(for id: String) -> Set<Step> {
-        let entry = plan.merged[id]!
-        var steps: Set<Step> = []
-        let here = localSource[id].flatMap { local.entries[$0] }
-        if plan.splitFrom[id] != nil {
-            steps.insert(.local)  // done along with the original's download
-        } else if let here, let localID = localSource[id] {
-            let parentNow = here.parent.map { mergedOf[$0] ?? "?" }
-            if parentNow != entry.parent || here.name != entry.name { steps.insert(.local) }
-            if !entry.isFolder, here.sha256 != entry.sha256 { steps.insert(.download) }
-            if local.frozen.contains(localID), !steps.isEmpty { blocked.insert(id) }
-        } else {
-            steps.insert(entry.isFolder ? .local : .download)
-        }
-        if let there = remote.entries[id] {
-            if there.location != entry.location || (!entry.isFolder && there.sha256 != entry.sha256) {
-                steps.insert(.remote)
+    private func initialProgress(_ id: String, _ entry: SyncEntry) -> SyncProgress {
+        if plan.held.contains(id) { return .held }
+        let needsRemote =
+            remote.entries[id].map {
+                $0.location != entry.location || (!entry.isFolder && $0.sha256 != entry.sha256)
+            } ?? true
+        let next: SyncProgress.Local
+        if let source = plan.localSource[id] {
+            guard let here = local.entries[source], let stat = local.stats[source] else { return .blocked }
+            let localID = LocalID(source)
+            if plan.splitFrom[id] != nil {
+                next = .split(localID, stat)
+            } else if here.name != entry.name || !sameParent(here.parent, entry.parent) {
+                next = .move(localID)
+            } else if !entry.isFolder, here.sha256 != entry.sha256 {
+                next = .replace(stat)
+            } else {
+                next = .ready(stat, .scanned)
+            }
+            if local.frozen.contains(source) {
+                // Its saved bytes stand in for a file we couldn't scan.
+                if case .ready = next { return .held }
+                return .blocked
             }
         } else {
-            steps.insert(.remote)
+            next = entry.isFolder ? .createFolder : .download
         }
-        return steps
+        if needsRemote { return .active(next, .write) }
+        if let parent = entry.parent, let work = items[PlanID(parent)]?.progress.remote, work != .ready {
+            return .active(next, .waitingForParent)
+        }
+        return .active(next, .ready)
     }
 
-    /// Local ID for something this pass creates here; distinct from the folder's own IDs (node
-    /// IDs and `+<path>`), which matters when a conflicted copy keeps an item's old local ID.
-    private static func createdHere(_ mergedID: String) -> String { "=" + mergedID }
+    private func sameParent(_ here: String?, _ planned: String?) -> Bool {
+        guard let here else { return planned == nil }
+        guard let planned else { return false }
+        return mergedOf[LocalID(here)] == PlanID(planned)
+    }
 
-    private func display(_ mergedID: String) -> String { "/" + (mergedPaths[mergedID] ?? "?") }
+    private func display(_ id: String) -> String { "/" + (items[PlanID(id)]?.path ?? "?") }
     private func absolute(_ relative: String) -> String { "\(root)/\(relative)" }
 
-    /// Where a local item is right now.
-    private func currentPath(_ localID: String) -> String {
-        if let staged = staged[localID] { return staged }
-        let name = localName[localID]!
-        guard let parent = localParent[localID] ?? nil else { return absolute(name) }
-        return "\(currentPath(parent))/\(name)"
+    /// Resolve a destination only through a folder that's already in place.
+    /// A held folder can still contain readable children at its scanned path.
+    private enum Placement {
+        case root
+        case folder(PlanID)
+        case blocked
     }
 
-    private func noteWritten(_ localID: String, at path: String) {
-        if let now = LocalFS.status(path) { stats[localID] = now.stat }
-        wroteHere.insert(localID)
+    private func placement(in parent: String?) -> Placement {
+        guard let parent else { return LocalFS.isFolder(root) ? .root : .blocked }
+        let key = PlanID(parent)
+        guard let item = items[key], item.entry.isFolder else { return .blocked }
+        let expected: FileStat
+        switch item.progress {
+        case .active(.ready(let stat, _), _): expected = stat
+        case .held:
+            guard let source = plan.localSource[parent], let stat = local.stats[source] else { return .blocked }
+            expected = stat
+        default: return .blocked
+        }
+        guard LocalFS.matches(absolute(item.path), isFolder: true, scanned: expected) else { return .blocked }
+        return .folder(key)
     }
 
-    private func finish(_ id: String, _ step: Step) { pending[id]?.remove(step) }
+    private func destination(_ key: PlanID) -> String? {
+        guard let item = items[key] else { return nil }
+        switch placement(in: item.entry.parent) {
+        case .root, .folder: return absolute(item.path)
+        case .blocked: return nil
+        }
+    }
 
-    private func block(_ id: String, _ reason: String? = nil) {
-        blocked.insert(id)
-        if let reason { log(SyncEvent(.skipped, display(id), reason)) }
+    /// Before placement, follow the scan up to the first staged ancestor.
+    private func deletionPath(_ source: LocalID) -> String? {
+        guard let entry = local.entries[source.value] else { return nil }
+        guard let parent = entry.parent else { return absolute(entry.name) }
+        let parentID = LocalID(parent)
+        if let key = mergedOf[parentID], let item = items[key] {
+            switch item.progress {
+            case .blocked: return nil
+            case .active(.staged(_, let path), _): return path + "/" + entry.name
+            default: break
+            }
+        }
+        return deletionPath(parentID).map { $0 + "/" + entry.name }
+    }
+
+    /// A split file follows its original folder until the download lands.
+    private func splitPath(_ source: LocalID) -> String? {
+        guard let entry = local.entries[source.value] else { return nil }
+        guard let parent = entry.parent else { return absolute(entry.name) }
+        guard let key = mergedOf[LocalID(parent)] else { return local.paths[source.value].map(absolute) }
+        guard case .folder = placement(in: key.value), let path = destination(key) else { return nil }
+        return path + "/" + entry.name
+    }
+
+    private func noteWritten(_ key: PlanID, at path: String) {
+        guard let item = items[key], let current = LocalFS.status(path),
+            current.kind == (item.entry.isFolder ? .folder : .file)
+        else {
+            block(key)
+            return
+        }
+        items[key]?.progress.advance(to: .ready(current.stat, .written))
+    }
+
+    private func block(_ key: PlanID, _ reason: String? = nil) {
+        items[key]?.progress = .blocked
+        if let reason { log(SyncEvent(.skipped, display(key.value), reason)) }
     }
 
     private func nextScratchName() -> String {
@@ -506,48 +566,58 @@ final class SyncRun {
     func arrangeFolder() throws {
         // Move what moves out of the way first (deepest first, so nothing moves under it),
         // so swaps and moves into folders that are about to be created work.
-        let moving = order.filter {
-            pending[$0]!.contains(.local) && plan.splitFrom[$0] == nil && !blocked.contains($0)
-                && localSource[$0] != nil
-        }
-        .map { localSource[$0]! }
-        .sorted { local.paths[$0]!.depth > local.paths[$1]!.depth }
-        if !moving.isEmpty {
-            try FileManager.default.createDirectory(atPath: folder.staging, withIntermediateDirectories: true)
-            var journal: [String: String] = [:]
-            var tokens: [String: String] = [:]
-            for localID in moving {
-                let token = nextScratchName()
-                tokens[localID] = token
-                journal[token] = local.paths[localID]
+        let moving = order.compactMap { key -> (key: PlanID, source: LocalID, path: String)? in
+            guard case .move(let source) = items[key]?.progress.local, let path = local.paths[source.value] else {
+                return nil
             }
-            try JSONEncoder().encode(journal).write(to: URL(fileURLWithPath: folder.journal), options: .atomic)
-            for localID in moving {
-                let to = "\(folder.staging)/\(tokens[localID]!)"
-                let from = currentPath(localID)
-                // Moving children can change a folder's timestamps. A file, though,
-                // must still be the one we scanned before awaiting the drive.
-                if local.entries[localID]?.isFolder == false, LocalFS.status(from)?.stat != local.stats[localID] {
-                    block(mergedOf[localID]!, "it changed here since; trying again")
-                    continue
-                }
-                if LocalFS.move(from, to: to) {
-                    staged[localID] = to
-                } else {
-                    block(mergedOf[localID]!, "couldn't move it (\(LocalFS.errorDescription()))")
-                }
+            return (key, source, path)
+        }.sorted { $0.path.depth > $1.path.depth }
+        let doomed = local.entries.keys.filter { mergedOf[LocalID($0)] == nil && !local.frozen.contains($0) }
+            .sorted { local.paths[$0]!.depth > local.paths[$1]!.depth }
+        var journal: [String: String] = [:]
+        var retiring: [String: String] = [:]
+        for id in doomed where local.entries[id]?.isFolder == false {
+            guard let path = local.paths[id] else { continue }
+            let token = nextScratchName()
+            journal[token] = path
+            retiring[id] = "\(folder.staging)/\(token)"
+        }
+        let moves = moving.map { key, source, path in
+            let token = nextScratchName()
+            journal[token] = path
+            return (key, source, absolute(path), "\(folder.staging)/\(token)")
+        }
+        try folder.beginStaging(journal)
+        for (key, source, from, to) in moves {
+            // Moving children can change a folder's timestamps. A file, though,
+            // must still be the one we scanned before awaiting the drive.
+            guard let entry = local.entries[source.value], let scanned = local.stats[source.value],
+                LocalFS.matches(from, isFolder: entry.isFolder, scanned: scanned)
+            else {
+                block(key, "it changed here since; trying again")
+                continue
+            }
+            if LocalFS.move(from, to: to) {
+                items[key]?.progress.advance(to: .staged(source, at: to))
+            } else {
+                block(key, "couldn't move it (\(LocalFS.errorDescription()))")
             }
         }
         // Delete what's gone: deepest first, and only if unchanged since the folder was listed.
-        let doomed = local.entries.keys.filter { mergedOf[$0] == nil && !local.frozen.contains($0) }
-            .sorted { local.paths[$0]!.depth > local.paths[$1]!.depth }
         let doomedSet = Set(doomed)
         for localID in doomed {
-            let path = currentPath(localID)
-            let removed =
-                local.entries[localID]!.isFolder
-                ? LocalFS.removeFolder(path)
-                : LocalFS.status(path)?.stat == stats[localID] && LocalFS.removeFile(path)
+            guard let path = deletionPath(LocalID(localID)) else { continue }
+            guard let scanned = local.stats[localID], let entry = local.entries[localID],
+                LocalFS.matches(path, isFolder: entry.isFolder, scanned: scanned)
+            else { continue }
+            let removed: Bool
+            if entry.isFolder {
+                removed = LocalFS.removeFolder(path)
+            } else if let old = retiring[localID], let digest = entry.sha256 {
+                removed = ScannedFile(stat: scanned, digest: digest).retire(path, staging: old)
+            } else {
+                continue
+            }
             guard removed else {
                 // Usually ignored files (never deleted): the folder stays here, and stays deleted
                 // on the drive unless something that isn't ignored is put in it.
@@ -559,67 +629,62 @@ final class SyncRun {
                 }
                 continue
             }
-            deletedHere.insert(localID)
+            deletedHere.insert(LocalID(localID))
             if let parent = local.entries[localID]!.parent, doomedSet.contains(parent) { continue }
             log(SyncEvent(.deletedHere, "/" + local.paths[localID]!))
             changes += 1
         }
 
-        // Put things where they go, and create new folders: parents first.
-        for id in order where pending[id]!.contains(.local) && plan.splitFrom[id] == nil && !blocked.contains(id) {
-            let entry = plan.merged[id]!
-            let target = absolute(mergedPaths[id]!)
-            let parentLocal: String?? = entry.parent.map { localSource[$0] }
-            guard parentLocal != .some(nil) else {
-                block(id)
+        // Walk even unchanged folders: a failed move blocks their entire subtree.
+        for key in order {
+            guard let item = items[key], let target = destination(key) else {
+                block(key)
                 continue
             }
-            if let localID = localSource[id] {
-                guard let from = staged[localID] else { continue }
-                guard LocalFS.move(from, to: target) else {
-                    block(id, "couldn't move it into place (\(LocalFS.errorDescription()))")
+            switch item.progress.local {
+            case .staged(let source, let from):
+                guard var scanned = local.stats[source.value] else {
+                    block(key)
                     continue
                 }
-                staged[localID] = nil
-                localParent[localID] = parentLocal ?? nil
-                localName[localID] = entry.name
+                scanned.changed = 0
+                guard LocalFS.matches(from, isFolder: item.entry.isFolder, scanned: scanned),
+                    LocalFS.move(from, to: target)
+                else {
+                    block(key, "couldn't move it into place (\(LocalFS.errorDescription()))")
+                    continue
+                }
                 // A rename changes ctime, but says nothing about the bytes. Only
                 // trust a new stat for replacement after checking those bytes.
-                if entry.isFolder {
-                    stats[localID] = LocalFS.status(target)?.stat
-                } else if pending[id]?.contains(.download) == true {
+                if item.entry.isFolder {
+                    noteWritten(key, at: target)
+                } else if local.entries[source.value]?.sha256 != item.entry.sha256 {
                     guard let moved = LocalFS.status(target), moved.kind == .file,
-                        let expected = local.entries[localID]?.sha256,
+                        let expected = local.entries[source.value]?.sha256,
                         (try? LocalFS.sha256(target)) == expected, LocalFS.status(target)?.stat == moved.stat
                     else {
-                        block(id, "it changed here since; trying again")
+                        block(key, "it changed here since; trying again")
                         continue
                     }
-                    stats[localID] = moved.stat
-                } else {
+                    items[key]?.progress.advance(to: .replace(moved.stat))
+                } else if var stat = local.stats[source.value] {
                     // In a rename-only pass, let the next scan verify the contents.
-                    stats[localID]?.changed = 0
+                    stat.changed = 0
+                    items[key]?.progress.advance(to: .ready(stat, .scanned))
                 }
-                log(SyncEvent(.movedHere, "/" + local.paths[localID]!, display(id)))
-            } else {
+                log(SyncEvent(.movedHere, "/" + local.paths[source.value]!, display(key.value)))
+            case .createFolder:
                 guard LocalFS.makeFolder(target) else {
-                    block(id, "couldn't create it (\(LocalFS.errorDescription()))")
+                    block(key, "couldn't create it (\(LocalFS.errorDescription()))")
                     continue
                 }
-                let localID = Self.createdHere(id)
-                localSource[id] = localID
-                localParent[localID] = parentLocal ?? nil
-                localName[localID] = entry.name
-                noteWritten(localID, at: target)
-                log(SyncEvent(.createdFolderHere, display(id)))
+                noteWritten(key, at: target)
+                log(SyncEvent(.createdFolderHere, display(key.value)))
+            default: continue
             }
             changes += 1
-            finish(id, .local)
         }
-        if !moving.isEmpty {
-            try folder.recoverStaging()
-            staged.removeAll()
-        }
+        if !journal.isEmpty { try folder.recoverStaging() }
     }
 
     // MARK: 2. The drive: new things, edits, moves, then deletions
@@ -632,63 +697,102 @@ final class SyncRun {
         return state.owner
     }
 
+    /// A held parent may only have its checkpoint ID. Any other parent
+    /// must have finished its remote step before a child can use that ID.
+    private func remoteParent(in parent: String?) -> SyncIdentities.Parent? {
+        switch placement(in: parent) {
+        case .root: return .root
+        case .blocked: return nil
+        case .folder(let key):
+            guard
+                plan.held.contains(key.value)
+                    || (items[key]?.progress.remote == .ready && identities[key] != nil)
+            else { return nil }
+            return identities.parent(key)
+        }
+    }
+
     func updateDrive() async throws {
-        for id in order where pending[id]!.contains(.remote) && !blocked.contains(id) {
-            let entry = plan.merged[id]!
-            let target = entry.parent.map { created[$0] ?? $0 }
-            // (Someone else's share itself is a record of yours: it can move. Its name is put
-            // back before this: `ReadOnlyFolders.named`.)
-            let inside = nodes[id] != nil && NodeID.split(id).mount != nil ? id : nil
-            if let owner = readOnlyOwner(of: target) ?? readOnlyOwner(of: inside) {
-                // Shared with this account, read-only: the change stays here, never uploaded.
-                block(id, "read-only, shared by \(owner)")
+        for key in order {
+            guard let item = items[key] else { continue }
+            let id = key.value
+            let entry = item.entry
+            guard let parent = remoteParent(in: entry.parent) else {
+                block(key)
                 continue
             }
-            var parent: String? = nil
-            if let parentID = entry.parent {
-                let onDrive = remote.entries[parentID] != nil || plan.held.contains(parentID)
-                guard onDrive || created[parentID] != nil else {
-                    blocked.insert(id)
-                    continue
-                }
-                parent = created[parentID] ?? parentID
+            switch item.progress.remote {
+            case .waitingForParent:
+                items[key]?.progress.finishRemote()
+                continue
+            case .write: break
+            case .ready, nil: continue
+            }
+            // (Someone else's share itself is a record of yours: it can move. Its name is put
+            // back before this: `ReadOnlyFolders.named`.)
+            let inside = identities[key].flatMap { NodeID.split($0.id).mount }
+            if let owner = readOnlyOwner(of: parent.value) ?? readOnlyOwner(of: inside) {
+                // Shared with this account, read-only: the change stays here, never uploaded.
+                block(key, "read-only, shared by \(owner)")
+                continue
+            }
+            if case .ready(let stat, _) = item.progress.local,
+                !LocalFS.matches(absolute(item.path), isFolder: entry.isFolder, scanned: stat)
+            {
+                block(key, "it changed here since; trying again")
+                continue
             }
             let node: Node
-            if let existing = nodes[id], remote.entries[id] != nil {
+            if let existing = identities[key], let original = remote.entries[id] {
+                // Transfers must already have been split into a fresh target
+                // and a deferred deletion. Never fall back to a recursive copy.
+                let target = parent.value.flatMap { snapshot.mounts[$0] != nil ? $0 : NodeID.split($0).mount }
+                guard inside == target else {
+                    block(key, "its space changed since the scan; trying again")
+                    continue
+                }
                 if !entry.isFolder, entry.sha256 != existing.record.sha256 {
-                    guard let uploaded = try await upload(id, as: entry.name, in: parent, replacing: existing) else {
+                    guard let uploaded = try await upload(key, as: entry.name, in: parent, replacing: existing) else {
                         continue
                     }
                     node = uploaded
-                    if remote.entries[id]!.location != entry.location {
+                    if original.location != entry.location {
                         log(SyncEvent(.movedOnDrive, remote.tree.path(of: existing).description, display(id)))
                         changes += 1
                     }
                     log(SyncEvent(.uploaded, display(id)))
                 } else {
                     do {
-                        node = try await drive.move(existing, to: parent, as: entry.name)
+                        node = try await drive.moveWithinSpace(existing, to: parent.value, as: entry.name)
                     } catch ATDriveError.notFound(_) {
-                        block(id, "it was deleted on the drive meanwhile")  // settled next time
+                        block(key, "it was deleted on the drive meanwhile")  // settled next time
                         continue
                     }
                     log(SyncEvent(.movedOnDrive, remote.tree.path(of: existing).description, display(id)))
                 }
             } else if entry.isFolder {
-                node = try await drive.createFolder(named: entry.name, in: parent)
-                created[id] = node.id
+                node = try await drive.createFolder(named: entry.name, in: parent.value)
                 log(SyncEvent(.createdFolderOnDrive, display(id)))
             } else {
-                guard let uploaded = try await upload(id, as: entry.name, in: parent) else { continue }
+                guard let uploaded = try await upload(key, as: entry.name, in: parent) else { continue }
                 node = uploaded
-                created[id] = node.id
                 log(SyncEvent(.uploaded, display(id)))
             }
-            nodes[node.id] = node
             wroteRemote = true
+            try identities.remember(node, as: key)
             changes += 1
-            finish(id, .remote)
+            items[key]?.progress.finishRemote()
         }
+
+        // A missing source may have a new destination elsewhere, even after
+        // restarting a partial transfer. Keep the old bytes until all local
+        // changes have been scanned and every upload has landed.
+        guard !local.incomplete,
+            !items.values.contains(where: {
+                if case .blocked = $0.progress { return true }
+                return false
+            })
+        else { return }
 
         // Deleted here: delete on the drive, along with anything ignored inside deleted folders.
         // A folder that still holds something kept (whose move was skipped) waits for next time.
@@ -697,59 +801,73 @@ final class SyncRun {
             guard let owner = readOnlyOwner(of: id) else { continue }
             // Deleted here from a read-only share: it stays on the drive.
             doomed.remove(id)
-            blocked.insert(id)
-            if remote.entries[id]?.parent.map(doomed.contains) != true, let node = nodes[id] {
+            if remote.entries[id]?.parent.map(doomed.contains) != true, let node = identities[PlanID(id)] {
                 log(
                     SyncEvent(
                         .skipped, remote.tree.path(of: node).description,
                         "read-only, shared by \(owner): not deleted from the drive"))
             }
         }
-        var holding = Set(plan.merged.keys.compactMap { nodes[created[$0] ?? $0]?.record.parent })
-        while let folder = holding.first(where: doomed.contains) {
-            doomed.remove(folder)
-            holding.remove(folder)
-            if let parent = nodes[folder]?.record.parent { holding.insert(parent) }
+        var holding = Set(plan.merged.keys.compactMap { identities.parentPlanID(of: PlanID($0))?.value })
+        while let folder = holding.popFirst() {
+            guard doomed.remove(folder) != nil else { continue }
+            if let parent = identities.parentPlanID(of: PlanID(folder)) { holding.insert(parent.value) }
         }
         guard !doomed.isEmpty else { return }
-        var all = doomed
-        for id in doomed where remote.entries[id]!.isFolder {
-            for inside in remote.tree.descendants(of: id)
-            where remote.entries[inside.id] == nil && !remote.unknown.contains(inside.id) {
-                all.insert(inside.id)
+        let deletions = SyncDeletions(doomed, in: remote.tree) { id in
+            guard remote.entries[id] == nil, !remote.unknown.contains(id) else { return false }
+            if let mount = NodeID.split(id).mount, let state = snapshot.mounts[mount] {
+                return !state.readOnly && !state.isHeld
             }
+            return true
         }
-        let ordered = all.compactMap { nodes[$0] }.sorted {
-            remote.tree.path(of: $0).components.count > remote.tree.path(of: $1).components.count
+        // Resolve every replacement ID before the first write. Only outermost
+        // deletions need paths, always from the original tree.
+        let ordered = try deletions.ordered.map { id in
+            guard let current = identities[PlanID(id)] else { throw ATDriveError.notFound(id) }
+            return current
+        }
+        let paths = try deletions.roots.map { id in
+            guard let original = remote.tree.nodes[id] else { throw ATDriveError.notFound(id) }
+            return remote.tree.path(of: original).description
         }
         try await drive.delete(ordered)
         wroteRemote = true
-        deletedThere = all
-        let paths = Dictionary(uniqueKeysWithValues: doomed.map { ($0, remote.tree.path(of: nodes[$0]!).description) })
-        for id in doomed.sorted(by: { paths[$0]! < paths[$1]! }) {
-            if let parent = remote.entries[id]!.parent, paths[parent] != nil { continue }  // reported with its folder
-            log(SyncEvent(.deletedFromDrive, paths[id]!))
+        deletedThere = Set(deletions.ordered)
+        for path in paths.sorted() {
+            log(SyncEvent(.deletedFromDrive, path))
             changes += 1
         }
     }
 
     /// Uploads a merged item's local file. `nil` (and the item is left for next time) if the
     /// file can't be read, e.g. because it was deleted since the folder was listed.
-    private func upload(_ id: String, as name: String, in parent: String?, replacing existing: Node? = nil)
+    private func upload(
+        _ key: PlanID, as name: String, in parent: SyncIdentities.Parent, replacing existing: Node? = nil
+    )
         async throws -> Node?
     {
-        guard let localID = localSource[id] else {
-            blocked.insert(id)
+        let stat: FileStat
+        switch items[key]?.progress.local {
+        case .split(_, let scanned), .ready(let scanned, _): stat = scanned
+        default:
+            block(key)
             return nil
         }
-        let path = currentPath(localID)
         do {
+            guard let path = filePath(key), let digest = items[key]?.entry.sha256,
+                let source = try SyncUpload(from: path, scanned: stat, digest: digest, folder: folder)
+            else {
+                block(key, "it changed here since; trying again")
+                return nil
+            }
+            defer { source.remove() }
             let node = try await drive.upload(
-                URL(fileURLWithPath: path), as: name, in: parent, replacing: existing, known: known)
+                source.file, as: name, in: parent.value, replacing: existing, modified: source.modified, known: known)
             for chunk in node.record.chunks ?? [] { known.insert(chunk.cid) }
             return node
         } catch  where Self.isLocal(error) {
-            block(id, "couldn't read it (\(error.localizedDescription))")
+            block(key, "couldn't read it (\(error.localizedDescription))")
             return nil
         }
     }
@@ -761,108 +879,127 @@ final class SyncRun {
 
     // MARK: 3. Downloads
 
+    private func filePath(_ key: PlanID) -> String? {
+        switch items[key]?.progress.local {
+        case .split(let source, _): return splitPath(source)
+        case .ready, .replace: return destination(key)
+        default: return nil
+        }
+    }
+
     func download() async throws {
-        let copies = Dictionary(plan.splitFrom.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        for id in order where pending[id]!.contains(.download) && !blocked.contains(id) {
-            let entry = plan.merged[id]!
-            guard let node = nodes[created[id] ?? id] else { continue }
-            let parentLocal: String?? = entry.parent.map { localSource[$0] }
-            guard parentLocal != .some(nil) else {
-                blocked.insert(id)
+        var journal: [String: String] = [:]
+        var retiring: [PlanID: String] = [:]
+        for key in order {
+            guard let item = items[key], case .replace = item.progress.local else { continue }
+            let token = nextScratchName()
+            journal[token] = item.path
+            retiring[key] = "\(folder.staging)/\(token)"
+        }
+        try folder.beginStaging(journal)
+        let copies = Dictionary(plan.splitFrom.map { (PlanID($1), PlanID($0)) }, uniquingKeysWith: { a, _ in a })
+        for key in order {
+            let expected: FileStat?
+            switch items[key]?.progress.local {
+            case .download: expected = nil
+            case .replace(let stat): expected = stat
+            default: continue
+            }
+            guard let node = identities[key], let target = destination(key) else {
+                block(key)
                 continue
             }
             try FileManager.default.createDirectory(atPath: folder.downloads, withIntermediateDirectories: true)
             let scratch = "\(folder.downloads)/\(nextScratchName())"
             // The copy here, changed since the last pass or not, holds what the two versions
             // share: only the rest is fetched. It's left alone until the new one replaces it.
-            let previous = (localSource[id] ?? copies[id].flatMap { localSource[$0] }).map {
-                URL(fileURLWithPath: currentPath($0))
-            }
+            let previous = filePath(copies[key] ?? key).map { URL(fileURLWithPath: $0) }
             do {
                 try await drive.download(node, to: URL(fileURLWithPath: scratch), previous: previous)
             } catch let error as ATDriveError {
-                block(id, error.description)
+                block(key, error.description)
                 continue
             } catch  where Self.isLocal(error) {
-                block(id, "couldn't save it (\(error.localizedDescription))")
+                block(key, "couldn't save it (\(error.localizedDescription))")
                 continue
             }
             defer { LocalFS.removeFile(scratch) }
-            let target = absolute(mergedPaths[id]!)
 
+            // Recheck the parent after the network wait, before any placement.
+            guard destination(key) == target else {
+                block(key, "its folder changed here since; trying again")
+                continue
+            }
             // Edited in both places: the local file becomes the conflicted copy.
-            if let copy = copies[id] {
-                guard !blocked.contains(copy), let localID = localSource[copy] else {
-                    blocked.insert(id)
+            if let copy = copies[key] {
+                guard case .split(let source, let stat) = items[copy]?.progress.local,
+                    let from = splitPath(source), let copyTarget = destination(copy)
+                else {
+                    block(key)
                     continue
                 }
-                let from = currentPath(localID)
-                let copyTarget = absolute(mergedPaths[copy]!)
-                guard LocalFS.status(from)?.stat == stats[localID], LocalFS.move(from, to: copyTarget) else {
-                    block(id, "it changed again here; trying again")
-                    blocked.insert(copy)
+                guard LocalFS.matches(from, isFolder: false, scanned: stat), LocalFS.move(from, to: copyTarget) else {
+                    block(key, "it changed again here; trying again")
+                    block(copy)
                     continue
                 }
-                localParent[localID] = plan.merged[copy]!.parent.flatMap { localSource[$0] }
-                localName[localID] = plan.merged[copy]!.name
-                noteWritten(localID, at: copyTarget)
-                finish(copy, .local)
+                noteWritten(copy, at: copyTarget)
             }
 
-            if let localID = localSource[id] {
-                // An edit from the drive: replace the file, unless it changed here since.
-                guard LocalFS.status(target)?.stat == stats[localID] else {
-                    block(id, "it changed here since; trying again")
+            if let expected {
+                guard let source = plan.localSource[key.value], let digest = local.entries[source]?.sha256,
+                    let old = retiring[key],
+                    ScannedFile(stat: expected, digest: digest).retire(target, staging: old, replacingWith: scratch)
+                else {
+                    block(key, "couldn't safely replace it; trying again")
                     continue
                 }
-                LocalFS.copyPermissions(from: target, to: scratch)
-                guard rename(scratch, target) == 0 else {
-                    block(id, "couldn't replace it (\(LocalFS.errorDescription()))")
-                    continue
-                }
-                noteWritten(localID, at: target)
-            } else {
-                guard LocalFS.move(scratch, to: target) else {
-                    block(id, LocalFS.exists(target) ? "something else is there now" : LocalFS.errorDescription())
-                    continue
-                }
-                let localID = Self.createdHere(id)
-                localSource[id] = localID
-                localParent[localID] = parentLocal ?? nil
-                localName[localID] = entry.name
-                noteWritten(localID, at: target)
+            } else if !LocalFS.move(scratch, to: target) {
+                block(key, LocalFS.exists(target) ? "something else is there now" : LocalFS.errorDescription())
+                continue
             }
-            log(SyncEvent(.downloaded, display(id)))
+            noteWritten(key, at: target)
+            log(SyncEvent(.downloaded, display(key.value)))
             changes += 1
-            finish(id, .download)
         }
+        if !journal.isEmpty { try folder.recoverStaging() }
     }
 
     // MARK: Result
 
     /// What both sides now agree on: everything that got all the way there, plus the last
     /// sync's view of anything that didn't (so the next pass picks it up where this one left).
-    func agreedItems() -> [String: SyncState.Item] {
-        var items = base.items
-        for id in base.items.keys where plan.merged[id] == nil {
-            let goneHere = local.entries[id] == nil || deletedHere.contains(id) || mergedOf[id] != nil
-            let goneThere = remote.entries[id] == nil || deletedThere.contains(id)
-            if goneHere && goneThere { items[id] = nil }
+    func agreedItems(keepingFolders: Set<String>) -> [String: SyncState.Item] {
+        var items: [String: SyncState.Item] = [:]
+        for (id, previous) in base.items {
+            if plan.merged[id] == nil {
+                let goneHere =
+                    local.entries[id] == nil || deletedHere.contains(LocalID(id)) || mergedOf[LocalID(id)] != nil
+                let goneThere = remote.entries[id] == nil || deletedThere.contains(id)
+                if goneHere && goneThere { continue }
+            }
+            // A later upload might have failed. Keep the last agreed bytes and
+            // stat, but the copied node and its parent already have new IDs.
+            guard let node = identities.current(PlanID(id)),
+                let parent = identities.parent(previous.parent.map(PlanID.init))
+            else { continue }
+            var item = previous
+            // A completed placement below replaces this with an ordinary
+            // checkpoint. Until then the original folder must survive.
+            if item.folder && keepingFolders.contains(id) { item.pending = .restoreSourceFolder }
+            item.parent = parent.value
+            items[node.value] = item
         }
         let recently = Int64((Date().timeIntervalSince1970 - 2) * 1_000_000_000)
-        for id in order where pending[id]!.isEmpty && !blocked.contains(id) && !plan.held.contains(id) {
-            let entry = plan.merged[id]!
-            guard let localID = localSource[id], !local.frozen.contains(localID), var stat = stats[localID]
+        for key in order {
+            guard let item = self.items[key] else { continue }
+            let entry = item.entry
+            guard let stat = item.progress.agreedStat(isFolder: entry.isFolder, recently: recently),
+                let nodeID = identities.current(key), let parent = remoteParent(in: entry.parent)
             else { continue }
-            // Timestamps are coarse (a few ms, or worse), so a file changed just before it was
-            // listed could change again without its stat changing. Make sure it's read again.
-            if !entry.isFolder, !wroteHere.contains(localID), stat.changed > recently { stat.changed = 0 }
-            let nodeID = created[id] ?? id
-            let parent = entry.parent.map { created[$0] ?? $0 }
-            if let parent, parent.hasPrefix("+") { continue }
-            items[nodeID] = SyncState.Item(
-                parent: parent, name: entry.name, folder: entry.isFolder,
-                sha256: entry.isFolder ? nil : nodes[nodeID]?.record.sha256 ?? entry.sha256, stat: stat)
+            items[nodeID.value] = SyncState.Item(
+                parent: parent.value, name: entry.name, folder: entry.isFolder,
+                sha256: entry.isFolder ? nil : identities[key]?.record.sha256 ?? entry.sha256, stat: stat)
         }
         return items
     }

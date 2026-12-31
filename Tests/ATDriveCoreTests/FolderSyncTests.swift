@@ -13,7 +13,8 @@ import Testing
 
     init() async throws {
         drive = pds.device("here")
-        _ = try await drive.create(encrypted: TestMode.encrypted)  // `atdrive login` does this: syncing never creates a drive
+        // Login creates the drive before the first sync.
+        _ = try await drive.create(encrypted: TestMode.encrypted)
         other = pds.device("elsewhere", keyring: drive.keyring)
         folder = try temporaryDirectory().appendingPathComponent("drive")
     }
@@ -466,6 +467,82 @@ import Testing
         let expected: Set<String> = remoteEdit ? ["edited here", "edited elsewhere"] : ["edited here"]
         #expect(contents == expected)
         #expect(read("after.txt") == (remoteEdit ? "edited elsewhere" : "edited here"))
+        try await expectSettled(sync)
+    }
+
+    @Test func unfinishedRemoteMoveKeepsTheWholeSubtreesCheckpoint() async throws {
+        try write("before/sub/file", "same")
+        let sync = try open()
+        try await sync.sync()
+        let state = StateFolder(root: sync.root)
+        let before = try #require(try state.load())
+        try move("before", "after")
+        // New inode, same bytes. Updating the stat must wait for the ancestor.
+        try Data("same".utf8).write(to: folder.appendingPathComponent("after/sub/file"), options: .atomic)
+        pds.failing["com.atproto.space.applyWrites"] = 1
+        await #expect(throws: XRPCError.self) { try await sync.sync() }
+        let interrupted = try #require(try state.load())
+        #expect(interrupted.items == before.items)
+        try await sync.sync()
+        try await expectSettled(sync)
+    }
+
+    @Test func conflictFollowsItsRenamedFolder() async throws {
+        try write("before/note.txt", "base")
+        let log = Log()
+        let sync = try FolderSync(folder: folder, drive: drive, settle: 0) { log.add($0) }
+        try await sync.sync()
+        try await other.move(try await node("/before"), to: nil, as: "after")
+        try await put("/after/note.txt", "remote")
+        try write("before/note.txt", "local")
+        let start = log.events.count
+        try await sync.sync()
+        let events = log.events.dropFirst(start)
+        #expect(events.map(\.kind) == [.conflict, .movedHere, .uploaded, .downloaded])
+        let copy = try #require(try localFiles().first { $0.hasPrefix("after/note (conflicted copy") })
+        #expect(read(copy) == "local")
+        #expect(read("after/note.txt") == "remote")
+        try await expectSettled(sync)
+    }
+
+    @Test func failedParentMoveBlocksDescendantsUntilRetry() async throws {
+        try write("before/sub/old.txt", "keep")
+        let sync = try open()
+        try await sync.sync()
+        let state = StateFolder(root: sync.root)
+        let before = try #require(try state.load())
+        try await other.move(try await node("/before"), to: nil, as: "after")
+        try await other.move(try await node("/after/sub/old.txt"), to: try await node("/after/sub").id, as: "new.txt")
+        try await put("/after/sub/remote.txt", "from there")
+        _ = try await other.createFolder(named: "added", in: try await node("/after/sub").id)
+        try write("before/sub/local.txt", "from here")
+        try write("independent.txt", "unrelated")
+
+        // An unrelated directory takes the destination after the scan. Even the
+        // unchanged intermediate folder has a counterpart there.
+        let occupied = folder.appendingPathComponent("after/sub")
+        pds.meanwhile(before: "com.atproto.space.listRepoOps") {
+            try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
+            try Data("unrelated".utf8).write(to: occupied.appendingPathComponent("marker"))
+        }
+        try await sync.sync()
+        pds.onRequest = nil
+
+        #expect(try FileManager.default.contentsOfDirectory(atPath: occupied.path) == ["marker"])
+        #expect(read("before/sub/old.txt") == "keep")
+        #expect(read("before/sub/local.txt") == "from here")
+        let files = try await driveFiles()
+        #expect(!files.contains("after/sub/local.txt"))
+        let after = try #require(try state.load())
+        let independent = try await node("/independent.txt")
+        #expect(after.items[independent.id]?.name == "independent.txt")
+        #expect(after.items.filter { $0.key != independent.id } == before.items)
+
+        try remove("after")
+        try await sync.sync()
+        #expect(read("after/sub/new.txt") == "keep")
+        #expect(read("after/sub/remote.txt") == "from there")
+        #expect(try await driveContents("/after/sub/local.txt") == "from here")
         try await expectSettled(sync)
     }
 
