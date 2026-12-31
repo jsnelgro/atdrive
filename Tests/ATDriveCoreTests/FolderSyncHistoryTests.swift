@@ -53,6 +53,38 @@ extension FolderSyncTests {
         #expect(read("a.txt") == "a")
     }
 
+    @Test(arguments: [false, true])
+    func aFailedCheckpointIsRetriedBeforeTheNextScan(firstPass: Bool) async throws {
+        do {
+            let sync = try open()
+            if !firstPass { try await sync.sync() }
+            try write("checkpoint.txt", "once")
+            // A directory at the temporary file path makes the save fail, even as root.
+            let obstacle = ".atdrive/.state.json.tmp"
+            try FileManager.default.createDirectory(
+                at: folder.appendingPathComponent(obstacle), withIntermediateDirectories: true)
+            await #expect(throws: (any Error).self) { try await sync.sync() }
+            #expect(try savedState().items.isEmpty)
+            if !firstPass { #expect(try await driveFiles() == ["checkpoint.txt"]) }
+
+            try remove(obstacle)
+            try await sync.sync()
+            let saved = try savedState()
+            #expect(saved.driveID != nil)
+            #expect(saved.items.values.map(\.name) == ["checkpoint.txt"])
+        }
+        let reopened = try open()
+        try await expectSettled(reopened)
+    }
+
+    @Test func aFailedStateReadIsNotAnEmptyFolder() throws {
+        let state = StateFolder(root: folder.path)
+        #expect(try state.load() == nil)
+        try FileManager.default.createDirectory(atPath: state.stateFile, withIntermediateDirectories: true)
+        #expect(throws: (any Error).self) { try state.load() }
+        #expect(LocalFS.isFolder(state.stateFile))
+    }
+
     @Test func aFirstSyncRemembersTheDrive() async throws {
         try write("a.txt", "a")
         let sync = try open()

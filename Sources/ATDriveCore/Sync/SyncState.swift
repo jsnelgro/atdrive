@@ -3,6 +3,7 @@ import Foundation
 public enum SyncError: Error, CustomStringConvertible, Equatable {
     case folderMissing(String)
     case stateMissing(String)
+    case recoveryFailed(staged: String, destination: String)
     /// The drive this folder was synced with is gone from the server (folder path).
     case driveMissing(String)
     case otherAccount(folder: String, owner: String)
@@ -22,6 +23,8 @@ public enum SyncError: Error, CustomStringConvertible, Equatable {
         case .stateMissing(let folder):
             "\(folder)/\(SyncIgnore.stateFolder) was removed, so syncing stopped. Run `atdrive sync` again "
                 + "to start over: the folder and the drive are merged, and nothing is deleted"
+        case .recoveryFailed(let staged, let destination):
+            "Could not restore \(staged) to \(destination) or a recovered copy. The file and move journal were kept."
         case .driveMissing(let folder):
             "\(folder) was synced with a drive that's gone from the server (missing, or wiped and created "
                 + "again), so syncing stopped (nothing in the folder was deleted). To start over with the "
@@ -145,8 +148,57 @@ struct StateFolder {
     var journal: String { "\(path)/staging.json" }
     var downloads: String { "\(path)/downloads" }
 
+    /// Both startup and a partially completed pass must account for every staged file
+    /// before sync can interpret an absent path as a deletion.
+    func recoverStaging(move: (String, String) -> Bool = LocalFS.move) throws {
+        guard let entry = try LocalFS.lookup(staging) else { return }
+        guard entry.kind == .folder else { throw SyncError.notAFolder(staging) }
+        let files = FileManager.default
+        let tokens = try files.contentsOfDirectory(atPath: staging)
+        let originals: [String: String]
+        if try LocalFS.lookup(journal) != nil {
+            let data = try Data(contentsOf: URL(fileURLWithPath: journal))
+            originals = try JSONDecoder().decode([String: String].self, from: data)
+        } else {
+            originals = [:]
+        }
+        // Follow only actual folders below the sync root. A parent could have been
+        // replaced by a symlink while the process was stopped.
+        func canRestore(_ relative: String) -> Bool {
+            var parent = root
+            let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+                parts.first != Substring(SyncIgnore.stateFolder)
+            else { return false }
+            for component in parts.dropLast() {
+                parent += "/\(component)"
+                if !LocalFS.isFolder(parent) { return false }
+            }
+            return true
+        }
+        // A child may need its parent restored first.
+        for token in tokens.sorted(by: { (originals[$0]?.depth ?? 0) < (originals[$1]?.depth ?? 0) }) {
+            let from = "\(staging)/\(token)"
+            let relative = originals[token]
+            let name = relative.map { ($0 as NSString).lastPathComponent } ?? token
+            if let relative, canRestore(relative), move(from, "\(root)/\(relative)") {
+                continue
+            }
+            let recovered = ConflictName.make(for: name) { LocalFS.exists("\(root)/\($0)") }
+            guard move(from, "\(root)/\(recovered)") else {
+                throw SyncError.recoveryFailed(staged: from, destination: "\(root)/\(relative ?? recovered)")
+            }
+        }
+        // A new or unaccounted-for file must never be removed by cleanup.
+        guard rmdir(staging) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: staging])
+        }
+        if try LocalFS.lookup(journal) != nil { try files.removeItem(atPath: journal) }
+    }
+
     func load() throws -> SyncState? {
-        guard let data = FileManager.default.contents(atPath: stateFile) else { return nil }
+        guard try LocalFS.lookup(stateFile) != nil else { return nil }
+        let data = try Data(contentsOf: URL(fileURLWithPath: stateFile))
         return try JSONDecoder().decode(SyncState.self, from: data)
     }
 

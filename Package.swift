@@ -9,12 +9,14 @@ var products: [Product] = [
 ]
 
 var targets: [Target] = [
+    // Exclusive rename on Darwin and Linux (including musl).
+    .target(name: "CFileMoves"),
     // Everything that isn't UI: protocol client, identity, auth, the drive model.
     // Shared by the CLI (including `atdrive sync`, the Linux synced folder), the macOS app and
     // File Provider extension.
     .target(
         name: "ATDriveCore",
-        dependencies: [.product(name: "Crypto", package: "swift-crypto")]
+        dependencies: ["CFileMoves", .product(name: "Crypto", package: "swift-crypto")]
     ),
     .executableTarget(
         name: "atdrive",

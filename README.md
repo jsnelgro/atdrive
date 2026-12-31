@@ -255,6 +255,9 @@ within 30 seconds.
   synced once they've stopped changing for a couple of seconds.
 - **Safety:** the sync keeps its own state in `~/atdrive/.atdrive`. If the folder disappears (say,
   a disk that's no longer mounted), syncing stops rather than deleting things from the drive.
+  Use a filesystem that supports atomic renames without replacing an existing file. Some
+  network and virtual filesystems lack this operation. Affected moves will fail and retry
+  to protect concurrent saves. Keep the `.atdrive` folder until recovery finishes.
   Deleting `.atdrive` starts over with a merge.
 - **Not in another sync app's folder:** on a Mac, `atdrive sync` refuses a folder in
   `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive, and ATDrive's own Finder folder) or
