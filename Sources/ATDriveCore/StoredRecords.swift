@@ -504,6 +504,7 @@ extension Drive {
         throws -> JSONValue
     {
         let keys = keys.value
+        try keys.checkForWrites()
         switch keys.mode {
         case nil: throw DriveAccessError.notOpened
         case .plain?:

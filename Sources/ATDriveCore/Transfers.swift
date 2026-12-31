@@ -41,6 +41,7 @@ extension Drive {
     /// How new contents are stored now: plain, or encrypted with the keyring's first key.
     func currentScheme() throws -> ChunkScheme {
         let keys = keys.value
+        try keys.checkForWrites()
         switch keys.mode {
         case nil: throw DriveAccessError.notOpened
         case .plain?: return .plain
@@ -154,6 +155,7 @@ extension Drive {
         }
         if known.contains(blob.cid) { return done(blob, .reused) }
         guard claimed.update({ $0.insert(blob.cid).inserted }) else { return done(blob, .repeated) }
+        try keys.value.checkForWrites()
         let stored = try await client.uploadBlob(bytes, mimeType: Self.chunkType)
         guard stored.cid == blob.cid, stored.size == blob.size else {
             throw ATDriveError.integrity("the server stored a chunk as \(stored.cid), not \(blob.cid)")

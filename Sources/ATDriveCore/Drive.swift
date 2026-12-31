@@ -194,7 +194,7 @@ public final class Drive: Sendable {
         if let seen = snapshot?.revision, let served = updated.revision, served < seen {
             throw DriveRolledBack(seen: seen, served: served)
         }
-        _ = await refreshKeys(seeing: updated)
+        try await refreshKeys(seeing: updated)
         if updated.revision != nil, updated.readState != keys.value.readState {
             updated = try await listEverything(now: now)
         }
@@ -769,6 +769,7 @@ public final class Drive: Sendable {
     /// `DriveKeys.swift`).
     @discardableResult
     func apply(_ writes: [SpaceWrite]) async throws -> [String?] {
+        try keys.value.checkForWrites()
         do {
             return try await client.applySpaceWrites(space: space, repo: owner, writes: writes)
         } catch let error as XRPCError where error.error == "SpaceNotFound" {

@@ -123,6 +123,49 @@ import Testing
 
     // MARK: Turning encryption on
 
+    @Test(arguments: [true, false])
+    func incompleteRefreshBlocksWritesUntilTheSameChangeIsRetried(turnOn: Bool) async throws {
+        let recovery = try await laptop.create(encrypted: !turnOn)
+        let phone = device("phone")
+        if let recovery {
+            try await phone.unlock(recoveryKey: recovery)
+        } else {
+            try await phone.open()
+        }
+        let before = try await phone.update(nil)
+        let applied = phone.keys.value.settingsRecord
+        if turnOn {
+            _ = try await laptop.enableEncryption()
+        } else {
+            try await laptop.disableEncryption()
+        }
+        pds.resetCounts()
+        // Read settings successfully, then lose the device listing.
+        pds.pageSize = 100
+        pds.failingAfter["com.atproto.space.listRecords"] = 1
+        await #expect(throws: XRPCError.self) { try await phone.update(before) }
+        #expect(pds.listings(of: Lexicon.settings) == 1)
+        #expect(phone.keys.value.settingsRecord == applied)
+        #expect(phone.accessProblem == .notOpened)
+        let input = try file("keep private")
+        await #expect(throws: DriveAccessError.notOpened) { try await phone.upload(input, as: "a", in: nil) }
+        await #expect(throws: DriveAccessError.notOpened) { try await phone.createFolder(named: "b", in: nil) }
+        #expect(pds.uploads == 0 && pds.count("com.atproto.space.applyWrites") == 0)
+
+        pds.failingAfter.removeAll()
+        _ = try await phone.update(before)
+        #expect(phone.keys.value.settingsRecord != applied)
+        if turnOn {
+            #expect(phone.mode == .encrypted && phone.accessProblem == .notApproved(pending: false))
+            await #expect(throws: DriveAccessError.locked) { try await phone.upload(input, as: "a", in: nil) }
+            #expect(pds.uploads == 0)
+        } else {
+            #expect(phone.mode == .plain && phone.accessProblem == nil)
+            _ = try await phone.upload(input, as: "a", in: nil)
+            #expect(pds.uploads > 0)
+        }
+    }
+
     @Test func turningEncryptionOnEncryptsWhatIsThere() async throws {
         try await laptop.create()
         let made = try await populate(laptop)

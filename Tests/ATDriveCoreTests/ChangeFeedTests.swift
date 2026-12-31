@@ -186,6 +186,8 @@ import Testing
         #expect(listings(since: calls) > 0)
         #expect(snapshot.tree.nodes.isEmpty)
         #expect(snapshot.revision == pds.revision)
+        #expect(drive.accessProblem == .notOpened)
+        await #expect(throws: DriveAccessError.notOpened) { try await drive.createFolder(named: "x", in: nil) }
     }
 
     @Test func theCheckCatchesAWriteCompactionHid() async throws {
