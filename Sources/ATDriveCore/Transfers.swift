@@ -6,18 +6,18 @@ import Foundation
 public struct TransferOptions: Sendable, Equatable {
     /// Where chunk boundaries go. Every device writing to a drive must cut the same way
     /// (`.standard`): a file cut differently shares no chunks with what's already there.
-    public var chunking: Chunker.Configuration
+    public let chunking: Chunker.Configuration
     /// How many chunks are uploaded, or downloaded, at once. Memory stays around twice this many
     /// of the biggest chunk: each in flight is held as plaintext and as ciphertext.
-    public var parallel: Int
+    public let parallel: Int
     /// The most bytes of chunk list (blob refs, and the chunks' IDs in the sealed part) one record
     /// holds, as stored. A longer list goes in `chunks` records of up to this much each
     /// (`Lexicon.chunks`).
-    public var chunkListLimit: Int
+    public let chunkListLimit: Int
     /// The most bytes of records one transaction (`applyWrites`) carries, as JSON. The reference
     /// PDS takes up to 1,000,000 bytes per request, so a node and its version, each with a chunk
     /// list as long as `chunkListLimit`, have to fit in it together.
-    public var transactionLimit: Int
+    public let transactionLimit: Int
 
     public init(
         chunking: Chunker.Configuration = .standard, parallel: Int = 4, chunkListLimit: Int = 400_000,
