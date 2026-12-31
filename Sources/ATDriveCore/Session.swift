@@ -34,7 +34,7 @@ public actor SessionManager {
     public private(set) var session: Session
     private let onChange: @Sendable (Session) -> Void
     private let transport: any HTTPTransport
-    private var refreshing: Task<Session, Error>?
+    private var refreshing: Task<Void, Error>?
     /// Latest DPoP nonce per server origin.
     private var nonces: [String: String] = [:]
     /// Where the session is saved, for a session other processes share.
@@ -66,12 +66,12 @@ public actor SessionManager {
 
     /// Headers that authenticate a request to the PDS, and the access token they use.
     func authorization(method: String, url: URL) async throws -> (headers: [String: String], token: String) {
-        let oauth = session.oauth
-        if let expiry = oauth.expiresAt, expiry.timeIntervalSinceNow < 30 {
+        if let expiry = session.oauth.expiresAt, expiry.timeIntervalSinceNow < 30 {
             try await refresh(expiredAccessToken: session.accessJwt)
         }
-        let token = session.accessJwt
-        let key = try DPoPKey(rawRepresentation: oauth.dpopKey)
+        let current = session
+        let token = current.accessJwt
+        let key = try DPoPKey(rawRepresentation: current.oauth.dpopKey)
         let proof = try key.proof(method: method, url: url, nonce: nonces[Self.origin(url)], accessToken: token)
         return (["Authorization": "DPoP \(token)", "DPoP": proof], token)
     }
@@ -87,29 +87,21 @@ public actor SessionManager {
     func refresh(expiredAccessToken: String) async throws {
         // Someone else already refreshed since this request was sent.
         guard session.accessJwt == expiredAccessToken else { return }
-        let task: Task<Session, Error>
-        if let refreshing {
-            task = refreshing
-        } else {
-            let current = session
-            let nonce = nonces[Self.origin(current.oauth.tokenEndpoint)]
-            let transport = transport
-            let store = store
-            task = Task { try await Self.refreshed(current, store: store, nonce: nonce, transport: transport) }
-            refreshing = task
+        if let refreshing { return try await refreshing.value }
+        let current = session
+        let nonce = nonces[Self.origin(current.oauth.tokenEndpoint)]
+        // Only this task publishes the result and clears the slot. A late waiter
+        // must not clear a newer refresh or restore an earlier token.
+        let task = Task {
+            defer { refreshing = nil }
+            let updated = try await Self.refreshed(current, store: store, nonce: nonce, transport: transport)
+            if session != updated {
+                session = updated
+                onChange(updated)
+            }
         }
-        let updated: Session
-        do {
-            updated = try await task.value
-            refreshing = nil
-        } catch {
-            refreshing = nil  // let the next caller try again
-            throw error
-        }
-        if session != updated {
-            session = updated
-            onChange(updated)
-        }
+        refreshing = task
+        try await task.value
     }
 
     /// `session` refreshed, or the session another process has already refreshed it to.
@@ -118,15 +110,14 @@ public actor SessionManager {
     ) async throws -> Session {
         guard let store else { return try await refreshedOAuth(session, nonce: nonce, transport: transport) }
         return try await store.storage.withLock {
-            var latest = session
-            if let saved = try? store.load(), saved.did == session.did, saved.refreshJwt != session.refreshJwt {
-                // Another process refreshed (or signed in again) since this one read it: its
-                // tokens replaced ours. Use its access token while it lasts.
-                if saved.oauth.expiresAt.map({ $0.timeIntervalSinceNow > 60 }) ?? true { return saved }
-                latest = saved
+            let latest = try store.sessionForRefresh(session)
+            if latest.accessJwt != session.accessJwt,
+                latest.oauth.expiresAt.map({ $0.timeIntervalSinceNow > 60 }) ?? true
+            {
+                return latest
             }
             let updated = try await refreshedOAuth(latest, nonce: nonce, transport: transport)
-            try? store.save(updated)
+            try store.saveRefresh(updated, replacing: latest)
             return updated
         }
     }

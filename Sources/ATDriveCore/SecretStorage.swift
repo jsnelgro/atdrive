@@ -143,22 +143,48 @@ public struct SecretStorage: Sendable, CustomStringConvertible {
     /// session holds it, since a refresh token works only once: two processes refreshing with the
     /// same one would sign one of them out.
     ///
-    /// A process that dies holding it lets go (the system drops the lock with the process). One
-    /// that's stuck is waited for at most `timeout`; then `body` runs anyway.
+    /// A stopped process releases its lock. A timeout or storage failure never
+    /// authorizes using a refresh token without the lock.
     func withLock<T>(timeout: Duration = .seconds(90), _ body: () async throws -> T) async throws -> T {
-        let file = backend.lockFile
-        try? FileManager.default.createDirectory(
+        let descriptor = try openLock(backend.lockFile)
+        defer { close(descriptor) }
+        let deadline = ContinuousClock.now + timeout
+        while try !acquire(descriptor, by: deadline) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
+        return try await body()
+    }
+
+    /// A separate, short transaction for session mutations. Login and logout can
+    /// proceed while a refresh is waiting on the network. Never await under this lock.
+    func withSessionLock<T>(_ body: () throws -> T) throws -> T {
+        let descriptor = try openLock(backend.lockFile.appendingPathExtension("session"))
+        defer { close(descriptor) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try !acquire(descriptor, by: deadline) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return try body()
+    }
+
+    private func openLock(_ file: URL) throws -> Int32 {
+        try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         let descriptor = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { return try await body() }  // no lock is better than no refresh
-        defer { close(descriptor) }  // closing releases it
-        let deadline = ContinuousClock.now + timeout
-        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
-            guard errno == EWOULDBLOCK || errno == EINTR, ContinuousClock.now < deadline else { break }
-            try await Task.sleep(for: .milliseconds(50))
+        guard descriptor >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: file.path])
         }
-        return try await body()
+        return descriptor
+    }
+
+    private func acquire(_ descriptor: Int32, by deadline: ContinuousClock.Instant) throws -> Bool {
+        if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return true }
+        let code = errno
+        guard code == EWOULDBLOCK || code == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        guard ContinuousClock.now < deadline else { throw POSIXError(.ETIMEDOUT) }
+        return false
     }
 
     func read(_ name: String) throws -> Data? { try backend.read(name) }
@@ -187,8 +213,11 @@ struct DirectoryBackend: SecretBackend {
 
     func read(_ name: String) throws -> Data? {
         let file = file(name)
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        return try Data(contentsOf: file)
+        do {
+            return try Data(contentsOf: file)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
     }
 
     /// Atomically, so a reader never sees half of it.
@@ -213,8 +242,10 @@ struct DirectoryBackend: SecretBackend {
 
     func delete(_ name: String) throws {
         let file = file(name)
-        if FileManager.default.fileExists(atPath: file.path) {
+        do {
             try FileManager.default.removeItem(at: file)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            return
         }
     }
 }
