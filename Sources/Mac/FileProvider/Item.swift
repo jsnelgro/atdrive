@@ -10,34 +10,18 @@ final class Item: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
     private let parentID: String?
     let sharing: SharingRole
 
-    /// The top of the drive.
-    static let root = Item(node: nil, parentID: nil)
+    private let unreadable: Bool
+    private let indexed: Bool?
 
-    /// The signed-in account, which tells its own shares from other people's (set by `DriveIndex`).
-    static var account: String? {
-        get { accountLock.withLock { storedAccount } }
-        set { accountLock.withLock { storedAccount = newValue } }
-    }
-    private static let accountLock = NSLock()
-    private nonisolated(unsafe) static var storedAccount: String?
+    static let root = Item(node: nil, parentID: nil, view: nil)
 
-    /// The Spaces folder as last read, and whether Spotlight may search it (set by `DriveIndex`):
-    /// for badges and Spotlight's attribute.
-    static var spaces: (folder: SpacesFolder?, spotlight: Bool) {
-        get { accountLock.withLock { storedSpaces } }
-        set { accountLock.withLock { storedSpaces = newValue } }
-    }
-    private nonisolated(unsafe) static var storedSpaces: (folder: SpacesFolder?, spotlight: Bool) = (nil, false)
-
-    init(node: Node?, parentID: String?, tree: DriveTree? = nil) {
+    init(node: Node?, parentID: String?, view: DriveIndex.View?) {
         self.node = node
         self.parentID = parentID
-        sharing = node.map { SharingRole.of($0, in: tree, account: Self.account) } ?? .none
-    }
-
-    /// A node, placed in the folder the tree shows it in.
-    convenience init(_ node: Node, in tree: DriveTree) {
-        self.init(node: node, parentID: tree.parent(of: node.id), tree: tree)
+        let role = node.map { SharingRole.of($0, in: view?.tree, account: view?.drive.owner) } ?? .none
+        sharing = role
+        unreadable = node.flatMap { view?.spaces?.item($0.id)?.unreadable } != nil
+        indexed = role == .spaces ? view?.spotlight : nil
     }
 
     /// For Finder's actions: which ones show (`NSExtensionFileProviderActions` in Info.plist).
@@ -64,7 +48,7 @@ final class Item: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
         case .own: return [NSFileProviderItemDecorationIdentifier("\(bundle).shared")]
         case .other: return [NSFileProviderItemDecorationIdentifier("\(bundle).sharedWithMe")]
         case .spaces:
-            guard let node, Self.spaces.folder?.item(node.id)?.unreadable != nil else { return [] }
+            guard unreadable else { return [] }
             return [NSFileProviderItemDecorationIdentifier("\(bundle).unreadable")]
         default: return []
         }
@@ -74,7 +58,7 @@ final class Item: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
     /// deprecated, but still honoured, `kMDItemSupportFileType = MDSystemFile`, as system files
     /// have.
     var extendedAttributes: [String: Data] {
-        guard sharing == .spaces, !Self.spaces.spotlight else { return [:] }
+        guard indexed == false else { return [:] }
         return Self.hiddenFromSpotlight
     }
 
@@ -163,7 +147,6 @@ final class Item: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
             /// In Spaces: whether Spotlight may search it (it changes the item's attributes).
             var indexed: Bool?
         }
-        let indexed = sharing == .spaces ? Self.spaces.spotlight : nil
         let metadata = Metadata(cid: node?.cid ?? "root", parent: parentID, name: filename, indexed: indexed)
         return (try? Self.encoder.encode(metadata)) ?? Data()
     }
