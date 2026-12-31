@@ -105,6 +105,36 @@ import Testing
 
     // MARK: Properties
 
+    #if compiler(>=6.2)
+        @Test func invalidChunkSizesAreRejected() async {
+            await #expect(processExitsWith: .failure) {
+                _ = Chunker.Configuration(minSize: 0, averageSize: 8, maxSize: 8)
+            }
+            await #expect(processExitsWith: .failure) {
+                _ = Chunker.Configuration(minSize: 9, averageSize: 8, maxSize: 16)
+            }
+            await #expect(processExitsWith: .failure) {
+                _ = Chunker.Configuration(minSize: 1, averageSize: 8, maxSize: 7)
+            }
+            await #expect(processExitsWith: .failure) {
+                _ = Chunker.Configuration(minSize: 1, averageSize: 4, maxSize: 8)
+            }
+            await #expect(processExitsWith: .failure) {
+                _ = Chunker.Configuration(minSize: 1, averageSize: 9, maxSize: 16)
+            }
+        }
+    #endif
+
+    @Test func smallestSizesRespectBoundaries() {
+        let bytes = Data(0..<25)
+        let smallest = Chunker.Configuration(minSize: 1, averageSize: 8, maxSize: 8)
+        let chunks = Self.chunks(bytes, smallest, pieceSizes: [1])
+        #expect(chunks.allSatisfy { (1...8).contains($0.count) })
+        #expect(chunks.reduce(Data(), +) == bytes)
+        let fixed = Chunker.Configuration(minSize: 8, averageSize: 8, maxSize: 8)
+        #expect(Self.chunks(bytes, fixed, pieceSizes: [3]).map(\.count) == [8, 8, 8, 1])
+    }
+
     @Test func sizesStayInBounds() {
         let data = Self.randomData(count: 2 << 20, seed: 3)
         let chunks = Self.chunks(data)

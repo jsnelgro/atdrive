@@ -336,8 +336,38 @@ public struct JoinedSnapshot: Sendable {
     /// people's shares have their owners' names (`sharedNames`).
     static func join(_ home: DriveTree, _ mounts: [String: MountState], spaces: SpacesFolder? = nil) -> DriveTree {
         let names = sharedNames(home, mounts)
-        var nodes = Array(home.nodes.values)
+        var nodes: [Node] = []
         var unreadable = Array(home.unreadable.values)
+        var folders: [(String, DriveTree)] = []
+        var count = home.nodes.count
+        // Decide the fate of each mount once, before appending any children.
+        // A single-file share replaces the mount itself and has no subtree.
+        nodes.reserveCapacity(count)
+        for mount in home.nodes.values {
+            let id = mount.id
+            guard let state = mounts[id] else {
+                nodes.append(mount)
+                continue
+            }
+            if state.problem?.isDeletion == true { continue }
+            guard let tree = state.snapshot?.tree else {
+                if state.isHeld {
+                    unreadable.append(UnreadableNode(id: id, cid: mount.cid, reason: .unavailable, value: nil))
+                } else {
+                    nodes.append(mount)
+                }
+                continue
+            }
+            let displayed = renamed(mount, names[id])
+            if let file = sharedFile(state) {
+                nodes.append(fileView(mount: displayed, file: file))
+            } else {
+                nodes.append(displayed)
+                folders.append((id, tree))
+                count += tree.nodes.count
+            }
+        }
+        nodes.reserveCapacity(count)
         if let spaces {
             if let folder = spaces.nodes(named: SpacesFolder.name(spaces.settings.folder, besides: home)) {
                 nodes += folder
@@ -346,28 +376,7 @@ public struct JoinedSnapshot: Sendable {
                 unreadable.append(UnreadableNode(id: SpacesFolder.id, cid: "spaces", reason: .unavailable, value: nil))
             }
         }
-        for (id, state) in mounts.sorted(by: { $0.key < $1.key }) where home.nodes[id] != nil {
-            if state.problem?.isDeletion == true {
-                nodes.removeAll { $0.id == id }
-                continue
-            }
-            guard let tree = state.snapshot?.tree else {
-                if state.isHeld, let mount = home.nodes[id] {
-                    nodes.removeAll { $0.id == id }
-                    unreadable.append(
-                        UnreadableNode(id: id, cid: mount.cid, reason: .unavailable, value: nil))
-                }
-                continue
-            }
-            if let file = sharedFile(state), let mount = home.nodes[id] {
-                nodes.removeAll { $0.id == id }
-                nodes.append(fileView(mount: renamed(mount, names[id]), file: file))
-                continue
-            }
-            if let name = names[id], let mount = home.nodes[id] {
-                nodes.removeAll { $0.id == id }
-                nodes.append(renamed(mount, name))
-            }
+        for (id, tree) in folders.sorted(by: { $0.0 < $1.0 }) {
             for node in tree.nodes.values {
                 var record = node.record
                 record.parent = tree.parent(of: node.id).map { NodeID.join(id, $0) } ?? id
@@ -884,18 +893,45 @@ public final class JoinedDrive: Sendable {
 
     /// Settles races in every space this account writes (see `Drive.settleRaces`).
     public func settleRaces(in snapshot: JoinedSnapshot, now: Date = Date()) async throws -> [Drive.SettledRace] {
-        var settled = try await home.settleRaces(in: snapshot.home, now: now)
+        try await settleRaces(in: snapshot, since: Settlement(), now: now).races
+    }
+
+    /// Only revisions actually examined. A read after a repair can already
+    /// contain an unrelated writer's next change.
+    public struct Settlement: Sendable {
+        fileprivate var revisions: [String: String] = [:]
+        public init() {}
+    }
+
+    /// Both Finder and folder sync use this after a fetch. Rebuild the cursor
+    /// from writable, available spaces so a returning mount gets checked again.
+    public func settleRaces(in snapshot: JoinedSnapshot, since previous: Settlement, now: Date = Date())
+        async throws -> (checked: Settlement, races: [Drive.SettledRace])
+    {
+        var checked = Settlement()
+        var settled: [Drive.SettledRace] = []
+        guard let revision = snapshot.revision else { return (checked, settled) }
+        if previous.revisions[home.space] != revision {
+            settled = try await home.settleRaces(in: snapshot.home, now: now)
+        }
+        checked.revisions[home.space] = revision
         for (id, state) in snapshot.mounts.sorted(by: { $0.key < $1.key }) where !state.readOnly && state.problem == nil
         {
-            guard let mounted = state.snapshot, let drive = opened.value[id]?.drive else { continue }
-            settled += try await drive.settleRaces(in: mounted, now: now).map { race in
-                var race = race
-                race.node = NodeID.join(id, race.node)
-                race.written = global(race.written, in: id)
-                return race
+            guard let mounted = state.snapshot, let revision = mounted.revision,
+                let opened = opened.value[id], !opened.readOnly, opened.info.space == state.space,
+                checked.revisions[state.space] == nil
+            else { continue }
+            if previous.revisions[state.space] != revision {
+                settled += try await opened.drive.settleRaces(in: mounted, now: now).map { race in
+                    var race = race
+                    race.node = NodeID.join(id, race.node)
+                    race.written = global(race.written, in: id)
+                    return race
+                }
             }
+            checked.revisions[state.space] = revision
         }
-        return settled
+        return (checked, settled)
     }
 
     /// Prunes the history of every space this account writes (see `Drive.prune`).
