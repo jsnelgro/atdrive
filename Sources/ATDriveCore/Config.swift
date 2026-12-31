@@ -291,7 +291,11 @@ public struct ConfigFile: Sendable {
     public func load() throws -> LocalConfig { try loadInDetail().config }
 
     public func loadInDetail() throws -> Loaded {
-        let (document, exists) = try read()
+        let (document, original) = try read()
+        return try decode(document, exists: original != nil)
+    }
+
+    private func decode(_ document: TOMLDocument, exists: Bool) throws -> Loaded {
         var config = LocalConfig()
         var entries: [Entry] = []
         for setting in LocalConfig.settings {
@@ -315,8 +319,9 @@ public struct ConfigFile: Sendable {
     /// (comments included) stays as it is. Creates the file if there's none. Refuses a file it
     /// can't read rather than replace it.
     public func update(_ change: (inout LocalConfig) -> Void) throws {
-        let (document, exists) = try read()
-        let before = try loadInDetail().config
+        let (document, original) = try read()
+        let exists = original != nil
+        let before = try decode(document, exists: exists).config
         var after = before
         change(&after)
         let changed = LocalConfig.settings.filter { $0.value(after) != $0.value(before) }
@@ -329,7 +334,7 @@ public struct ConfigFile: Sendable {
             }
             edited.set(setting.key, to: setting.value(after))
         }
-        try write(edited.text)
+        try write(edited.text, replacing: original)
     }
 
     /// What a new file starts with.
@@ -340,25 +345,45 @@ public struct ConfigFile: Sendable {
 
         """
 
-    private func read() throws -> (TOMLDocument, exists: Bool) {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return (try! TOMLDocument(parsing: ""), false)
-        }
-        let text = try String(contentsOf: url, encoding: .utf8)
+    private func contents() throws -> Data? {
         do {
-            return (try TOMLDocument(parsing: text), true)
+            return try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    private func read() throws -> (TOMLDocument, Data?) {
+        let original = try contents()
+        guard let text = String(data: original ?? Data(), encoding: .utf8) else {
+            throw ConfigError(file: url, line: nil, message: "expected UTF-8")
+        }
+        do {
+            return (try TOMLDocument(parsing: text), original)
         } catch {
             throw ConfigError(file: url, line: error.line, message: error.message)
         }
     }
 
-    /// Atomically, so a reader (the other app) never sees half of it.
-    private func write(_ text: String) throws {
+    /// Lock a stable sibling because replacing the config changes its inode. The
+    /// caller's edit runs outside this lock and is never replayed on different input.
+    private func write(_ text: String, replacing original: Data?) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let lock = directory.appendingPathComponent(".\(url.lastPathComponent).lock")
+        let descriptor = open(lock.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(descriptor) }
+        let conflict = ConfigError(file: url, line: nil, message: "settings changed during this edit, please retry")
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            if errno == EWOULDBLOCK { throw conflict }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        try Data(text.utf8).write(to: temporary)
+        try Data(text.utf8).write(to: temporary, options: .withoutOverwriting)
         do {
+            guard try contents() == original else { throw conflict }
             try replace(url, with: temporary)
         } catch {
             try? FileManager.default.removeItem(at: temporary)
