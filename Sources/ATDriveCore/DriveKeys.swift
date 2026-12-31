@@ -12,38 +12,191 @@ public enum DriveMode: String, Sendable, Equatable, Codable {
     case encrypted
 }
 
-/// What this device knows of the drive's mode and keys (`Drive.keys`).
-struct DriveKeys: Sendable {
-    /// `nil` until the drive is opened (or created): it can't be written to before.
-    var mode: DriveMode?
-    /// An encrypted drive's keyring; `nil` while this device doesn't have it.
-    var keyring: Keyring?
-    /// Keys the drive used to have, published in its settings: they open what's still sealed
-    /// with them, and seal nothing.
-    var retired: Keyring?
-    /// An encrypted drive that's still encrypting what was there before
-    /// (`DriveSettings.converting`).
-    var converting = false
-    /// An encrypted drive whose keys were replaced, sealing again what's sealed with the old ones
-    /// (`DriveSettings.rotating`).
-    var rotating = false
-    /// Keys an encrypted drive used to have, which nothing is sealed with any more
-    /// (`DriveSettings.formerKeys`).
-    var former: Set<KeyID> = []
-    var identity: DeviceIdentity?
-    /// The record CIDs of the last resolved mode or known access problem. A failed
-    /// network read must never acknowledge a change.
-    var deviceRecord: String?
-    var settingsRecord: String?
-    /// Keep the last read state for the change feed, but stop writing as soon as a
-    /// settings change is observed. A successful open replaces this entire value.
-    var needsRefresh = false
-
-    func checkForWrites() throws {
-        if needsRefresh { throw DriveAccessError.notOpened }
+/// Only resolved settings can grant write access. Revalidate this value before
+/// sending work prepared across a suspension.
+struct WritableDrive: Sendable, Equatable {
+    enum Format: Sendable, Equatable {
+        case plain
+        case encrypted(Keyring)
     }
-    /// Why the last try to open the drive again failed, if it did.
-    var problem: DriveAccessError?
+
+    let format: Format
+
+    // A capability belongs to one drive and one completed settings read. A later
+    // read of the very same format must not reauthorize already abandoned work.
+    private let generation: UUID
+
+    fileprivate init(_ format: Format, generation: UUID) {
+        self.format = format
+        self.generation = generation
+    }
+
+    var keyring: Keyring? {
+        if case .encrypted(let ring) = format { return ring }
+        return nil
+    }
+}
+
+/// Reading can continue with the last trusted keys during a refresh. Neither
+/// a retained read key nor a remembered mode grants write access.
+struct DriveKeys: Sendable {
+    private struct Encryption: Sendable {
+        let keyring: Keyring
+        let converting: Bool
+        let rotating: Bool
+        let retired: Keyring?
+        let former: Set<KeyID>
+
+        init(_ keyring: Keyring, settings: DriveSettings) {
+            self.keyring = keyring
+            converting = settings.converting
+            rotating = settings.rotating
+            retired = settings.converting || settings.rotating ? settings.retiredKeyring : nil
+            former = Set(settings.formerKeys.map(\.id))
+        }
+    }
+
+    private enum Reading: Sendable {
+        case unknown
+        case plain(retired: Keyring?)
+        case encrypted(Encryption?)
+    }
+
+    private enum Access: Sendable {
+        case unopened
+        case locked
+        case refreshing(Reading)
+        case rejected(Reading, DriveAccessError)
+        case plain(retired: Keyring?)
+        case encrypted(Encryption)
+        // An unverified downgrade must never switch an unlocked device to plaintext.
+        case refusingDowngrade(Encryption)
+
+        var reading: Reading {
+            switch self {
+            case .unopened: return .unknown
+            case .locked: return .encrypted(nil)
+            case .refreshing(let prior), .rejected(let prior, _): return prior
+            case .plain(let retired): return .plain(retired: retired)
+            case .encrypted(let keys), .refusingDowngrade(let keys): return .encrypted(keys)
+            }
+        }
+    }
+
+    private var access: Access
+    private var generation = UUID()
+    var identity: DeviceIdentity?
+    private(set) var deviceRecord: String?
+    private(set) var settingsRecord: String?
+
+    /// Normalize the public initializer's compatibility arguments once.
+    init(mode: DriveMode? = nil, keyring: Keyring? = nil, identity: DeviceIdentity? = nil) {
+        self.identity = identity
+        if let keyring {
+            access = .encrypted(Encryption(keyring, settings: DriveSettings()))
+        } else {
+            switch mode {
+            case nil: access = .unopened
+            case .plain?: access = .plain(retired: nil)
+            case .encrypted?: access = .locked
+            }
+        }
+    }
+
+    mutating func openedPlain(_ settings: DriveSettings, as identity: DeviceIdentity?, cid: String?) {
+        generation = UUID()
+        access = .plain(retired: settings.retiredKeyring)
+        self.identity = identity
+        settingsRecord = cid
+        deviceRecord = nil
+    }
+
+    mutating func unlocked(
+        _ ring: Keyring, settings: DriveSettings, as identity: DeviceIdentity,
+        device: String?, cid: String?
+    ) {
+        generation = UUID()
+        access = .encrypted(Encryption(ring, settings: settings))
+        self.identity = identity
+        settingsRecord = cid
+        deviceRecord = device
+    }
+
+    var mode: DriveMode? {
+        switch access.reading {
+        case .unknown: return nil
+        case .plain: return .plain
+        case .encrypted: return .encrypted
+        }
+    }
+
+    private var encryption: Encryption? {
+        if case .encrypted(let keys) = access.reading { return keys }
+        return nil
+    }
+
+    var keyring: Keyring? { encryption?.keyring }
+    var converting: Bool { encryption?.converting ?? false }
+    var rotating: Bool { encryption?.rotating ?? false }
+    var former: Set<KeyID> { encryption?.former ?? [] }
+    var retired: Keyring? {
+        if case .plain(let retired) = access.reading { return retired }
+        return encryption?.retired
+    }
+
+    var problem: DriveAccessError? {
+        switch access {
+        case .refreshing: return .notOpened
+        case .rejected(_, let error): return error
+        case .refusingDowngrade: return .encryptionRemoved
+        case .unopened, .locked, .plain, .encrypted: return nil
+        }
+    }
+
+    var needsRefresh: Bool {
+        if case .refreshing = access { return true }
+        return false
+    }
+
+    struct Refresh: Sendable {
+        fileprivate let generation: UUID
+    }
+
+    @discardableResult
+    mutating func beginRefresh() -> Refresh {
+        generation = UUID()
+        access = .refreshing(access.reading)
+        return Refresh(generation: generation)
+    }
+
+    func requireCurrent(_ refresh: Refresh) throws {
+        guard needsRefresh, generation == refresh.generation else { throw DriveAccessError.settingsChanged }
+    }
+
+    mutating func reject(_ error: DriveAccessError, sealed: Bool, settings: String, device: String?) {
+        settingsRecord = settings
+        deviceRecord = device
+        if error == .encryptionRemoved, let encryption {
+            access = .refusingDowngrade(encryption)
+        } else {
+            let previous = sealed && mode != .encrypted ? Reading.encrypted(nil) : access.reading
+            access = .rejected(previous, error)
+        }
+    }
+
+    func writable() throws -> WritableDrive {
+        switch access {
+        case .unopened, .refreshing: throw DriveAccessError.notOpened
+        case .locked, .rejected: throw DriveAccessError.locked
+        case .plain: return WritableDrive(.plain, generation: generation)
+        case .encrypted(let keys), .refusingDowngrade(let keys):
+            return WritableDrive(.encrypted(keys.keyring), generation: generation)
+        }
+    }
+
+    func validate(_ prepared: WritableDrive) throws {
+        guard try writable() == prepared else { throw DriveAccessError.settingsChanged }
+    }
 
     /// Everything that decides how a stored record reads here. A snapshot read under one of
     /// these is stale under another (`Drive.update`).
@@ -439,52 +592,51 @@ extension Drive {
     /// the keys, can't. Otherwise this throws `encryptionRemoved`, and nothing changes.
     @discardableResult
     public func open() async throws -> DriveMode {
-        // Reading only: the settings markers aren't needed (`settingsRecord(markers:)`).
+        let refresh = keys.update { $0.beginRefresh() }
         guard let records = try await keyRecords(markers: false) else { throw DriveAccessError.noDrive }
-        return try open(records)
+        return try open(records, for: refresh)
     }
 
-    private func open(_ records: KeyRecords) throws -> DriveMode {
-        do {
-            if SealedRecord.isSealed(records.settings.value) {
-                try unlock(records)
-                return .encrypted
-            }
-            guard let settings = settings(stored: records.settings.value, keyring: nil) else {
-                throw DriveAccessError.damaged("settings")
-            }
-            if let trust = identity?.trust[space], !trust.knownKeys.isEmpty {
-                let published = Set(settings.retiredKeyring?.keys.map(\.fingerprint) ?? [])
-                guard trust.knownKeys.allSatisfy(published.contains) else { throw DriveAccessError.encryptionRemoved }
-            }
-            becomePlain(settings, settingsRecord: records.settings.cid)
-            return .plain
-        } catch let error as DriveAccessError {
-            keys.update {
-                $0.problem = error
-                $0.settingsRecord = records.settings.cid
-                let device = $0.identity.flatMap { records.devices[$0.id] }
-                $0.deviceRecord = device?.cid
-                $0.needsRefresh = false
-                // A drive that became encrypted is encrypted even if this device can't unlock it:
-                // it must stop writing plain records.
-                if $0.mode != .encrypted, SealedRecord.isSealed(records.settings.value) {
-                    $0.mode = .encrypted
-                    $0.keyring = nil
-                    $0.retired = nil
-                    $0.converting = false
-                    $0.rotating = false
-                    $0.former = []
+    // Check ownership and install the result in the same critical section. A late
+    // read must neither grant access nor reject a newer, successful read.
+    private func open(_ records: KeyRecords, for refresh: DriveKeys.Refresh) throws -> DriveMode {
+        try Task.checkCancellation()
+        let (mode, changed) = try keys.update { state -> (DriveMode, DeviceIdentity?) in
+            try state.requireCurrent(refresh)
+            let previous = state.identity
+            let sealed = SealedRecord.isSealed(records.settings.value)
+            do {
+                if sealed {
+                    guard let me = previous else { throw DriveAccessError.notApproved(pending: false) }
+                    let (ring, settings, device) = try unlock(records, as: me)
+                    state.unlocked(
+                        ring, settings: settings, as: trusted(me, ring, settings),
+                        device: device, cid: records.settings.cid)
+                } else {
+                    guard let settings = settings(stored: records.settings.value, keyring: nil) else {
+                        throw DriveAccessError.damaged("settings")
+                    }
+                    if let trust = previous?.trust[space], !trust.knownKeys.isEmpty {
+                        let published = Set(settings.retiredKeyring?.keys.map(\.fingerprint) ?? [])
+                        guard trust.knownKeys.allSatisfy(published.contains) else {
+                            throw DriveAccessError.encryptionRemoved
+                        }
+                    }
+                    state.openedPlain(settings, as: plainIdentity(previous), cid: records.settings.cid)
                 }
+                return (sealed ? .encrypted : .plain, state.identity != previous ? state.identity : nil)
+            } catch let error as DriveAccessError {
+                let device = previous.flatMap { records.devices[$0.id] }
+                state.reject(error, sealed: sealed, settings: records.settings.cid, device: device?.cid)
+                throw error
             }
-            throw error
         }
+        if let changed { saveIdentity?(changed) }
+        return mode
     }
 
-    /// Unwraps the keyring from this device's record and, if it trusts who wrapped it and the
-    /// keyring opens the drive's settings, uses it from now on.
-    private func unlock(_ records: KeyRecords) throws {
-        guard let me = identity else { throw DriveAccessError.notApproved(pending: false) }
+    /// Validate the settings and roster without mutating the drive.
+    private func unlock(_ records: KeyRecords, as me: DeviceIdentity) throws -> (Keyring, DriveSettings, String) {
         guard let entry = records.devices[me.id], entry.record.publicKey == me.publicKeyBytes else {
             throw DriveAccessError.notApproved(pending: false)
         }
@@ -507,7 +659,7 @@ extension Drive {
         if let seen = me.trust[space]?.settingsGeneration, settings.generation < seen {
             throw DriveAccessError.settingsRolledBack
         }
-        accept(keyring, as: me, settings: settings, deviceRecord: entry.cid, settingsRecord: records.settings.cid)
+        return (keyring, settings, entry.cid)
     }
 
     /// After an update: if the settings record or this device's record changed since the drive
@@ -522,13 +674,15 @@ extension Drive {
         let settings = snapshot.repo.cid(Lexicon.settings, Lexicon.settingsKey)
         let device = before.identity.flatMap { snapshot.repo.cid(Lexicon.device, $0.id) }
         guard before.needsRefresh || settings != before.settingsRecord || device != before.deviceRecord else { return }
-        keys.update { $0.needsRefresh = true }
+        let refresh = keys.update { $0.beginRefresh() }
         // A wiped repo still has a revision. Return its empty snapshot so sync can
         // recognize the missing drive, keeping writes blocked until settings return.
         guard settings != nil else { return }
         guard let records = try await keyRecords(markers: false) else { throw DriveAccessError.noDrive }
         do {
-            _ = try open(records)
+            _ = try open(records, for: refresh)
+        } catch DriveAccessError.settingsChanged {
+            throw DriveAccessError.settingsChanged
         } catch is DriveAccessError {
             // open recorded the access problem and the CIDs it actually inspected.
         }
@@ -547,20 +701,12 @@ extension Drive {
         try await open()
     }
 
-    /// Why this device couldn't follow a change to the drive's mode or keys, if it couldn't: it
-    /// goes on as before, and this is worth telling the user.
-    public var accessProblem: DriveAccessError? {
-        let state = keys.value
-        return state.needsRefresh ? .notOpened : state.problem
-    }
+    /// A refresh in progress or the last rejected settings change.
+    public var accessProblem: DriveAccessError? { keys.value.problem }
 
-    /// Uses `keyring` from now on, as if unlocked with it. For tests, whose devices share one.
+    /// Test devices can share an already unlocked keyring.
     func use(_ keyring: Keyring) {
-        keys.update {
-            $0.mode = .encrypted
-            $0.keyring = keyring
-            $0.problem = nil
-        }
+        keys.update { $0 = DriveKeys(keyring: keyring, identity: $0.identity) }
     }
 
     /// Uses `keyring` from now on, as unwrapped from this device's record at `deviceRecord`, on
@@ -570,36 +716,37 @@ extension Drive {
         _ keyring: Keyring, as identity: DeviceIdentity, settings: DriveSettings, deviceRecord: String?,
         settingsRecord: String?
     ) {
+        let updated = trusted(identity, keyring, settings)
+        keys.update {
+            $0.unlocked(keyring, settings: settings, as: updated, device: deviceRecord, cid: settingsRecord)
+        }
+        if updated != identity { saveIdentity?(updated) }
+    }
+
+    private func trusted(_ identity: DeviceIdentity, _ keyring: Keyring, _ settings: DriveSettings) -> DeviceIdentity {
         var updated = identity
         var trust = (identity.trust[space] ?? DeviceTrust()).accepting(keyring)
         trust.settingsGeneration = max(trust.settingsGeneration ?? 0, settings.generation)
         updated.trust[space] = trust
-        keys.update {
-            $0 = DriveKeys(
-                mode: .encrypted, keyring: keyring,
-                retired: settings.converting || settings.rotating ? settings.retiredKeyring : nil,
-                converting: settings.converting, rotating: settings.rotating,
-                former: Set(settings.formerKeys.map(\.id)), identity: updated, deviceRecord: deviceRecord,
-                settingsRecord: settingsRecord)
-        }
-        if updated != identity { saveIdentity?(updated) }
+        return updated
     }
 
     /// Treats the drive as plain from now on: no keyring, and nothing this device trusted about
     /// its keys (if it's encrypted again, that starts over).
     func becomePlain(_ settings: DriveSettings, settingsRecord: String?) {
-        var identity = self.identity
-        let hadTrust = identity?.trust[space] != nil
-        identity?.trust[space] = nil
-        // It saw the drive's own devices turn encryption off (or did it): nothing to ask.
-        if hadTrust, let known = identity, !known.confirmedPlain.contains(space) {
-            identity?.confirmedPlain.append(space)
+        let changed = keys.update { state -> DeviceIdentity? in
+            let previous = state.identity
+            let updated = plainIdentity(previous)
+            state.openedPlain(settings, as: updated, cid: settingsRecord)
+            return updated != previous ? updated : nil
         }
-        keys.update {
-            $0 = DriveKeys(
-                mode: .plain, retired: settings.retiredKeyring, identity: identity, settingsRecord: settingsRecord)
-        }
-        if hadTrust, let identity { saveIdentity?(identity) }
+        if let changed { saveIdentity?(changed) }
+    }
+
+    private func plainIdentity(_ previous: DeviceIdentity?) -> DeviceIdentity? {
+        guard var identity = previous, identity.trust.removeValue(forKey: space) != nil else { return previous }
+        if !identity.confirmedPlain.contains(space) { identity.confirmedPlain.append(space) }
+        return identity
     }
 
     // MARK: First contact with a plain drive
