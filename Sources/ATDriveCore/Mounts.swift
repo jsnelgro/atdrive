@@ -870,18 +870,45 @@ public final class JoinedDrive: Sendable {
 
     /// Settles races in every space this account writes (see `Drive.settleRaces`).
     public func settleRaces(in snapshot: JoinedSnapshot, now: Date = Date()) async throws -> [Drive.SettledRace] {
-        var settled = try await home.settleRaces(in: snapshot.home, now: now)
+        try await settleRaces(in: snapshot, since: Settlement(), now: now).races
+    }
+
+    /// Only revisions actually examined. A read after a repair can already
+    /// contain an unrelated writer's next change.
+    public struct Settlement: Sendable {
+        fileprivate var revisions: [String: String] = [:]
+        public init() {}
+    }
+
+    /// Both Finder and folder sync use this after a fetch. Rebuild the cursor
+    /// from writable, available spaces so a returning mount gets checked again.
+    public func settleRaces(in snapshot: JoinedSnapshot, since previous: Settlement, now: Date = Date())
+        async throws -> (checked: Settlement, races: [Drive.SettledRace])
+    {
+        var checked = Settlement()
+        var settled: [Drive.SettledRace] = []
+        guard let revision = snapshot.revision else { return (checked, settled) }
+        if previous.revisions[home.space] != revision {
+            settled = try await home.settleRaces(in: snapshot.home, now: now)
+        }
+        checked.revisions[home.space] = revision
         for (id, state) in snapshot.mounts.sorted(by: { $0.key < $1.key }) where !state.readOnly && state.problem == nil
         {
-            guard let mounted = state.snapshot, let drive = opened.value[id]?.drive else { continue }
-            settled += try await drive.settleRaces(in: mounted, now: now).map { race in
-                var race = race
-                race.node = NodeID.join(id, race.node)
-                race.written = global(race.written, in: id)
-                return race
+            guard let mounted = state.snapshot, let revision = mounted.revision,
+                let opened = opened.value[id], !opened.readOnly, opened.info.space == state.space,
+                checked.revisions[state.space] == nil
+            else { continue }
+            if previous.revisions[state.space] != revision {
+                settled += try await opened.drive.settleRaces(in: mounted, now: now).map { race in
+                    var race = race
+                    race.node = NodeID.join(id, race.node)
+                    race.written = global(race.written, in: id)
+                    return race
+                }
             }
+            checked.revisions[state.space] = revision
         }
-        return settled
+        return (checked, settled)
     }
 
     /// Prunes the history of every space this account writes (see `Drive.prune`).

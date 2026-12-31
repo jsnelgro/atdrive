@@ -15,6 +15,7 @@ actor DriveIndex {
     private var cachedDrive: JoinedDrive?
     /// The drive as last fetched, every record included: the home drive and each mounted space.
     private var snapshot: JoinedSnapshot?
+    private var settlement = JoinedDrive.Settlement()
     private var current: (revision: String, tree: DriveTree)?
     private var history: [(revision: String, tree: DriveTree)] = []
     private let historyLimit = 16
@@ -82,13 +83,11 @@ actor DriveIndex {
             // delete everything here, which may be the only copy left.
             throw NSFileProviderError(.serverUnreachable)
         }
-        // Changes that lost a race between devices, settled as `atdrive sync` does. Only when
-        // something changed: a race needs a new version. A failure is tried again next change.
-        if updated.revision != nil, updated.revision != snapshot?.revision,
-            let settled = try? await drive.settleRaces(in: updated), !settled.isEmpty
-        {
-            updated = try await drive.update(updated)
-        }
+        // A mount can change independently of the home revision. Surface errors
+        // to Finder and keep the previous cursor for the next refresh.
+        let result = try await drive.settleRaces(in: updated, since: settlement)
+        if !result.races.isEmpty { updated = try await drive.update(updated) }
+        settlement = result.checked
         logMismatch(updated)
         hold(updated.tree, before: current?.tree)
         snapshot = updated
