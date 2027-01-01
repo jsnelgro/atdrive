@@ -101,11 +101,15 @@ struct Unshare: AsyncParsableCommand {
         guard let mount = try snapshot.tree.locate(path), mount.isMount else {
             throw SharingError.notShared(path.description)
         }
-        guard let share = try await joined.ownShares(in: snapshot, matching: [mount.id]).first else {
-            throw SharingError.notYours(path.description)
+        func accessDetails() async throws -> OwnShare {
+            guard let share = try await joined.ownShares(in: snapshot, matching: [mount.id]).first else {
+                throw SharingError.notYours(path.description)
+            }
+            return share
         }
 
         if !people.isEmpty {
+            let share = try await accessDetails()
             var dids: [String] = []
             for person in people { dids.append(try await Handles.did(person)) }
             try await joined.removeMembers(dids, from: mount)
@@ -118,9 +122,13 @@ struct Unshare: AsyncParsableCommand {
             return
         }
 
-        let who = await Self.whoHasIt(share)
-        print("Stop sharing \(path)? \(who.isEmpty ? "Nobody has it yet." : "\(who) will lose it.")")
-        guard try yes || Output.confirm("Stop sharing it?") else { return }
+        // An explicit revocation needs no audience preview. The drive still checks ownership.
+        if !yes {
+            let share = try await accessDetails()
+            let who = await Self.whoHasIt(share)
+            print("Stop sharing \(path)? \(who.isEmpty ? "Nobody has it yet." : "\(who) will lose it.")")
+            guard try Output.confirm("Stop sharing it?") else { return }
+        }
         try await joined.unshare(mount)
         print("✓ \(path) isn't shared any more.")
     }

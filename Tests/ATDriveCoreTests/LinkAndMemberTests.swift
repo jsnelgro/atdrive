@@ -343,7 +343,7 @@ import Testing
         let info = try #require(mount.record.mount)
         _ = try await owner.turnLinkOn(mount)
         pds.failingAfter["com.atproto.memberspace.listMembers"] = 0
-        try await owner.stopSharing(info)
+        try await owner.unshare(mount)
         let policy = try await pds.client().getSpacePolicy(info.space)
         #expect(policy == .personal)
     }
