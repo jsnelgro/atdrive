@@ -202,8 +202,8 @@ extension MountTests {
 }
 
 @Test func transferRemappingIsAtomicAndPreservesTheScan() throws {
-    let folder = SyncEntry(parent: nil, name: "docs", isFolder: true, sha256: nil)
-    let note = SyncEntry(parent: "folder", name: "note", isFolder: false, sha256: "sha")
+    let folder = SyncEntry(parent: nil, name: "docs", contents: .folder)
+    let note = SyncEntry(parent: "folder", name: "note", contents: .file(sha256: "sha"))
     let stat = FileStat(device: 1, inode: 2, size: 3, modified: 4, changed: 5)
     let scan = LocalView(
         items: [

@@ -51,8 +51,8 @@ struct SyncDecisionTests {
     }
 
     @Test func renameAndEditAreOneRemoteUpdateWithinASpace() {
-        let original = SyncEntry(parent: nil, name: "old", isFolder: false, sha256: "before")
-        let desired = SyncEntry(parent: nil, name: "new", isFolder: false, sha256: "after")
+        let original = SyncEntry(parent: nil, name: "old", contents: .file(sha256: "before"))
+        let desired = SyncEntry(parent: nil, name: "new", contents: .file(sha256: "after"))
         let record = NodeRecord(name: "old", parent: nil, kind: .file, sha256: "before")
         let node = Node(id: "id", cid: "cid", record: record)
         let update = SyncRemoteAction.plan(desired, existing: node, original: original, destination: nil)
@@ -105,5 +105,41 @@ extension FolderSyncTests {
         let view = try LocalView(scan: scan, base: SyncBase([:]), root: folder.path, now: now, settle: 10)
         #expect(view.status == .settling)
         #expect(view.items.isEmpty)
+    }
+
+    @Test func matchingStatWithoutADigestStillReadsTheFile() throws {
+        try write("note", "still here")
+        let scan = try FolderScan(root: folder.path)
+        let stat = try #require(scan.items["note"]?.stat)
+        let saved = SyncState.Item(parent: nil, name: "note", contents: .file(sha256: nil), stat: stat)
+        let base = SyncBase(["id": saved])
+        let view = try LocalView(scan: scan, base: base, root: folder.path, settle: 0)
+        let digest = try LocalFS.sha256(folder.appendingPathComponent("note").path)
+        #expect(view.status == .complete)
+        #expect(view.items["id"]?.entry.sha256 == digest)
+        let plan = SyncPlan(base: base.entries, local: view, remote: base.entries)
+        #expect(plan.merged["id"]?.sha256 == digest)
+    }
+
+    @Test func hardLinkCannotClaimAnUnreadableDescendantsID() throws {
+        try write("private/note", "still here")
+        let note = folder.appendingPathComponent("private/note")
+        try FileManager.default.linkItem(at: note, to: folder.appendingPathComponent("alias"))
+        // Simulate a listing failure even when the test runner can bypass file permissions.
+        var scan = try FolderScan(root: folder.path)
+        let directory = try #require(scan.items["private"])
+        let file = try #require(scan.items["private/note"])
+        scan.unreadable = ["private"]
+        scan.items.removeValue(forKey: "private/note")
+        let digest = try LocalFS.sha256(note.path)
+        let base = SyncBase([
+            "parent": .init(parent: nil, name: "private", contents: .folder(), stat: directory.stat),
+            "child": .init(parent: "parent", name: "note", contents: .file(sha256: digest), stat: file.stat),
+        ])
+        let view = try LocalView(scan: scan, base: base, root: folder.path, settle: 0)
+        #expect(view.status == .incomplete)
+        #expect(view.items["child"]?.path == "private/note")
+        #expect(view.items["child"]?.source == .saved)
+        #expect(view.items[temporaryID("alias")]?.source == .scanned)
     }
 }

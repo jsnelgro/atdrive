@@ -9,11 +9,21 @@ struct SyncEntry: Equatable {
         let name: String
     }
 
+    enum Contents: Equatable {
+        case folder
+        case file(sha256: String?)
+    }
+
     let parent: String?
     let name: String
-    let isFolder: Bool
-    /// Files only.
-    let sha256: String?
+    let contents: Contents
+
+    var isFolder: Bool { contents == .folder }
+
+    var sha256: String? {
+        guard case .file(let digest) = contents else { return nil }
+        return digest
+    }
 
     var location: Location { Location(parent: parent, name: name) }
 
@@ -22,11 +32,11 @@ struct SyncEntry: Equatable {
     }
 
     func at(_ location: Location) -> SyncEntry {
-        SyncEntry(parent: location.parent, name: location.name, isFolder: isFolder, sha256: sha256)
+        SyncEntry(parent: location.parent, name: location.name, contents: contents)
     }
 
     func with(sha256: String?) -> SyncEntry {
-        SyncEntry(parent: parent, name: name, isFolder: isFolder, sha256: sha256)
+        isFolder ? self : SyncEntry(parent: parent, name: name, contents: .file(sha256: sha256))
     }
 }
 
@@ -68,7 +78,7 @@ struct SyncBase {
         }
         items = saved.filter { kept[$0.key] != nil }
         entries = items.mapValues {
-            SyncEntry(parent: $0.parent, name: $0.name, isFolder: $0.folder, sha256: $0.folder ? nil : $0.sha256)
+            SyncEntry(parent: $0.parent, name: $0.name, contents: $0.folder ? .folder : .file(sha256: $0.sha256))
         }
         self.paths = kept
     }
@@ -115,13 +125,15 @@ extension LocalView {
     }
 
     /// Match path first, then a rename with the same inode. Each saved ID can be claimed once.
-    private static func matches(_ scan: FolderScan, base: SyncBase) -> [String: String] {
+    private static func matches(
+        _ scan: FolderScan, base: SyncBase, preserving hidden: Set<String>
+    ) -> [String: String] {
         let byPath = Dictionary(base.paths.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         let samePath = byPath.filter { path, id in
             guard let item = scan.items[path] else { return false }
             return base.items[id]?.folder == item.isFolder
         }
-        let missing = Set(base.items.keys).subtracting(samePath.values)
+        let missing = Set(base.items.keys).subtracting(samePath.values).subtracting(hidden)
         let candidates = missing.sorted().compactMap { id in base.items[id].map { (Inode($0.stat), id) } }
         var available = Dictionary(candidates, uniquingKeysWith: { first, _ in first })
         var matched = samePath
@@ -137,14 +149,15 @@ extension LocalView {
     }
 
     private enum Contents: Equatable {
-        case ready(String?)
+        case ready(String)
         case settling
         case unreadable
 
         static func read(
             _ path: String, stat: FileStat, saved: SyncState.Item?, now: Int64, settle: Int64
         ) -> Self {
-            if let saved, saved.stat == stat { return .ready(saved.sha256) }
+            // An old file record can lack a digest. A matching stat alone cannot prove its contents.
+            if let saved, saved.stat == stat, let digest = saved.sha256 { return .ready(digest) }
             let age = now - stat.changed
             guard age >= settle || age < -settle else { return .settling }
             let result = Result { try LocalFS.sha256(path) }
@@ -164,25 +177,23 @@ extension LocalView {
         var available = Dictionary(candidates, uniquingKeysWith: { _, last in last })
         var copied: [String: String] = [:]
         for path in contents.keys.sorted() where matched[path] == nil {
-            guard case .ready(let digest?) = contents[path] else { continue }
+            guard case .ready(let digest) = contents[path] else { continue }
             copied[path] = available.removeValue(forKey: digest)
         }
         return copied
     }
 
     init(scan: FolderScan, base: SyncBase, root: String, now: Date = Date(), settle: TimeInterval) throws {
-        let matched = Self.matches(scan, base: base)
-        let missing = Set(base.items.keys).subtracting(matched.values)
-        let hidden = missing.compactMap { id -> (String, String)? in
-            guard let path = base.paths[id],
-                scan.unreadable.contains(where: { path != $0 && path.isWithin($0) })
-            else { return nil }
-            return (id, path)
+        // A hard link outside an unreadable folder must not claim a hidden file as a move.
+        let hidden = base.paths.filter { _, path in
+            scan.unreadable.contains { path != $0 && path.isWithin($0) }
         }
-        let hiddenIDs = Set(hidden.map { $0.0 })
+        let hiddenIDs = Set(hidden.keys)
+        let matched = Self.matches(scan, base: base, preserving: hiddenIDs)
+        let missing = Set(base.items.keys).subtracting(matched.values).subtracting(hiddenIDs)
         let nowNanos = Int64(now.timeIntervalSince1970 * 1_000_000_000)
         let settleNanos = Int64(settle * 1_000_000_000)
-        let files = scan.items.lazy.compactMap { path, item -> (String, Contents)? in
+        let files = scan.items.compactMap { path, item -> (String, Contents)? in
             guard !item.isFolder else { return nil }
             let saved = matched[path].flatMap { base.items[$0] }
             let result = Contents.read(
@@ -190,8 +201,7 @@ extension LocalView {
             return (path, result)
         }
         let contents = Dictionary(uniqueKeysWithValues: files)
-        let copied = Self.copiedFiles(
-            contents, unmatched: missing.subtracting(hiddenIDs), matched: matched, base: base)
+        let copied = Self.copiedFiles(contents, unmatched: missing, matched: matched, base: base)
         func id(at path: String) -> String { matched[path] ?? copied[path] ?? temporaryID(path) }
 
         let preserved = hidden.compactMap { id, path -> (String, Item)? in
@@ -201,17 +211,18 @@ extension LocalView {
         let observed = scan.items.lazy.compactMap { path, item -> (String, Item)? in
             let key = id(at: path)
             let source: Item.Source
-            let digest: String?
+            let value: SyncEntry.Contents
             switch contents[path] {
-            case nil: (source, digest) = (.scanned, nil)  // folder
-            case .ready(let hash): (source, digest) = (.scanned, hash)
-            case .settling, .unreadable: (source, digest) = (.saved, base.items[key]?.sha256)
+            case nil: (source, value) = (.scanned, .folder)
+            case .ready(let hash): (source, value) = (.scanned, .file(sha256: hash))
+            case .settling, .unreadable:
+                guard let saved = base.items[key] else { return nil }
+                (source, value) = (.saved, .file(sha256: saved.sha256))
             }
-            guard item.isFolder || digest != nil else { return nil }
             let parent = path.parentPath
             let entry = SyncEntry(
                 parent: parent.isEmpty ? nil : id(at: parent),
-                name: String(path.split(separator: "/").last!), isFolder: item.isFolder, sha256: digest)
+                name: String(path.split(separator: "/").last!), contents: value)
             return (key, Item(entry: entry, path: path, stat: item.stat, source: source))
         }
         let indexed = try Dictionary(uniqueKeysWithValues: preserved).merging(observed) { _, _ in
@@ -264,8 +275,8 @@ struct RemoteView {
             }
             guard !SyncIgnore.isIgnored(path: path), !ignored.isIgnored(path, isFolder: node.isFolder) else { continue }
             entries[node.id] = SyncEntry(
-                parent: tree.parent(of: node.id), name: node.name, isFolder: node.isFolder,
-                sha256: node.isFolder ? nil : node.record.sha256)
+                parent: tree.parent(of: node.id), name: node.name,
+                contents: node.isFolder ? .folder : .file(sha256: node.record.sha256))
         }
         self.entries = entries
         self.unknown = unknown
@@ -364,7 +375,7 @@ struct SyncPlan {
             let here = local.items[localID]!.entry
             let name = conflicted ? ConflictName.make(for: here.name) { outNames.contains($0) } : here.name
             outNames.insert(name)
-            add(id, SyncEntry(parent: nil, name: name, isFolder: here.isFolder, sha256: here.sha256), from: localID)
+            add(id, here.at(.init(parent: nil, name: name)), from: localID)
             movedOut[id] = local.items[localID]?.path
         }
 
