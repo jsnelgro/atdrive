@@ -206,22 +206,23 @@ extension MountTests {
     let note = SyncEntry(parent: "folder", name: "note", isFolder: false, sha256: "sha")
     let stat = FileStat(device: 1, inode: 2, size: 3, modified: 4, changed: 5)
     let scan = LocalView(
-        entries: ["folder": folder, "note": note], paths: ["folder": "docs", "note": "docs/note"],
-        stats: ["folder": stat, "note": stat], frozen: ["note"], waiting: true, incomplete: true,
-        sourceEdits: [], skipped: [], folders: [])
+        items: [
+            "folder": .init(entry: folder, path: "docs", stat: stat, source: .scanned),
+            "note": .init(entry: note, path: "docs/note", stat: stat, source: .saved),
+        ], status: .settling, sourceEdits: [], skipped: [], folders: [])
     let destination = temporaryID("docs")
     let child = temporaryID("docs/note")
     let result = try scan.remapping(["folder": destination, "note": child], retaining: [])
 
-    #expect(result.entries[child]?.parent == destination)
-    #expect(result.paths[child] == "docs/note")
-    #expect(result.stats[child] == stat)
-    #expect(result.frozen == [child])
-    #expect(result.waiting && result.incomplete)
+    #expect(result.items[child]?.entry.parent == destination)
+    #expect(result.items[child]?.path == "docs/note")
+    #expect(result.items[child]?.stat == stat)
+    #expect(result.items[child]?.source == .saved)
+    #expect(result.status == .settling)
     #expect(throws: ATDriveError.self) {
         try scan.remapping(["folder": destination, "note": destination], retaining: [])
     }
-    #expect(scan.entries["note"] == note)
-    #expect(scan.paths["note"] == "docs/note")
-    #expect(scan.frozen == ["note"])
+    #expect(scan.items["note"]?.entry == note)
+    #expect(scan.items["note"]?.path == "docs/note")
+    #expect(scan.items["note"]?.source == .saved)
 }

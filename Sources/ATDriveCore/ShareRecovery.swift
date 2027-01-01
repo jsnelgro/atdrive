@@ -11,9 +11,7 @@ struct ShareRecovery: Codable, Sendable {
 
     init(name: String, info: MountInfo) {
         self.name = name
-        var info = info
-        info.linkKey = nil
-        privateMount = info
+        privateMount = MountInfo(privateCopyOf: info)
     }
 }
 
@@ -126,8 +124,7 @@ extension Drive {
         let name = JoinedDrive.sharingName(source.name)
         try DrivePath.validate(name: name)
         let info = MountInfo(space: share.space, keyring: share.keyring)
-        var record = NodeRecord(name: name, parent: parent, kind: .mount)
-        record.mount = info
+        let record = NodeRecord(mount: info, in: parent, as: name)
         let access = try keys.value.writable()
         let origin = CopyOrigin(source, operation: share.spaceKey, source: source.id)
         let write = change(

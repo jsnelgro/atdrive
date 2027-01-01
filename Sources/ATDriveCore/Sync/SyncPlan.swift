@@ -77,13 +77,25 @@ struct SyncBase {
 /// The folder now, keyed like the last sync: things still at their old path keep their ID, and
 /// so do things that moved (found by inode, or by contents for files copied and deleted).
 struct LocalView {
-    let entries: [String: SyncEntry]
-    let paths: [String: String]
-    let stats: [String: FileStat]
-    /// Unreadable or still being written. Keep the old contents until a later pass.
-    let frozen: Set<String>
-    let waiting: Bool
-    let incomplete: Bool
+    struct Item {
+        enum Source { case scanned, saved }
+
+        let entry: SyncEntry
+        let path: String
+        let stat: FileStat
+        /// A saved entry stands in for a path we couldn't scan. It can't authorize a write.
+        let source: Source
+
+        func under(_ parent: String?) -> Self {
+            Self(entry: entry.under(parent), path: path, stat: stat, source: source)
+        }
+    }
+
+    /// Only a complete scan can authorize remote deletions. A settling scan also needs a retry.
+    enum Status { case complete, incomplete, settling }
+
+    let items: [String: Item]
+    let status: Status
     /// Concurrent changes not yet seen locally stay in the source space.
     let sourceEdits: Set<String>
     let skipped: [String]
@@ -92,122 +104,130 @@ struct LocalView {
 }
 
 extension LocalView {
-    init(scan: FolderScan, base: SyncBase, root: String, now: Date = Date(), settle: TimeInterval) {
-        var entries: [String: SyncEntry] = [:]
-        var paths: [String: String] = [:]
-        var stats: [String: FileStat] = [:]
-        var frozen: Set<String> = []
-        var waiting = false
-        var incomplete = !scan.unreadable.isEmpty
-        sourceEdits = []
-        skipped = scan.skipped
-        folders = [root] + scan.items.filter(\.value.isFolder).keys.map { "\(root)/\($0)" }
-        let byPath = Dictionary(base.paths.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        var idAt: [String: String] = [:]
-        for (path, item) in scan.items {
-            if let id = byPath[path], base.items[id]?.folder == item.isFolder { idAt[path] = id }
-        }
-        var missing = Set(base.items.keys).subtracting(idAt.values)
+    private struct Inode: Hashable {
+        let device: UInt64
+        let inode: UInt64
 
-        // Renamed or moved: same inode (and, for files, unchanged).
-        struct Inode: Hashable {
-            var device: UInt64
-            var inode: UInt64
+        init(_ stat: FileStat) {
+            device = stat.device
+            inode = stat.inode
         }
-        var byInode: [Inode: String] = [:]
-        for id in missing {
-            let stat = base.items[id]!.stat
-            byInode[Inode(device: stat.device, inode: stat.inode)] = id
+    }
+
+    /// Match path first, then a rename with the same inode. Each saved ID can be claimed once.
+    private static func matches(_ scan: FolderScan, base: SyncBase) -> [String: String] {
+        let byPath = Dictionary(base.paths.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        let samePath = byPath.filter { path, id in
+            guard let item = scan.items[path] else { return false }
+            return base.items[id]?.folder == item.isFolder
         }
-        for (path, item) in scan.items.sorted(by: { $0.key < $1.key }) where idAt[path] == nil {
-            let key = Inode(device: item.stat.device, inode: item.stat.inode)
-            guard let id = byInode[key], let saved = base.items[id], saved.folder == item.isFolder else { continue }
+        let missing = Set(base.items.keys).subtracting(samePath.values)
+        let candidates = missing.sorted().compactMap { id in base.items[id].map { (Inode($0.stat), id) } }
+        var available = Dictionary(candidates, uniquingKeysWith: { first, _ in first })
+        var matched = samePath
+        for (path, item) in scan.items.sorted(by: { $0.key < $1.key }) where samePath[path] == nil {
+            let key = Inode(item.stat)
+            guard let id = available[key], let saved = base.items[id], saved.folder == item.isFolder else { continue }
             if !item.isFolder, saved.stat.size != item.stat.size || saved.stat.modified != item.stat.modified {
                 continue
             }
-            idAt[path] = id
-            missing.remove(id)
-            byInode[key] = nil
+            matched[path] = available.removeValue(forKey: key)
         }
-
-        // Inside a folder that couldn't be read: assume nothing changed rather than that it's gone.
-        for id in missing {
-            let path = base.paths[id]!
-            guard scan.unreadable.contains(where: { path != $0 && path.isWithin($0) }) else { continue }
-            let saved = base.items[id]!
-            idAt[path] = id
-            entries[id] = base.entries[id]
-            paths[id] = path
-            stats[id] = saved.stat
-            frozen.insert(id)
-            missing.remove(id)
-        }
-
-        // Contents: unchanged files keep their hash; others are read, unless still being written.
-        var hashes: [String: String] = [:]
-        let nowNanos = Int64(now.timeIntervalSince1970 * 1_000_000_000)
-        let settleNanos = Int64(settle * 1_000_000_000)
-        for (path, item) in scan.items where !item.isFolder {
-            let saved = idAt[path].flatMap { base.items[$0] }
-            if let saved, saved.stat == item.stat {
-                hashes[path] = saved.sha256
-                continue
-            }
-            let age = nowNanos - item.stat.changed
-            let hash: String?
-            if age >= settleNanos || age < -settleNanos {
-                let read = Result { try LocalFS.sha256("\(root)/\(path)") }.logged("hash scanned file")
-                switch read {
-                case .success(let digest): hash = digest
-                case .failure: hash = nil
-                }
-            } else {
-                hash = nil
-                waiting = true
-            }
-            if hash == nil { incomplete = true }
-            if let hash {
-                hashes[path] = hash
-            } else if let id = idAt[path], let saved {
-                hashes[path] = saved.sha256
-                frozen.insert(id)
-            }
-        }
-
-        // Copied somewhere and deleted (e.g. moved across disks): same contents.
-        var bySHA: [String: String] = [:]
-        for id in missing.sorted() {
-            if let saved = base.items[id], !saved.folder, let sha = saved.sha256 { bySHA[sha] = id }
-        }
-        for (path, item) in scan.items.sorted(by: { $0.key < $1.key }) where !item.isFolder && idAt[path] == nil {
-            guard let sha = hashes[path], let id = bySHA[sha] else { continue }
-            idAt[path] = id
-            bySHA[sha] = nil
-        }
-
-        for (path, item) in scan.items {
-            if !item.isFolder, hashes[path] == nil { continue }  // new and not ready yet
-            let id = idAt[path] ?? temporaryID(path)
-            let parentPath = path.parentPath
-            entries[id] = SyncEntry(
-                parent: parentPath.isEmpty ? nil : idAt[parentPath] ?? temporaryID(parentPath),
-                name: String(path.split(separator: "/").last!), isFolder: item.isFolder,
-                sha256: item.isFolder ? nil : hashes[path])
-            paths[id] = path
-            stats[id] = item.stat
-        }
-        self.entries = entries
-        self.paths = paths
-        self.stats = stats
-        self.frozen = frozen
-        self.waiting = waiting
-        self.incomplete = incomplete
+        return matched
     }
 
-    /// Whether anything differs from the last sync (so the drive should be checked before
-    /// pushing changes).
+    private enum Contents: Equatable {
+        case ready(String?)
+        case settling
+        case unreadable
+
+        static func read(
+            _ path: String, stat: FileStat, saved: SyncState.Item?, now: Int64, settle: Int64
+        ) -> Self {
+            if let saved, saved.stat == stat { return .ready(saved.sha256) }
+            let age = now - stat.changed
+            guard age >= settle || age < -settle else { return .settling }
+            let result = Result { try LocalFS.sha256(path) }
+            switch result.logged("hash scanned file") {
+            case .success(let digest): return .ready(digest)
+            case .failure: return .unreadable
+            }
+        }
+    }
+
+    /// A file copied to another disk and deleted may have a new inode. Only match verified bytes.
+    private static func copiedFiles(
+        _ contents: [String: Contents], unmatched: Set<String>, matched: [String: String], base: SyncBase
+    ) -> [String: String] {
+        guard !unmatched.isEmpty else { return [:] }
+        let candidates = unmatched.sorted().compactMap { id in base.items[id]?.sha256.map { ($0, id) } }
+        var available = Dictionary(candidates, uniquingKeysWith: { _, last in last })
+        var copied: [String: String] = [:]
+        for path in contents.keys.sorted() where matched[path] == nil {
+            guard case .ready(let digest?) = contents[path] else { continue }
+            copied[path] = available.removeValue(forKey: digest)
+        }
+        return copied
+    }
+
+    init(scan: FolderScan, base: SyncBase, root: String, now: Date = Date(), settle: TimeInterval) throws {
+        let matched = Self.matches(scan, base: base)
+        let missing = Set(base.items.keys).subtracting(matched.values)
+        let hidden = missing.compactMap { id -> (String, String)? in
+            guard let path = base.paths[id],
+                scan.unreadable.contains(where: { path != $0 && path.isWithin($0) })
+            else { return nil }
+            return (id, path)
+        }
+        let hiddenIDs = Set(hidden.map { $0.0 })
+        let nowNanos = Int64(now.timeIntervalSince1970 * 1_000_000_000)
+        let settleNanos = Int64(settle * 1_000_000_000)
+        let files = scan.items.lazy.compactMap { path, item -> (String, Contents)? in
+            guard !item.isFolder else { return nil }
+            let saved = matched[path].flatMap { base.items[$0] }
+            let result = Contents.read(
+                "\(root)/\(path)", stat: item.stat, saved: saved, now: nowNanos, settle: settleNanos)
+            return (path, result)
+        }
+        let contents = Dictionary(uniqueKeysWithValues: files)
+        let copied = Self.copiedFiles(
+            contents, unmatched: missing.subtracting(hiddenIDs), matched: matched, base: base)
+        func id(at path: String) -> String { matched[path] ?? copied[path] ?? temporaryID(path) }
+
+        let preserved = hidden.compactMap { id, path -> (String, Item)? in
+            guard let entry = base.entries[id], let saved = base.items[id] else { return nil }
+            return (id, Item(entry: entry, path: path, stat: saved.stat, source: .saved))
+        }
+        let observed = scan.items.lazy.compactMap { path, item -> (String, Item)? in
+            let key = id(at: path)
+            let source: Item.Source
+            let digest: String?
+            switch contents[path] {
+            case nil: (source, digest) = (.scanned, nil)  // folder
+            case .ready(let hash): (source, digest) = (.scanned, hash)
+            case .settling, .unreadable: (source, digest) = (.saved, base.items[key]?.sha256)
+            }
+            guard item.isFolder || digest != nil else { return nil }
+            let parent = path.parentPath
+            let entry = SyncEntry(
+                parent: parent.isEmpty ? nil : id(at: parent),
+                name: String(path.split(separator: "/").last!), isFolder: item.isFolder, sha256: digest)
+            return (key, Item(entry: entry, path: path, stat: item.stat, source: source))
+        }
+        let indexed = try Dictionary(uniqueKeysWithValues: preserved).merging(observed) { _, _ in
+            throw ATDriveError.integrity("duplicate item in folder scan")
+        }
+        let settling = contents.values.contains(.settling)
+        let incomplete = !scan.unreadable.isEmpty || contents.values.contains(.unreadable)
+        self.init(
+            items: indexed,
+            status: settling ? .settling : (incomplete ? .incomplete : .complete),
+            sourceEdits: [], skipped: scan.skipped,
+            folders: [root] + scan.items.compactMap { $0.value.isFolder ? "\(root)/\($0.key)" : nil })
+    }
+
     func differs(from base: SyncBase) -> Bool {
-        entries.count != base.entries.count || entries.contains { base.entries[$0.key] != $0.value }
+        items.count != base.entries.count || items.contains { base.entries[$0.key] != $0.value.entry }
     }
 }
 
@@ -288,14 +308,14 @@ struct ReadOnlyFolders {
 
     /// The read-only mount something put in `folder` would be inside, if any: following new
     /// folders made here (temporary IDs) up through `local`.
-    func mount(containing folder: String?, local: [String: SyncEntry]) -> String? {
+    func mount(containing folder: String?, local: [String: LocalView.Item]) -> String? {
         var current = folder
         var depth = 0
         while let id = current, depth < 4096 {
             if keepsCopies[id] != nil { return id }
             if let mount = mount(of: id) { return mount }
             guard id.hasPrefix("+") else { return nil }
-            current = local[id]?.parent
+            current = local[id]?.entry.parent
             depth += 1
         }
         return nil
@@ -310,24 +330,24 @@ struct ReadOnlyFolders {
 /// (`ReadOnlyFolders`) the drive's version wins outright.
 struct SyncPlan {
     /// By node ID, or a temporary ID for things the drive doesn't have yet.
-    var merged: [String: SyncEntry] = [:]
+    private(set) var merged: [String: SyncEntry] = [:]
     /// Which file or folder in the folder (by local ID) becomes each merged item. Missing for
     /// things to download or create here.
-    var localSource: [String: String] = [:]
+    private(set) var localSource: [String: String] = [:]
     /// Conflicted copies (merged ID) → the item they were split from. The local file keeps
     /// its place until the drive's version is downloaded, then becomes the copy.
-    var splitFrom: [String: String] = [:]
+    private(set) var splitFrom: [String: String] = [:]
     /// Renamed because of a name clash (merged ID → name before).
-    var renamed: [String: String] = [:]
+    private(set) var renamed: [String: String] = [:]
     /// Left exactly as they are, here, on the drive and in the saved state: things last synced
     /// that the drive now has but this device can't read (`RemoteView.unknown`). Merged as they
     /// are here (or were), so what's inside them keeps its place.
-    var held: Set<String> = []
+    private(set) var held: Set<String> = []
     /// Changed here inside a read-only folder (or moved into one), and put back as the drive has
     /// it.
-    var undone: Set<String> = []
+    private(set) var undone: Set<String> = []
     /// Taken out of a read-only folder to the top of the drive (merged ID → its path here).
-    var movedOut: [String: String] = [:]
+    private(set) var movedOut: [String: String] = [:]
 
     init(
         base: [String: SyncEntry], local: LocalView, remote: [String: SyncEntry], unknown: Set<String> = [],
@@ -336,29 +356,26 @@ struct SyncPlan {
         var candidates: [String: (entry: SyncEntry, local: Bool)] = [:]
         var remap: [String: String] = [:]
         // A fresh ID for something that has to be created again on the drive.
-        func renewed(_ id: String) -> String { temporaryID(local.paths[id]!) }
+        func renewed(_ id: String) -> String { temporaryID(local.items[id]!.path) }
         // Taken out of a read-only folder to the top of the drive: what's here (`localID`), as
         // `id`, under a conflicted copy's name if `conflicted`.
         var outNames: Set<String> = []
         func keepAtTop(_ id: String, from localID: String, conflicted: Bool) {
-            let here = local.entries[localID]!
-            var name = here.name
-            if conflicted {
-                name = ConflictName.make(for: name) { outNames.contains($0) }
-            }
+            let here = local.items[localID]!.entry
+            let name = conflicted ? ConflictName.make(for: here.name) { outNames.contains($0) } : here.name
             outNames.insert(name)
             add(id, SyncEntry(parent: nil, name: name, isFolder: here.isFolder, sha256: here.sha256), from: localID)
-            movedOut[id] = local.paths[localID]
+            movedOut[id] = local.items[localID]?.path
         }
 
-        for id in Set(base.keys).union(local.entries.keys).union(remote.keys).sorted() {
+        for id in Set(base.keys).union(local.items.keys).union(remote.keys).sorted() {
             if unknown.contains(id) {
                 // Can't tell what happened to it on the drive: not a deletion, and nothing
                 // here may replace it there. Its saved state stays as it was, so whatever
                 // changed here is still noticed once it can be read.
                 if let before = base[id] {
                     held.insert(id)
-                    if let here = local.entries[id] {
+                    if let here = local.items[id]?.entry {
                         add(id, here, from: id)
                     } else {
                         add(id, before)
@@ -369,7 +386,7 @@ struct SyncPlan {
             if let mount = readOnly.mount(of: id) {
                 // Read-only: the drive's version stands, wherever and whatever it is here.
                 let keep = readOnly.keepsCopies[mount] == true
-                let here = local.entries[id]
+                let here = local.items[id]?.entry
                 let editedHere = here.map { !$0.isFolder && $0.sha256 != base[id]?.sha256 } ?? false
                 if let there = remote[id] {
                     if keep, editedHere, let here, here.sha256 != there.sha256 {
@@ -391,8 +408,8 @@ struct SyncPlan {
                 }
                 continue
             }
-            if base[id] == nil, remote[id] == nil, let here = local.entries[id],
-                let mount = readOnly.mount(containing: here.parent, local: local.entries)
+            if base[id] == nil, remote[id] == nil, let here = local.items[id]?.entry,
+                let mount = readOnly.mount(containing: here.parent, local: local.items)
             {
                 // New here, in a read-only folder: a share keeps it at the top of the drive
                 // (just the outermost new thing; what's inside comes along); otherwise it goes.
@@ -404,7 +421,7 @@ struct SyncPlan {
                 }
                 continue
             }
-            switch (base[id], local.entries[id], remote[id]) {
+            switch (base[id], local.items[id]?.entry, remote[id]) {
             case (nil, let here?, _):
                 add(id, here, from: id)
             case (nil, nil, let there?):
@@ -431,7 +448,7 @@ struct SyncPlan {
                 let proposed = local.sourceEdits.contains(id) ? there.location : ConflictRules.location(
                     base: before.location, local: here.location, remote: there.location)
                 let disallowedMove = proposed != there.location
-                    && readOnly.mount(containing: proposed.parent, local: local.entries) != nil
+                    && readOnly.mount(containing: proposed.parent, local: local.items) != nil
                 let allowed = disallowedMove ? there.location : proposed
                 let fixedName = readOnly.named.contains(id) && allowed.name != there.name
                 let location = fixedName ? SyncEntry.Location(parent: allowed.parent, name: there.name) : allowed
@@ -517,7 +534,7 @@ struct SyncPlan {
 
         func isOnDrive(_ id: String) -> Bool { remote[id]?.location == merged[id]?.location }
         func isHere(_ id: String) -> Bool {
-            guard splitFrom[id] == nil, let localID = localSource[id], let here = local.entries[localID],
+            guard splitFrom[id] == nil, let localID = localSource[id], let here = local.items[localID]?.entry,
                 let entry = merged[id]
             else { return false }
             return here.name == entry.name && here.parent == entry.parent.flatMap { localSource[$0] }

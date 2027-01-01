@@ -80,3 +80,30 @@ struct SyncDecisionTests {
         #expect(!summary.contains("report"))
     }
 }
+
+extension FolderSyncTests {
+    @Test func missingBytesKeepTheLastAgreedDigestWithoutAuthorizingAWrite() throws {
+        try write("note", "new bytes")
+        let scan = try FolderScan(root: folder.path)
+        let previous = FileStat(device: 1, inode: 2, size: 3, modified: 4, changed: 5)
+        let item = SyncState.Item(parent: nil, name: "note", contents: .file(sha256: "old"), stat: previous)
+        let base = SyncBase(["id": item])
+        // Reproduce a read failure after enumeration without relying on permissions.
+        try remove("note")
+        let view = try LocalView(scan: scan, base: base, root: folder.path, settle: 0)
+        #expect(view.status == .incomplete)
+        #expect(view.items["id"]?.entry.sha256 == "old")
+        #expect(view.items["id"]?.source == .saved)
+        #expect(base.items["id"] == item)
+    }
+
+    @Test func unavailableNewFileWaitsWithoutInventingAnEntry() throws {
+        try write("note", "new bytes")
+        let scan = try FolderScan(root: folder.path)
+        let stat = try #require(scan.items["note"]?.stat)
+        let now = Date(timeIntervalSince1970: Double(stat.changed) / 1_000_000_000)
+        let view = try LocalView(scan: scan, base: SyncBase([:]), root: folder.path, now: now, settle: 10)
+        #expect(view.status == .settling)
+        #expect(view.items.isEmpty)
+    }
+}

@@ -52,18 +52,20 @@ struct SyncIdentities {
         }
     }
 
-    private var nodes: [PlanID: Node] = [:]
+    /// The scan stays immutable. Record only the assignments made by this pass.
+    private let originals: [String: Node]
+    private var assignments: [PlanID: Node] = [:]
     private var moved: [RemoteID: PlanID] = [:]
 
     init(_ tree: DriveTree) {
-        nodes.reserveCapacity(tree.nodes.count)
-        for (key, node) in tree.nodes {
-            guard let id = RemoteID(key) else { continue }
-            nodes[.existing(id)] = node
-        }
+        originals = tree.nodes
     }
 
-    subscript(_ key: PlanID) -> Node? { nodes[key] }
+    subscript(_ key: PlanID) -> Node? {
+        if let node = assignments[key] { return node }
+        guard case .existing(let id) = key else { return nil }
+        return originals[id.value]
+    }
 
     func current(_ key: PlanID) -> RemoteID? {
         // A held item may exist only in the previous checkpoint.
@@ -98,7 +100,7 @@ struct SyncIdentities {
         if let other = moved[id], other != key {
             throw ATDriveError.integrity("two sync entries point to the same node")
         }
-        if let existing = nodes[.existing(id)], .existing(id) != key, existing.id == id.value {
+        if let existing = self[.existing(id)], .existing(id) != key, existing.id == id.value {
             throw ATDriveError.integrity("replacement ID already exists")
         }
         return Assignment(key: key, node: node, id: id)
@@ -106,7 +108,7 @@ struct SyncIdentities {
 
     private mutating func assign(_ change: Assignment) {
         if let old = self[change.key], let previous = RemoteID(old.id) { moved[previous] = nil }
-        nodes[change.key] = change.node
+        assignments[change.key] = change.node
         if change.key != .existing(change.id) { moved[change.id] = change.key }
     }
 
@@ -117,14 +119,14 @@ struct SyncIdentities {
     /// Validate the entire subtree before changing either lookup. A bad child
     /// must not leave half a move in the next checkpoint.
     mutating func replace(_ copies: [String: Node]) throws {
-        var targets: Set<RemoteID> = []
         let changes = try copies.map { source, copy in
             guard let id = RemoteID(source) else { throw ATDriveError.integrity("invalid move source") }
             let key = planID(for: id)
             guard self[key]?.id == source else { throw ATDriveError.integrity("stale move source") }
-            let change = try checked(copy, as: key)
-            guard targets.insert(change.id).inserted else { throw ATDriveError.integrity("duplicate move target") }
-            return change
+            return try checked(copy, as: key)
+        }
+        guard Set(changes.lazy.map(\.id)).count == changes.count else {
+            throw ATDriveError.integrity("duplicate move target")
         }
         for change in changes { assign(change) }
     }

@@ -7,6 +7,14 @@ func attempt<Value>(_ operation: () async throws -> Value) async -> Result<Value
 }
 
 extension Result where Failure == Error {
+    /// For optional lookups whose caller can supply a safe default.
+    func optionalValue(_ operation: StaticString) -> Success? {
+        switch logged(operation) {
+        case .success(let value): return value
+        case .failure: return nil
+        }
+    }
+
     /// Preserve the original error for get(), recovery or a deliberate fallback.
     @discardableResult
     func logged(_ operation: StaticString) -> Self {

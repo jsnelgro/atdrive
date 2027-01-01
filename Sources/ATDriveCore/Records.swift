@@ -141,6 +141,22 @@ public struct NodeRecord: Codable, Sendable, Equatable {
         self.modifiedAt = modifiedAt.map(Timestamp.format)
     }
 
+    init(mount: MountInfo, in parent: String?, as name: String) {
+        self.init(name: name, parent: parent, kind: .mount)
+        self.mount = mount
+    }
+
+    /// Publishing moves the staged root and clears just its transfer receipt.
+    /// A returned file still points to its original contents and continuations.
+    init(publishing staged: NodeRecord, in parent: String?, as name: String) {
+        self.init(copying: staged, in: parent, as: name)
+        version = staged.version
+        contentsFrom = staged.contentsFrom
+        continuations = staged.continuations
+        continuationsFrom = staged.continuationsFrom
+        transfer = nil
+    }
+
     init(copying source: NodeRecord, in parent: String?, as name: String, converted: Drive.StoredContents? = nil) {
         self.name = name
         self.parent = parent
@@ -297,6 +313,14 @@ public struct MountInfo: Codable, Sendable, Equatable {
         self.keyring = keyring.map { $0.keys.map { Bytes($0.rawRepresentation) } }
         self.linkKey = linkKey.map(Bytes.init)
         self.encrypted = encrypted ?? (keyring != nil || linkKey != nil ? true : nil)
+    }
+
+    /// Retain the owner's exact key material and mode, never the public link key.
+    init(privateCopyOf source: MountInfo) {
+        space = source.space
+        keyring = source.keyring
+        encrypted = source.encrypted
+        linkKey = nil
     }
 
     /// Whether it must be encrypted: it was, or it holds keys for it.

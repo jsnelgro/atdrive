@@ -61,8 +61,7 @@ extension Drive {
         _ info: MountInfo, named name: String, in parent: String?
     ) async throws -> Node {
         try DrivePath.validate(name: name)
-        var record = NodeRecord(name: name, parent: parent, kind: .mount)
-        record.mount = info
+        let record = NodeRecord(mount: info, in: parent, as: name)
         let write = change(.create, node: tids.next(), record: record, prev: nil)
         return try await commit(write)
     }
@@ -97,10 +96,7 @@ extension Drive {
             kind = .deleted
             recovery = [try keepPrivate(info, name: name, version: tids.next(), using: access)]
         }
-        var record = new.record
-        record.parent = parent
-        record.name = old.name
-        record.transfer = nil
+        let record = NodeRecord(publishing: new.record, in: parent, as: old.name)
         let remove = removal(of: old, recordedAs: kind)
         let publish = change(.move, node: new.id, record: record, prev: new.record.version)
         let records = try writes(for: remove, using: access) + writes(for: .write(publish), using: access)
@@ -390,7 +386,7 @@ extension JoinedDrive {
     func stopSharing(_ info: MountInfo) async throws {
         // Who has it, for taking their invites back: the member list goes with the policy.
         let listed = await attempt { try await home.client.listMembers(info.space) }
-        let members = (try? listed.logged("List invitees before revoking access").get()) ?? []
+        let members = listed.optionalValue("List invitees before revoking access") ?? []
         try await home.client.updateSpace(info.space, policy: .personal)
         await withdrawInvites(members.map(\.did), from: info.space)
         let share = Drive(client: home.client, owner: owner, space: info.space)
@@ -451,11 +447,11 @@ extension JoinedDrive {
         for (id, state) in snapshot.mounts.sorted(by: { $0.key < $1.key }) where !state.readOnly {
             guard let mount = snapshot.tree.nodes[id] else { continue }
             let policyResult = await attempt { try await home.client.getSpacePolicy(state.space) }
-            let policy = try? policyResult.logged("Read share policy").get()
+            let policy = policyResult.optionalValue("Read share policy")
             let members: [SpaceMember]
             if case .members? = policy {
                 let listed = await attempt { try await home.client.listMembers(state.space) }
-                members = (try? listed.logged("List share members").get()) ?? []
+                members = listed.optionalValue("List share members") ?? []
             } else {
                 members = []
             }
