@@ -27,11 +27,13 @@ struct SyncUpload {
         let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw Self.failure() }
         let source = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? source.close() }
+        defer { Result { try source.close() }.logged("close sync upload source") }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-            UInt64(info.st_ino) == scanned.inode
-        else { return nil }
+        guard fstat(descriptor, &info) == 0 else {
+            logFailure(Self.failure(), during: "check sync upload source")
+            return nil
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, UInt64(info.st_ino) == scanned.inode else { return nil }
         #if canImport(Darwin)
             guard UInt64(UInt32(bitPattern: info.st_dev)) == scanned.device else { return nil }
         #else
@@ -44,30 +46,42 @@ struct SyncUpload {
         let output = open(scratch, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard output >= 0 else { throw Self.failure() }
         let copy = FileHandle(fileDescriptor: output, closeOnDealloc: true)
-        var complete = false
-        defer {
-            if !complete {
-                try? copy.close()
-                LocalFS.removeFile(scratch)
+        let copied = Result { try Self.copyAndHash(source, to: copy) }.logged("write sync upload copy")
+        let closed = Result { try copy.close() }.logged("close sync upload copy")
+        let result = copied.flatMap { actual in closed.map { actual } }
+        switch result {
+        case .failure(let error):
+            Self.discard(scratch)
+            throw error
+        case .success(let actual):
+            guard actual == digest, LocalFS.matches(path, isFolder: false, scanned: scanned) else {
+                Self.discard(scratch)
+                return nil
             }
         }
+        file = URL(fileURLWithPath: scratch)
+        modified = Date(timeIntervalSince1970: TimeInterval(scanned.modified) / 1_000_000_000)
+    }
+
+    private static func copyAndHash(_ source: FileHandle, to copy: FileHandle) throws -> String {
         var hash = SHA256()
         while let bytes = try source.read(upToCount: 1024 * 1024), !bytes.isEmpty {
             try Task.checkCancellation()
             hash.update(data: bytes)
             try copy.write(contentsOf: bytes)
         }
-        try copy.close()
-        guard hash.finalize().hexString == digest, LocalFS.matches(path, isFolder: false, scanned: scanned)
-        else { return nil }
-        file = URL(fileURLWithPath: scratch)
-        modified = Date(timeIntervalSince1970: TimeInterval(scanned.modified) / 1_000_000_000)
-        complete = true
+        return hash.finalize().hexString
     }
 
     private static func failure() -> NSError {
         NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
 
-    func remove() { LocalFS.removeFile(file.path) }
+    private static func discard(_ path: String) {
+        if !LocalFS.removeFile(path), errno != ENOENT {
+            logFailure(failure(), during: "remove sync upload copy")
+        }
+    }
+
+    func remove() { Self.discard(file.path) }
 }

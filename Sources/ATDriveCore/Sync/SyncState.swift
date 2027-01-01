@@ -113,32 +113,108 @@ public struct SyncEvent: Sendable, CustomStringConvertible {
 /// with that side now.
 struct SyncState: Codable {
     struct Item: Codable, Equatable {
-        var parent: String?
-        var name: String
-        var folder: Bool
-        var sha256: String?
-        var stat: FileStat
-
-        /// After a cross-space move the destination may have its own ID
-        /// before a folder holding ignored source files can be recreated
-        /// here. Its absence is not a user deletion, even after a restart.
         enum Pending: String, Codable { case restoreSourceFolder }
-        var pending: Pending?
+        enum Contents: Equatable {
+            case file(sha256: String?)
+            // The source folder of a cross-space move may still contain ignored files.
+            // Only folders can need restoration after a restart.
+            case folder(Pending? = nil)
+        }
+
+        let parent: String?
+        let name: String
+        let contents: Contents
+        let stat: FileStat
+
+        var folder: Bool {
+            if case .folder = contents { return true }
+            return false
+        }
+
+        var sha256: String? {
+            guard case .file(let digest) = contents else { return nil }
+            return digest
+        }
+
+        var pending: Pending? {
+            guard case .folder(let action) = contents else { return nil }
+            return action
+        }
+
+        func relocated(to parent: String?, preservingSource: Bool) -> Self {
+            let kept: Contents = folder && preservingSource ? .folder(.restoreSourceFolder) : contents
+            return Self(parent: parent, name: name, contents: kept, stat: stat)
+        }
     }
 
     static let currentVersion = 1
+    let version: Int
+    let owner: String
+    let space: String
+    let driveID: String?
+    let pruned: Date?
+    let items: [String: Item]
 
-    var version = currentVersion
-    /// The drive's owner (DID) and space: a folder is only ever synced with one drive.
-    var owner: String
-    var space: String
-    /// The drive's ID (`DriveSettings.driveID`), once known. A drive in the same place with
-    /// another ID was wiped and created again: this folder was synced with one that's gone.
-    var driveID: String?
-    /// When this folder last pruned the drive's history (`Drive.prune`).
-    var pruned: Date?
-    /// By node ID.
-    var items: [String: Item] = [:]
+    init(
+        version: Int = currentVersion, owner: String, space: String, driveID: String? = nil,
+        pruned: Date? = nil, items: [String: Item] = [:]
+    ) {
+        self.version = version
+        self.owner = owner
+        self.space = space
+        self.driveID = driveID
+        self.pruned = pruned
+        self.items = items
+    }
+
+    /// Each checkpoint records one decision. A failed write retains the exact candidate.
+    enum Change {
+        case identified(String)
+        case pruned(Date)
+        case agreed([String: Item])
+    }
+
+    func applying(_ change: Change) -> Self {
+        switch change {
+        case .identified(let id):
+            Self(version: version, owner: owner, space: space, driveID: id, pruned: pruned, items: items)
+        case .pruned(let date):
+            Self(version: version, owner: owner, space: space, driveID: driveID, pruned: date, items: items)
+        case .agreed(let next):
+            Self(version: version, owner: owner, space: space, driveID: driveID, pruned: pruned, items: next)
+        }
+    }
+}
+
+// Keep the version-one checkpoint keys. Reject contradictory records before planning deletions.
+extension SyncState.Item {
+    private enum Keys: String, CodingKey { case parent, name, folder, sha256, stat, pending }
+
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: Keys.self)
+        let folder = try data.decode(Bool.self, forKey: .folder)
+        let digest = try data.decodeIfPresent(String.self, forKey: .sha256)
+        let pending = try data.decodeIfPresent(Pending.self, forKey: .pending)
+        guard (folder ? digest == nil : pending == nil) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .folder, in: data, debugDescription: "Inconsistent sync checkpoint contents")
+        }
+        self.init(
+            parent: try data.decodeIfPresent(String.self, forKey: .parent),
+            name: try data.decode(String.self, forKey: .name),
+            contents: folder ? .folder(pending) : .file(sha256: digest),
+            stat: try data.decode(FileStat.self, forKey: .stat))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var data = encoder.container(keyedBy: Keys.self)
+        try data.encodeIfPresent(parent, forKey: .parent)
+        try data.encode(name, forKey: .name)
+        try data.encode(folder, forKey: .folder)
+        try data.encodeIfPresent(sha256, forKey: .sha256)
+        try data.encode(stat, forKey: .stat)
+        try data.encodeIfPresent(pending, forKey: .pending)
+    }
 }
 
 /// The `.atdrive` folder inside a synced folder: the state file, the drive as last fetched, a
@@ -226,7 +302,24 @@ struct StateFolder {
             guard let data = try snapshot.saved() else { throw CocoaError(.fileWriteUnknown) }
             try write(data, to: snapshotFile)
         } catch {
-            try? FileManager.default.removeItem(atPath: snapshotFile)
+            logFailure(error, during: "save drive snapshot")
+            discardFileIfPresent(snapshotFile)
+        }
+    }
+
+    /// A replacement directory must never be removed recursively.
+    func discardFileIfPresent(_ path: String) {
+        guard !LocalFS.removeFile(path) else { return }
+        let code = errno
+        guard code != ENOENT else { return }
+        logFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(code)), during: "remove sync file")
+    }
+
+    /// An absent cache is normal. Any other cleanup failure should be diagnosable.
+    func discardIfPresent(_ path: String) {
+        let removal = Result { try FileManager.default.removeItem(atPath: path) }
+        if case .failure(let error) = removal, (error as? CocoaError)?.code != .fileNoSuchFile {
+            logFailure(error, during: "remove sync cache")
         }
     }
 

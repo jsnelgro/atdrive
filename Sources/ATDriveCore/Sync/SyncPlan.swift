@@ -5,31 +5,28 @@ import Foundation
 /// (record keys never contain `+`).
 struct SyncEntry: Equatable {
     struct Location: Hashable {
-        var parent: String?
-        var name: String
+        let parent: String?
+        let name: String
     }
 
-    var parent: String?
-    var name: String
-    var isFolder: Bool
+    let parent: String?
+    let name: String
+    let isFolder: Bool
     /// Files only.
-    var sha256: String?
+    let sha256: String?
 
-    var location: Location {
-        get { Location(parent: parent, name: name) }
-        set { (parent, name) = (newValue.parent, newValue.name) }
+    var location: Location { Location(parent: parent, name: name) }
+
+    func under(_ parent: String?) -> Self {
+        at(Location(parent: parent, name: name))
     }
 
     func at(_ location: Location) -> SyncEntry {
-        var copy = self
-        copy.location = location
-        return copy
+        SyncEntry(parent: location.parent, name: location.name, isFolder: isFolder, sha256: sha256)
     }
 
     func with(sha256: String?) -> SyncEntry {
-        var copy = self
-        copy.sha256 = sha256
-        return copy
+        SyncEntry(parent: parent, name: name, isFolder: isFolder, sha256: sha256)
     }
 }
 
@@ -80,26 +77,30 @@ struct SyncBase {
 /// The folder now, keyed like the last sync: things still at their old path keep their ID, and
 /// so do things that moved (found by inode, or by contents for files copied and deleted).
 struct LocalView {
-    var entries: [String: SyncEntry] = [:]
-    /// Path in the folder, by ID.
-    var paths: [String: String] = [:]
-    var stats: [String: FileStat] = [:]
-    /// Present, but not to be touched or trusted this time: being written, or unreadable.
-    /// Their contents count as unchanged.
-    var frozen: Set<String> = []
-    /// Whether some file was too recently written to sync yet.
-    var waiting = false
-    /// A scan could not determine all the files that need uploading.
-    var incomplete = false
+    let entries: [String: SyncEntry]
+    let paths: [String: String]
+    let stats: [String: FileStat]
+    /// Unreadable or still being written. Keep the old contents until a later pass.
+    let frozen: Set<String>
+    let waiting: Bool
+    let incomplete: Bool
     /// Concurrent changes not yet seen locally stay in the source space.
-    var sourceEdits: Set<String> = []
-    var skipped: [String] = []
+    let sourceEdits: Set<String>
+    let skipped: [String]
     /// Every folder (absolute paths), for the watcher.
-    var folders: [String] = []
+    let folders: [String]
+}
 
+extension LocalView {
     init(scan: FolderScan, base: SyncBase, root: String, now: Date = Date(), settle: TimeInterval) {
+        var entries: [String: SyncEntry] = [:]
+        var paths: [String: String] = [:]
+        var stats: [String: FileStat] = [:]
+        var frozen: Set<String> = []
+        var waiting = false
+        var incomplete = !scan.unreadable.isEmpty
+        sourceEdits = []
         skipped = scan.skipped
-        incomplete = !scan.unreadable.isEmpty
         folders = [root] + scan.items.filter(\.value.isFolder).keys.map { "\(root)/\($0)" }
         let byPath = Dictionary(base.paths.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         var idAt: [String: String] = [:]
@@ -153,10 +154,15 @@ struct LocalView {
                 continue
             }
             let age = nowNanos - item.stat.changed
-            var hash: String?
+            let hash: String?
             if age >= settleNanos || age < -settleNanos {
-                hash = try? LocalFS.sha256("\(root)/\(path)")
+                let read = Result { try LocalFS.sha256("\(root)/\(path)") }.logged("hash scanned file")
+                switch read {
+                case .success(let digest): hash = digest
+                case .failure: hash = nil
+                }
             } else {
+                hash = nil
                 waiting = true
             }
             if hash == nil { incomplete = true }
@@ -190,6 +196,12 @@ struct LocalView {
             paths[id] = path
             stats[id] = item.stat
         }
+        self.entries = entries
+        self.paths = paths
+        self.stats = stats
+        self.frozen = frozen
+        self.waiting = waiting
+        self.incomplete = incomplete
     }
 
     /// Whether anything differs from the last sync (so the drive should be checked before
@@ -248,9 +260,18 @@ struct RemoteView {
 /// isn't a record of yours). `named`: mounts that can be moved (or removed), but whose name (and,
 /// for a shared file, contents) is the drive's: other people's shares.
 struct ReadOnlyFolders {
-    var keepsCopies: [String: Bool] = [:]
-    var locked: Set<String> = []
-    var named: Set<String> = []
+    let keepsCopies: [String: Bool]
+    let locked: Set<String>
+    let named: Set<String>
+
+    init(snapshot: JoinedSnapshot) {
+        let shared = snapshot.mounts.filter { $0.value.readOnly && !$0.value.isHeld }
+        let spaces: Set<String> = snapshot.spaces == nil ? [] : [SpacesFolder.id]
+        named = Set(shared.keys)
+        locked = spaces
+        keepsCopies = shared.mapValues { _ in true }.merging(
+            Dictionary(uniqueKeysWithValues: spaces.map { ($0, false) }), uniquingKeysWith: { _, value in value })
+    }
 
     init(keepsCopies: [String: Bool] = [:], locked: Set<String> = [], named: Set<String> = []) {
         self.keepsCopies = keepsCopies
@@ -407,20 +428,14 @@ struct SyncPlan {
                     add(id, there)  // edited on the drive: kept
                 }
             case (let before?, let here?, let there?):
-                var location = ConflictRules.location(
+                let proposed = local.sourceEdits.contains(id) ? there.location : ConflictRules.location(
                     base: before.location, local: here.location, remote: there.location)
-                if local.sourceEdits.contains(id) { location = there.location }
-                if location != there.location, readOnly.mount(containing: location.parent, local: local.entries) != nil
-                {
-                    // Moved into a read-only folder here: it goes back.
-                    location = there.location
-                    undone.insert(id)
-                }
-                if readOnly.named.contains(id), location.name != there.name {
-                    // Renamed here, but its name is its owner's: it gets that name back.
-                    location.name = there.name
-                    undone.insert(id)
-                }
+                let disallowedMove = proposed != there.location
+                    && readOnly.mount(containing: proposed.parent, local: local.entries) != nil
+                let allowed = disallowedMove ? there.location : proposed
+                let fixedName = readOnly.named.contains(id) && allowed.name != there.name
+                let location = fixedName ? SyncEntry.Location(parent: allowed.parent, name: there.name) : allowed
+                if disallowedMove || fixedName { undone.insert(id) }
                 if readOnly.named.contains(id), !there.isFolder {
                     // A file shared with this account: its contents are its owner's too. An edit
                     // here is kept as a copy at the top of the drive, and the owner's comes back.
@@ -466,11 +481,11 @@ struct SyncPlan {
                 }
             }
         }
-        for (id, entry) in merged {
-            if let parent = entry.parent, let fresh = remap[parent] { merged[id]!.parent = fresh }
-        }
-        for (id, entry) in merged {
-            if let parent = entry.parent, merged[parent]?.isFolder != true { merged[id]!.parent = nil }
+        let folders = Set(merged.compactMap { $0.value.isFolder ? $0.key : nil })
+        merged = merged.mapValues { entry in
+            guard let parent = entry.parent else { return entry }
+            let destination = remap[parent] ?? parent
+            return entry.under(folders.contains(destination) ? destination : nil)
         }
 
         // Moves on both sides can make a folder end up inside itself: lift one to the top.
@@ -479,7 +494,7 @@ struct SyncPlan {
             var current = merged[id]?.parent
             while let folder = current {
                 if !seen.insert(folder).inserted {
-                    merged[folder]!.parent = nil
+                    merged[folder] = merged[folder]?.under(nil)
                     break
                 }
                 current = merged[folder]?.parent
@@ -539,7 +554,8 @@ struct SyncPlan {
                     } else {
                         let taken = Set(siblings.map { merged[$0]!.name })
                         renamed[other] = name
-                        merged[other]!.name = ConflictName.make(for: name) { taken.contains($0) }
+                        let fresh = ConflictName.make(for: name) { taken.contains($0) }
+                        merged[other] = merged[other]?.at(.init(parent: folder, name: fresh))
                     }
                 }
             }
@@ -555,7 +571,7 @@ struct SyncPlan {
         localSource[keeper] = localSource.removeValue(forKey: other)
         if let original = splitFrom.removeValue(forKey: other) { splitFrom[keeper] = original }
         for child in children.removeValue(forKey: other) ?? [] {
-            merged[child]!.parent = keeper
+            merged[child] = merged[child]?.under(keeper)
             children[keeper, default: []].append(child)
         }
         children[folder]?.removeAll { $0 == other }

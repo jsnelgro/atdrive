@@ -14,9 +14,7 @@ struct ScannedFile {
         guard LocalFS.matches(path, isFolder: false, scanned: stat), move(path, old) else { return false }
         // Renaming changes ctime. Check the identity again now that the
         // name in the user's folder can no longer affect what we remove.
-        var moved = stat
-        moved.changed = 0
-        guard LocalFS.matches(old, isFolder: false, scanned: moved),
+        guard LocalFS.matches(old, isFolder: false, scanned: stat.ignoringChangeTime),
             let before = LocalFS.status(old)?.stat
         else { return false }
 
@@ -28,7 +26,8 @@ struct ScannedFile {
 
         // A save through an already open descriptor can change the displaced
         // inode too. Recover any changed or unreadable copy from the journal.
-        guard (try? LocalFS.sha256(old)) == digest,
+        let read = Result { try LocalFS.sha256(old) }.logged("verify staged file")
+        guard case .success(let actual) = read, actual == digest,
             LocalFS.matches(old, isFolder: false, scanned: before)
         else { return false }
         return LocalFS.removeFile(old)

@@ -26,3 +26,19 @@ struct SyncDeletions {
         ordered = order
     }
 }
+
+extension SyncDeletions {
+    /// If a retained node still lives under a proposed deletion, keep its
+    /// ancestors too. Each removed candidate is visited at most once.
+    static func removable(
+        _ candidates: Set<String>, retaining keys: some Sequence<String>, identities: SyncIdentities
+    ) -> Set<String> {
+        var remaining = candidates
+        var parents = Set(keys.compactMap { identities.parentPlanID(of: .init($0)) })
+        while let key = parents.popFirst() {
+            guard remaining.remove(key.value) != nil else { continue }
+            if let parent = identities.parentPlanID(of: key) { parents.insert(parent) }
+        }
+        return remaining
+    }
+}

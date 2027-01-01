@@ -40,3 +40,18 @@ extension FolderSyncTests {
         #expect(!LocalFS.exists(state.staging))
     }
 }
+
+extension FolderSyncTests {
+    @Test func uploadDigestMismatchLeavesNoScratchFile() throws {
+        let sync = try open()
+        let state = StateFolder(root: sync.root)
+        let path = "\(sync.root)/note"
+        try write("note", "private draft")
+        let stat = try #require(LocalFS.status(path)?.stat)
+
+        let upload = try SyncUpload(from: path, scanned: stat, digest: "different", folder: state)
+        #expect(upload == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: state.downloads).isEmpty)
+        #expect(read("note") == "private draft")
+    }
+}

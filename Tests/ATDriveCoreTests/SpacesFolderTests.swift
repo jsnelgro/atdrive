@@ -186,10 +186,10 @@ import Testing
         #expect(snapshot.tree.unreadable[SpacesFolder.id] != nil)
         let base = SyncBase([
             SpacesFolder.id: SyncState.Item(
-                parent: nil, name: "Spaces", folder: true, sha256: nil,
+                parent: nil, name: "Spaces", contents: .folder(),
                 stat: FileStat(device: 1, inode: 1, size: 0, modified: 0, changed: 0)),
             "\(SpacesFolder.id)/r|x": SyncState.Item(
-                parent: SpacesFolder.id, name: "a.json", folder: false, sha256: "00",
+                parent: SpacesFolder.id, name: "a.json", contents: .file(sha256: "00"),
                 stat: FileStat(device: 1, inode: 2, size: 1, modified: 0, changed: 0)),
         ])
         let view = RemoteView(snapshot.tree, base: base, held: snapshot.held)

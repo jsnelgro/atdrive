@@ -200,3 +200,28 @@ extension MountTests {
         #expect(try await restarted.sync().changes == 0)
     }
 }
+
+@Test func transferRemappingIsAtomicAndPreservesTheScan() throws {
+    let folder = SyncEntry(parent: nil, name: "docs", isFolder: true, sha256: nil)
+    let note = SyncEntry(parent: "folder", name: "note", isFolder: false, sha256: "sha")
+    let stat = FileStat(device: 1, inode: 2, size: 3, modified: 4, changed: 5)
+    let scan = LocalView(
+        entries: ["folder": folder, "note": note], paths: ["folder": "docs", "note": "docs/note"],
+        stats: ["folder": stat, "note": stat], frozen: ["note"], waiting: true, incomplete: true,
+        sourceEdits: [], skipped: [], folders: [])
+    let destination = temporaryID("docs")
+    let child = temporaryID("docs/note")
+    let result = try scan.remapping(["folder": destination, "note": child], retaining: [])
+
+    #expect(result.entries[child]?.parent == destination)
+    #expect(result.paths[child] == "docs/note")
+    #expect(result.stats[child] == stat)
+    #expect(result.frozen == [child])
+    #expect(result.waiting && result.incomplete)
+    #expect(throws: ATDriveError.self) {
+        try scan.remapping(["folder": destination, "note": destination], retaining: [])
+    }
+    #expect(scan.entries["note"] == note)
+    #expect(scan.paths["note"] == "docs/note")
+    #expect(scan.frozen == ["note"])
+}
