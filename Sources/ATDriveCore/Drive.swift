@@ -321,24 +321,34 @@ public final class Drive: Sendable {
         // truncate or remove one another's work.
         let partial = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(UUID().uuidString)\(SyncIgnore.partialSuffix)")
-        let handle = try Result { try createPartial(at: partial) }
-            .logged("Create download partial").get()
+        let handle = try createPartial(at: partial)
+        // Close even if reading failed. When both fail, preserve the read error.
         let download = await attempt {
             try await read(node, previous: previous, progress: progress) { try handle.write(contentsOf: $0) }
         }
-        let closed = Result { try handle.close() }.logged("Close download partial")
-        let published = download.logged("Read download").flatMap { _ in closed }.flatMap { _ in
+        let closed = Result { try handle.close() }
+        do {
+            try download.get()
+            try closed.get()
             if let modified = node.record.modifiedDate {
-                Result {
+                do {
                     try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: partial.path)
-                }.logged("Restore downloaded file time")
+                } catch {
+                    logFailure(error, during: "Restore downloaded file time")
+                }
             }
-            return Result { try replace(destination, with: partial) }.logged("Publish download")
+            try Task.checkCancellation()
+            try replace(destination, with: partial)
+        } catch {
+            if case .failure = download, case .failure(let closeError) = closed {
+                logFailure(closeError, during: "Close incomplete download")
+            }
+            logFailure(error, during: "Download file")
+            if unlink(partial.path) != 0, errno != ENOENT {
+                logFailure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO), during: "Remove incomplete download")
+            }
+            throw error
         }
-        if case .failure = published {
-            Result { try FileManager.default.removeItem(at: partial) }.logged("Remove incomplete download")
-        }
-        try published.get()
     }
 
     /// The revision (TID) of the latest change to the drive, or `nil` if nothing has ever been
@@ -453,7 +463,9 @@ public final class Drive: Sendable {
         let contents = try await store(file, known: known, progress: progress)
         do {
             return try await write(contents, as: name, in: parent, replacing: existing, modified: modified)
-        } catch  where Self.isMissingBlob(error) && !contents.reused.isEmpty {
+        } catch where Self.isMissingBlob(error) && !contents.reused.isEmpty {
+            try checkCancellation(error)
+            logFailure(error, during: "Upload with reused chunks")
             let known = known.subtracting(contents.reused).union(contents.uploaded)
             let again = try await store(file, known: known, progress: progress)
             return try await write(again, as: name, in: parent, replacing: existing, modified: modified)
@@ -480,6 +492,8 @@ public final class Drive: Sendable {
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             // Deleted elsewhere meanwhile: an edit outlives a delete (`ConflictRules`), so it's
             // written back under its own ID. The delete's version lost the race.
+            try checkCancellation(error)
+            logFailure(error, during: "Update deleted node")
             return try await commit(edit.retrying(as: .create), using: contents.access)
         }
     }
@@ -526,6 +540,8 @@ public final class Drive: Sendable {
         do {
             return try await commit(restore)
         } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
+            try checkCancellation(error)
+            logFailure(error, during: "Restore existing node")
             return try await commit(restore.retrying(as: .update))
         }
     }
@@ -554,13 +570,15 @@ public final class Drive: Sendable {
     {
         try DrivePath.validate(name: name)
         let access = try keys.value.writable()
-        let prepared = await attempt {
-            try await prepareCopy(input, in: parent, as: name, using: access)
+        do {
+            let copy = try await prepareCopy(input, in: parent, as: name, using: access)
+            let write = copyWrite(copy, to: destination)
+            try Task.checkCancellation()
+            return try await commit(write, using: access)
+        } catch {
+            logFailure(error, during: "Copy drive node")
+            throw error
         }
-        let copy = try prepared.logged("Prepare copy").get()
-        let write = copyWrite(copy, to: destination)
-        let published = await attempt { try await commit(write, using: access) }
-        return try published.logged("Publish copy").get()
     }
 
     /// Copy only the payload and original timestamps. The destination supplies
@@ -745,6 +763,7 @@ public final class Drive: Sendable {
                     try await apply(batch, using: access)
                 } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
                     // Written by an earlier try of this same change: their keys are its version's.
+                    try checkCancellation(error)
                     logFailure(error, during: "Retry existing continuation records")
                 }
             }
@@ -812,36 +831,39 @@ public final class Drive: Sendable {
         -> (written: [Node], skipped: [NodeChange])
     {
         if batch.count > 1 {
+            try Task.checkCancellation()
             let records = batch.flatMap(\.records)
-            let submission = await attempt { try await apply(records, using: access) }
-            switch submission.logged("Commit node batch") {
-            case .success(let cids):
+            do {
+                let cids = try await apply(records, using: access)
                 guard cids.count == records.count else { throw ATDriveError.integrity("missing write results") }
                 let written = try batch.compactMap { entry -> Node? in
                     guard case .write(let write) = entry.change else { return nil }
                     return try write.saved(cid: cids[entry.range.lowerBound])
                 }
                 return (written, [])
-            case .failure(let error as XRPCError) where Self.isRace(error): break
-            case .failure(let error): throw error
+            } catch let error as XRPCError where Self.isRace(error) {
+                try checkCancellation(error)
+                logFailure(error, during: "Commit node batch")
             }
         }
 
         // A raced batch had no effect. Retry each entry independently in order.
         var results: [Outcome] = []
         for entry in batch {
-            let result = await attempt { () async throws -> Outcome in
+            try Task.checkCancellation()
+            do {
                 switch entry.change {
-                case .write(let write): return .written(try await commit(write, using: access))
+                case .write(let write):
+                    let saved = try await commit(write, using: access)
+                    results.append(.written(saved))
                 case .remove:
                     try await apply(entry.records, using: access)
-                    return .removed
+                    results.append(.removed)
                 }
-            }
-            switch result.logged("Commit single node change") {
-            case .success(let outcome): results.append(outcome)
-            case .failure(let error as XRPCError) where Self.isRace(error): results.append(.skipped(entry.change))
-            case .failure(let error): throw error
+            } catch let error as XRPCError where Self.isRace(error) {
+                try checkCancellation(error)
+                logFailure(error, during: "Commit single node change")
+                results.append(.skipped(entry.change))
             }
         }
         return (results.compactMap(\.savedNode), results.compactMap(\.skippedChange))
@@ -894,6 +916,8 @@ public final class Drive: Sendable {
             do {
                 return try await body()
             } catch DriveAccessError.settingsChanged where attempt < 3 {
+                try Task.checkCancellation()
+                logFailure(DriveAccessError.settingsChanged, during: "Change drive settings")
                 attempt += 1
                 if reopening { try await open() }
             }
@@ -956,6 +980,7 @@ private func createPartial(at partial: URL) throws -> FileHandle {
     let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
     guard descriptor >= 0 else {
         let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        logFailure(cause, during: "Create download partial")
         throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path, NSUnderlyingErrorKey: cause])
     }
     return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

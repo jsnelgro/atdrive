@@ -171,8 +171,13 @@ public final class FolderSync {
     /// last pass before the folder is put away (`FinderLink.retire`), which only has to send.
     @discardableResult
     public func sync(checkRemote: Bool = true, downloading: Bool = true) async throws -> Result {
-        let outcome = await attempt { try await self.pass(checkRemote: checkRemote, downloading: downloading) }
-        return try outcome.logged("sync folder").get()
+        do {
+            try Task.checkCancellation()
+            return try await pass(checkRemote: checkRemote, downloading: downloading)
+        } catch {
+            logFailure(error, during: "sync folder")
+            throw error
+        }
     }
 
     private func pass(checkRemote: Bool, downloading: Bool) async throws -> Result {
@@ -202,11 +207,13 @@ public final class FolderSync {
 
         reportUnknown(view, base: base)
         reportMounts(snapshot)
+        try Task.checkCancellation()
         try run.arrangeFolder()
-        // Save the items that finished even when a later network operation failed.
+        // Checkpoint finished items even when a later transfer fails or is cancelled.
         let transfer = await attempt {
             try await run.updateDrive()
             if downloading { try await run.download() }
+            try Task.checkCancellation()
         }
         if run.wroteRemote { cache = .stale(snapshot) }
         let items = run.agreedItems(keepingFolders: preserved, now: Date())
@@ -224,10 +231,10 @@ public final class FolderSync {
 
     /// Publish only a durable state. Keep the exact candidate for a retry before any new scan.
     private func save(_ candidate: SyncState) throws {
-        let result = Swift.Result { try folder.save(candidate) }
-        switch result {
-        case .success: checkpoint = .saved(candidate)
-        case .failure(let error):
+        do {
+            try folder.save(candidate)
+            checkpoint = .saved(candidate)
+        } catch {
             checkpoint = .retry(saved: state, candidate: candidate)
             throw error
         }
@@ -255,7 +262,7 @@ public final class FolderSync {
         }
         settlement = result.checked
         cache = .current(snapshot)
-        await pruneIfDue(snapshot, now: Date())
+        try await pruneIfDue(snapshot, now: Date())
         return (snapshot, true)
     }
 
@@ -294,17 +301,21 @@ public final class FolderSync {
         }
     }
 
-    private func pruneIfDue(_ snapshot: JoinedSnapshot, now: Date) async {
+    private func pruneIfDue(_ snapshot: JoinedSnapshot, now: Date) async throws {
         if let last = state.pruned, last <= now, now.timeIntervalSince(last) < Self.pruneInterval { return }
-        // A failed timestamp write leaves a retry scheduled. Pruning is still safe.
-        Swift.Result { try save(checkpoint.applying(.pruned(now))) }.logged("save prune timestamp")
-        let result = await attempt { try await self.drive.prune(snapshot, now: now) }
-        switch result.logged("prune history") {
-        case .success(let count):
+        try Task.checkCancellation()
+        do {
+            let count = try await drive.prune(snapshot, now: now)
             if count > 0 { cache = .stale(snapshot) }
-        case .failure(let error):
+        } catch {
+            try checkCancellation(error)
+            logFailure(error, during: "prune history")
             report(SyncEvent(.skipped, "/", "couldn't prune the drive's history (\(error)); trying again tomorrow"))
         }
+        // A cancelled prune stays due. A failed timestamp write is retried by the checkpoint.
+        try Task.checkCancellation()
+        do { try save(checkpoint.applying(.pruned(now))) }
+        catch { logFailure(error, during: "save prune timestamp") }
     }
 
     /// Mounts that can't be read, once each: what was synced from them stays as it is.
@@ -697,8 +708,7 @@ final class SyncRun {
                 } else if observed.entry.sha256 != item.entry.sha256 {
                     guard let moved = LocalFS.status(target), moved.kind == .file,
                         let expected = observed.entry.sha256,
-                        case .success(let digest) = Result(catching: { try LocalFS.sha256(target) }).logged("verify moved file"),
-                        digest == expected, LocalFS.status(target)?.stat == moved.stat
+                        LocalFS.hasDigest(expected, at: target), LocalFS.status(target)?.stat == moved.stat
                     else {
                         block(key, "it changed here since; trying again")
                         continue
@@ -750,6 +760,7 @@ final class SyncRun {
 
     func updateDrive() async throws {
         for key in order {
+            try Task.checkCancellation()
             guard let item = items[key] else { continue }
             let entry = item.entry
             guard let parent = remoteParent(in: entry.parent) else {
@@ -788,6 +799,7 @@ final class SyncRun {
             changes += events.count
             items[key] = item.with(item.progress.finishingRemote())
         }
+        try Task.checkCancellation()
         try await removeObsoleteNodes()
     }
 
@@ -805,13 +817,14 @@ final class SyncRun {
         case .update(let existing, _):
             return try await upload(key, as: name, in: parent, replacing: existing)
         case .move(let existing):
-            let moved = await attempt { try await drive.moveWithinSpace(existing, to: parent.value, as: name) }
-            if case .failure(let error as ATDriveError) = moved, case .notFound = error {
+            do {
+                return try await drive.moveWithinSpace(existing, to: parent.value, as: name)
+            } catch let error as ATDriveError {
+                guard case .notFound = error else { throw error }
                 logFailure(error, during: "move sync item")
                 block(key, "it was deleted on the drive meanwhile")
                 return nil
             }
-            return try moved.get()
         }
     }
 
@@ -924,6 +937,7 @@ final class SyncRun {
         try folder.beginStaging(staging.journal)
         let copies = Dictionary(plan.splitFrom.map { (PlanID($1), PlanID($0)) }, uniquingKeysWith: { a, _ in a })
         for (index, key) in order.enumerated() {
+            try Task.checkCancellation()
             let expected: FileStat?
             switch items[key]?.progress.local {
             case .download: expected = nil
@@ -939,22 +953,19 @@ final class SyncRun {
             // The copy here, changed since the last pass or not, holds what the two versions
             // share: only the rest is fetched. It's left alone until the new one replaces it.
             let previous = filePath(copies[key] ?? key).map { URL(fileURLWithPath: $0) }
-            let result = await attempt {
+            do {
                 try await drive.download(node, to: URL(fileURLWithPath: scratch), previous: previous)
-            }
-            switch result {
-            case .success: break
-            case .failure(let error as ATDriveError):
+            } catch let error as ATDriveError {
                 logFailure(error, during: "download sync item")
                 block(key, error.description)
                 continue
-            case .failure(let error) where Self.isLocal(error):
+            } catch where Self.isLocal(error) {
                 logFailure(error, during: "save sync download")
                 block(key, "couldn't save it (\(error.localizedDescription))")
                 continue
-            case .failure(let error): throw error
             }
             defer { folder.discardFileIfPresent(scratch) }
+            try Task.checkCancellation()
 
             // Recheck the parent after the network wait, before any placement.
             guard destination(key) == target else {
@@ -1036,8 +1047,12 @@ extension FolderSync {
     /// Whether `path` is a folder `atdrive sync` keeps in sync with `drive`: its `.atdrive` state
     /// says so.
     public static func isSynced(_ path: String, with drive: Drive) -> Bool {
-        let result = Swift.Result { try StateFolder(root: path).load() }.logged("read sync state")
-        guard case .success(let state?) = result else { return false }
-        return state.owner == drive.owner && state.space == drive.space
+        do {
+            guard let state = try StateFolder(root: path).load() else { return false }
+            return state.owner == drive.owner && state.space == drive.space
+        } catch {
+            logFailure(error, during: "read sync state")
+            return false
+        }
     }
 }

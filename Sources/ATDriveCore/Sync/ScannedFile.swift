@@ -1,5 +1,16 @@
 import Foundation
 
+extension LocalFS {
+    /// After a rename, unreadable bytes cannot authorize a replacement or deletion.
+    static func hasDigest(_ expected: String, at path: String) -> Bool {
+        do { return try sha256(path) == expected }
+        catch {
+            logFailure(error, during: "verify moved file")
+            return false
+        }
+    }
+}
+
 /// Only retire bytes that still match this scan. The journal names the old
 /// path before the first rename. Anything left in staging is recovered, even
 /// after a crash or a competing save that took the original name.
@@ -26,8 +37,7 @@ struct ScannedFile {
 
         // A save through an already open descriptor can change the displaced
         // inode too. Recover any changed or unreadable copy from the journal.
-        let read = Result { try LocalFS.sha256(old) }.logged("verify staged file")
-        guard case .success(let actual) = read, actual == digest,
+        guard LocalFS.hasDigest(digest, at: old),
             LocalFS.matches(old, isFolder: false, scanned: before)
         else { return false }
         return LocalFS.removeFile(old)

@@ -82,6 +82,34 @@ struct SyncDecisionTests {
 }
 
 extension FolderSyncTests {
+    @Test(arguments: [SyncEvent.Kind.uploaded, .downloaded])
+    func cancellationCheckpointsOnlyFinishedTransfers(after event: SyncEvent.Kind) async throws {
+        for name in ["a.txt", "b.txt"] {
+            if event == .uploaded { try write(name, name) }
+            else { try await put(name, name) }
+        }
+
+        // Cancel between transfers, after the first one has landed on the other side.
+        let pass = Task { [folder, drive] in
+            let sync = try FolderSync(folder: folder, drive: drive, settle: 0) { change in
+                if change.kind == event { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            _ = try await sync.sync()
+        }
+        await #expect(throws: CancellationError.self) { try await pass.value }
+        let completed = try savedState().items.values.map(\.name)
+        #expect(completed.count == 1)
+        if event == .uploaded {
+            #expect(try await driveFiles() == completed)
+        } else {
+            #expect(try localFiles() == completed)
+        }
+
+        let resumed = try open()
+        #expect(try await resumed.sync().changes == 1)
+        try await expectSettled(resumed)
+    }
+
     @Test func missingBytesKeepTheLastAgreedDigestWithoutAuthorizingAWrite() throws {
         try write("note", "new bytes")
         let scan = try FolderScan(root: folder.path)

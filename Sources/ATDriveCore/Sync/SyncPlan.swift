@@ -160,10 +160,10 @@ extension LocalView {
             if let saved, saved.stat == stat, let digest = saved.sha256 { return .ready(digest) }
             let age = now - stat.changed
             guard age >= settle || age < -settle else { return .settling }
-            let result = Result { try LocalFS.sha256(path) }
-            switch result.logged("hash scanned file") {
-            case .success(let digest): return .ready(digest)
-            case .failure: return .unreadable
+            do { return .ready(try LocalFS.sha256(path)) }
+            catch {
+                logFailure(error, during: "hash scanned file")
+                return .unreadable
             }
         }
     }

@@ -27,7 +27,10 @@ struct SyncUpload {
         let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw Self.failure() }
         let source = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { Result { try source.close() }.logged("close sync upload source") }
+        defer {
+            do { try source.close() }
+            catch { logFailure(error, during: "close sync upload source") }
+        }
         var info = stat()
         guard fstat(descriptor, &info) == 0 else {
             logFailure(Self.failure(), during: "check sync upload source")

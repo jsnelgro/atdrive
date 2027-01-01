@@ -317,10 +317,9 @@ struct StateFolder {
 
     /// An absent cache is normal. Any other cleanup failure should be diagnosable.
     func discardIfPresent(_ path: String) {
-        let removal = Result { try FileManager.default.removeItem(atPath: path) }
-        if case .failure(let error) = removal, (error as? CocoaError)?.code != .fileNoSuchFile {
-            logFailure(error, during: "remove sync cache")
-        }
+        do { try FileManager.default.removeItem(atPath: path) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { return }
+        catch { logFailure(error, during: "remove sync cache") }
     }
 
     /// Replaces a file atomically, readable only by its owner.

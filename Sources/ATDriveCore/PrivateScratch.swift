@@ -10,7 +10,11 @@ func withPrivateScratch<T>(
         .appendingPathComponent("atdrive-copy-\(UUID().uuidString)", isDirectory: true)
     guard mkdir(directory.path, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     defer {
-        Result { try FileManager.default.removeItem(at: directory) }.logged("remove private copy directory")
+        do {
+            try FileManager.default.removeItem(at: directory)
+        } catch {
+            logFailure(error, during: "Remove private copy directory")
+        }
     }
     let file = directory.appendingPathComponent("contents")
     let descriptor = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)

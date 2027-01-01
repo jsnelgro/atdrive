@@ -263,6 +263,8 @@ extension Drive {
                         value: try stored(settings, with: keyring))
                 ], generation: settings.generation, read: record)
         } catch DriveAccessError.settingsChanged {
+            try Task.checkCancellation()
+            logFailure(DriveAccessError.settingsChanged, during: "Set conversion status")
             return false
         }
         accept(keyring, as: me, settings: settings, deviceRecord: keys.value.deviceRecord, settingsRecord: cids[0])
@@ -433,15 +435,17 @@ extension Drive {
         guard (access.keyring != nil) == (mode == .encrypted) else { throw DriveAccessError.settingsChanged }
         var known = found.known
         for group in found.contents {
-            let restored = await attempt { try await restore(group, known: known, using: access) }
-            switch restored.logged("Convert file contents") {
-            case .success(let uploaded): known.formUnion(uploaded)
-            case .failure(let error) where Self.isMissingBlob(error):
+            try Task.checkCancellation()
+            let uploaded: Set<String>
+            do {
+                uploaded = try await restore(group, known: known, using: access)
+            } catch where Self.isMissingBlob(error) {
                 // A reused chunk was deleted meanwhile. Retry without reuse.
-                let retry = await attempt { try await restore(group, known: [], using: access) }
-                known.formUnion(try retry.logged("Retry conversion without reuse").get())
-            case .failure(let error): throw error
+                try checkCancellation(error)
+                logFailure(error, during: "Convert file contents with reused chunks")
+                uploaded = try await restore(group, known: [], using: access)
             }
+            known.formUnion(uploaded)
             for _ in 0..<((group.version == nil ? 0 : 1) + group.nodes.count) { step() }
         }
         let writes = try conversionWrites(for: found, using: access)
@@ -476,18 +480,21 @@ extension Drive {
     /// Pruning or deletion may race conversion. Only that race permits a retry
     /// and only the specific records that still race may be skipped.
     private func updateSurvivingRecords(_ writes: [SpaceWrite], using access: WritableDrive) async throws {
-        let batch = await attempt { try await apply(writes, using: access) }
-        switch batch.logged("Apply conversion batch") {
-        case .success: return
-        case .failure(let error as XRPCError) where Self.isRace(error): break
-        case .failure(let error): throw error
+        try Task.checkCancellation()
+        do {
+            try await apply(writes, using: access)
+            return
+        } catch let error as XRPCError where Self.isRace(error) {
+            try checkCancellation(error)
+            logFailure(error, during: "Apply conversion batch")
         }
         for write in writes {
-            let single = await attempt { try await apply([write], using: access) }
-            switch single.logged("Apply conversion record") {
-            case .success: continue
-            case .failure(let error as XRPCError) where Self.isRace(error): continue
-            case .failure(let error): throw error
+            try Task.checkCancellation()
+            do {
+                try await apply([write], using: access)
+            } catch let error as XRPCError where Self.isRace(error) {
+                try checkCancellation(error)
+                logFailure(error, during: "Apply conversion record")
             }
         }
     }
@@ -526,6 +533,7 @@ extension Drive {
                 do {
                     try await apply([.create(collection: Lexicon.chunks, rkey: key, value: value)], using: access)
                 } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
+                    try checkCancellation(error)
                     logFailure(error, during: "Create continuation during conversion")
                     try await apply([.update(collection: Lexicon.chunks, rkey: key, value: value)], using: access)
                 }

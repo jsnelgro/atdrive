@@ -670,6 +670,36 @@ final class TestClock: @unchecked Sendable {
         #expect(source.version == "prior" && source.transfer == nil)
     }
 
+    private static func cancelCurrentTask() {
+        withUnsafeCurrentTask { task in task?.cancel() }
+    }
+
+    @Test func cancelledDownloadKeepsTheOriginalAndRemovesItsPartial() async throws {
+        let node = try await upload("replacement", as: "note")
+        let destination = try file("original")
+        let before = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        let download = Task { [laptop] in
+            try await laptop.download(node, to: destination) { done, total in
+                if done == total { Self.cancelCurrentTask() }
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await download.value }
+        #expect(try Data(contentsOf: destination) == Data("original".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == before)
+    }
+
+    @Test func cancellationDuringARacedBatchPreventsSingleRecordRetries() async throws {
+        let kept = try await laptop.createFolder(named: "kept", in: nil)
+        let gone = try await laptop.createFolder(named: "gone", in: nil)
+        try await phone.delete([gone])
+        let requests = pds.count("com.atproto.space.applyWrites")
+        pds.meanwhile { Self.cancelCurrentTask() }
+        let deletion = Task { [laptop] in try await laptop.delete([kept, gone]) }
+        await #expect(throws: CancellationError.self) { try await deletion.value }
+        #expect(pds.count("com.atproto.space.applyWrites") == requests + 1)
+        #expect(try await laptop.tree().nodes[kept.id] == kept)
+    }
+
     @Test func retryingAMixedBatchOnlySkipsTheRacedChange() async throws {
         let old = try await laptop.createFolder(named: "old", in: nil)
         let gone = try await laptop.createFolder(named: "gone", in: nil)
