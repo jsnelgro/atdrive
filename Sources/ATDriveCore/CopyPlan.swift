@@ -44,20 +44,26 @@ struct CopyPlan: Sendable {
     enum Decision {
         case reuse(Node)
         case write(Write)
+        case allocateChild(Drive.CopyOrigin)
     }
 
+    private enum Operation: Sendable {
+        case move
+        case transfer(Transfer, previous: [String: Node])
+    }
+
+    private let operation: Operation
     static let move = CopyPlan()
-    private let transfer: Transfer?
-    let previous: [String: Node]
 
-    private init() {
-        transfer = nil
-        previous = [:]
+    var previous: [String: Node] {
+        guard case .transfer(_, let copies) = operation else { return [:] }
+        return copies
     }
+
+    private init() { operation = .move }
 
     init(_ transfer: Transfer, existing: [Node]) throws {
-        var bySource: [String: Node] = [:]
-        for node in existing {
+        let copies = try existing.reduce(into: [String: Node]()) { bySource, node in
             guard let receipt = node.record.transfer, transfer.accepts(receipt, at: node),
                 bySource[receipt.source] == nil
             else {
@@ -66,12 +72,18 @@ struct CopyPlan: Sendable {
             }
             bySource[receipt.source] = node
         }
-        self.transfer = transfer
-        previous = bySource
+        operation = .transfer(transfer, previous: copies)
     }
 
-    func decide(_ node: Node, in parent: String?, as name: String, nextID: () -> String) throws -> Decision {
-        guard let transfer else { return .write(.fresh) }
+    /// Validate the source, revision and placement before allocating any ID.
+    static func matches(_ copy: Node, source: Node, in parent: String?, as name: String) -> Bool {
+        copy.record.transfer?.sourceRevision == (source.record.version ?? source.cid)
+            && copy.record.kind == source.record.kind && copy.record.parent == parent && copy.name == name
+            && copy.record.size == source.record.size && copy.record.sha256 == source.record.sha256
+    }
+
+    func decide(_ node: Node, in parent: String?, as name: String) throws -> Decision {
+        guard case .transfer(let transfer, let previous) = operation else { return .write(.fresh) }
         let source: String
         switch transfer {
         case .returnFile(_, let mount):
@@ -82,10 +94,7 @@ struct CopyPlan: Sendable {
         }
         let origin = Drive.CopyOrigin(node, operation: transfer.operation, source: source)
         if let copy = previous[source] {
-            if copy.record.transfer?.sourceRevision == origin.revision, copy.record.kind == node.record.kind,
-                copy.record.parent == parent, copy.name == name, copy.record.size == node.record.size,
-                copy.record.sha256 == node.record.sha256
-            {
+            if Self.matches(copy, source: node, in: parent, as: name) {
                 return .reuse(copy)
             }
             // Only a private return home may create another version of a
@@ -95,12 +104,10 @@ struct CopyPlan: Sendable {
             }
             return .write(.replace(Replacement(copy, origin: origin)))
         }
-        let id: String
         switch transfer {
-        case .share: id = node.id
-        case .returnFolder: id = nextID()
-        case .returnFile(let root, _): id = root
+        case .share: return .write(.create(id: node.id, origin: origin))
+        case .returnFolder: return .allocateChild(origin)
+        case .returnFile(let root, _): return .write(.create(id: root, origin: origin))
         }
-        return .write(.create(id: id, origin: origin))
     }
 }

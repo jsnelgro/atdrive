@@ -32,7 +32,9 @@ extension Drive {
                 .create(
                     collection: Lexicon.settings, rkey: Lexicon.settingsKey, value: try stored(settings, with: keyring))
             ])
-        } catch let error as XRPCError where error.error == "RecordAlreadyExists" {}
+        } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
+            logFailure(error, during: "Create initial share settings")
+        }
     }
 
     /// Gives a share (this drive) a new name, for those who open it (`DriveSettings.name`).
@@ -198,23 +200,24 @@ extension JoinedDrive {
     /// private, even if it turns out to belong in the folder.
     @discardableResult
     public func share(_ requested: Node, plain: Bool = false) async throws -> Node {
-        try await share(requested, plain: plain, mayRestart: true)
+        let result = await attempt { try await share(requested, plain: plain, mayRestart: true) }
+        return try result.logged("Share drive item").get()
     }
 
     private func share(_ requested: Node, plain: Bool, mayRestart: Bool) async throws -> Node {
-        var snapshot = try await update(nil)
-        let path = snapshot.tree.path(of: requested).description
+        let initial = try await update(nil)
+        let path = initial.tree.path(of: requested).description
         guard NodeID.split(requested.id).mount == nil else { throw SharingError.nested(path) }
-        guard let node = snapshot.home.tree.nodes[requested.id] else { throw ATDriveError.notFound(path) }
+        guard let node = initial.home.tree.nodes[requested.id] else { throw ATDriveError.notFound(path) }
         guard !node.isMount else { throw SharingError.alreadyShared(path) }
-        guard home.mode != nil else { throw DriveAccessError.notOpened }
-        let encrypted = home.mode == .encrypted && !plain
-        let inside = node.isFolder ? snapshot.home.tree.descendants(of: node.id) : []
+        guard let mode = home.mode else { throw DriveAccessError.notOpened }
+        let encrypted = mode == .encrypted && !plain
+        let inside = node.isFolder ? initial.home.tree.descendants(of: node.id) : []
         guard !inside.contains(where: \.isMount) else { throw SharingError.nested(path) }
-        let parent = snapshot.home.tree.parent(of: node.id)
+        let parent = initial.home.tree.parent(of: node.id)
         let unavailable = ATDriveError.mountUnavailable(
             path: path, why: "the source or pending share couldn't be verified")
-        guard snapshot.home.verified else { throw unavailable }
+        guard initial.home.verified else { throw unavailable }
         func stage(replacing previous: (Node, ShareStage)? = nil) async throws {
             let space = try await Drive.createSpace(
                 client: home.client, owner: owner, key: newShareKey(), encrypted: encrypted,
@@ -222,17 +225,18 @@ extension JoinedDrive {
                 device: home.device, tids: home.tids)
             try await home.stageShare(space, source: node, in: parent, replacing: previous)
         }
-        switch ShareStage.lookup(source: node.id, home: snapshot.home, owner: owner) {
+        let snapshot: JoinedSnapshot
+        switch ShareStage.lookup(source: node.id, home: initial.home, owner: owner) {
         case .new:
             try await stage()
-            snapshot = try await update(snapshot)
+            snapshot = try await update(initial)
         case .legacy(let info, let old):
             // Upgrade a readable pre-marker transfer before any retirement.
             let access = try home.keys.value.writable()
             let recovery = try home.keepPrivate(info, name: node.name, version: old.version, using: access)
             try await home.apply(old.begin(replacing: nil) + [recovery], using: access)
-            snapshot = try await update(snapshot)
-        case .resume: break
+            snapshot = try await update(initial)
+        case .resume: snapshot = initial
         case .unresolved: throw unavailable
         }
         guard snapshot.home.verified,
@@ -261,60 +265,28 @@ extension JoinedDrive {
         }
         let plan = try CopyPlan(
             .share(spaceKey: target.spaceKey), existing: Array(destination.tree.nodes.values))
-        // A delete batch may have succeeded just before an interruption. Keep
-        // those exact copies, but never publish a stale copy of a moved/deleted file.
-        let live = Set(originals.map(\.id))
-        var retired: [String: Node] = [:]
-        var stale =
-            policy == .personal || PublishableShare(destination) == nil
-            || destination.snapshot.settings?.name != node.name
-            || destination.snapshot.settings?.file != !node.isFolder
-        for (id, copy) in plan.previous {
-            guard source.unreadable[id] == nil else { throw unavailable }
-            if live.contains(id), let original = source.nodes[id] {
-                let parent = source.parent(of: id)
-                let expectedParent = id == node.id || parent == node.id ? nil : parent
-                if copy.record.transfer?.sourceRevision != (original.record.version ?? original.cid)
-                    || copy.record.kind != original.record.kind || copy.record.parent != expectedParent
-                    || copy.name != original.name || copy.record.size != original.record.size
-                    || copy.record.sha256 != original.record.sha256
-                {
-                    stale = true
-                }
-            } else if source.nodes[id] != nil {
-                stale = true  // moved outside the source folder
-            } else {
-                // The staged copy may now be the only one. Missing or
-                // unreadable retirement history never proves a user deletion.
-                guard let last = snapshot.home.history.versions(of: id).last else { throw unavailable }
-                switch last.record.change {
-                case .shared where last.record.prev == copy.record.transfer?.sourceRevision:
-                    retired[id] = copy
-                case .deleted:
-                    stale = true
-                default:
-                    throw unavailable
-                }
-            }
-        }
-        if stale {
-            guard mayRestart, retired.isEmpty, let info = mount.record.mount else { throw unavailable }
-            // Never edit a staged draft in place. Even a deleted version may
-            // remain readable through history, chunk records or a change feed.
+        let retired: [Node]
+        switch try Self.resumePlan(
+            for: node, originals: originals, previous: plan.previous, home: snapshot.home, destination: destination,
+            policy: policy, unavailable: unavailable)
+        {
+        case .proceed(let kept):
+            retired = kept
+        case .restart:
+            guard mayRestart, let info = mount.record.mount else { throw unavailable }
+            // Editing a draft in place could publish stale bytes through its history.
             try await stopSharing(info)
             try await stage(replacing: (mount, operation))
             return try await share(requested, plain: plain, mayRestart: false)
         }
-        var copies: [String: Node] = [:]
-        for item in node.isFolder ? source.children(of: node.id) : [node] {
-            _ = try await copy(item, in: source, from: home, to: target, parent: nil, as: item.name, plan: plan) {
-                id, written in copies[id] = written
-            }
+        let roots = (node.isFolder ? source.children(of: node.id) : [node]).map {
+            CopyRequest(node: $0, parent: nil, name: $0.name)
         }
+        let copies = try await copy(roots, in: source, from: home, to: target, plan: plan)
         guard let saved = CompleteSnapshot(try await target.update(destination.snapshot)),
             let ready = PublishableShare(saved), saved.snapshot.settings == destination.snapshot.settings,
             saved.tree.nodes.count == originals.count + retired.count,
-            retired.values.allSatisfy({ saved.tree.nodes[$0.id]?.cid == $0.cid }),
+            retired.allSatisfy({ saved.tree.nodes[$0.id]?.cid == $0.cid }),
             Self.verifiedCopies(originals, copies, in: saved.tree),
             let revision = snapshot.home.revision, try await home.latestRevision() == revision
         else {
@@ -327,6 +299,47 @@ extension JoinedDrive {
         try await home.finishTransfer(
             removing: node, publishing: mount, in: parent, as: node.name, completion: .share(ready, operation))
         return try await current(mount)
+    }
+
+    private enum ResumePlan {
+        case proceed(retired: [Node])
+        case restart
+    }
+
+    /// Once any source node has been retired, its staged copy may be the only
+    /// surviving version. A stale draft can then neither be published nor restarted.
+    private static func resumePlan(
+        for node: Node, originals: [Node], previous: [String: Node], home: DriveSnapshot,
+        destination: CompleteSnapshot, policy: SpacePolicy, unavailable: ATDriveError
+    ) throws -> ResumePlan {
+        let source = home.tree
+        let live = Set(originals.map(\.id))
+        let retired: [Node] = try previous.compactMap { id, copy in
+            guard source.unreadable[id] == nil else { throw unavailable }
+            guard source.nodes[id] == nil else { return nil }
+            guard let last = home.history.versions(of: id).last else { throw unavailable }
+            switch last.record.change {
+            case .shared where last.record.prev == copy.record.transfer?.sourceRevision: return copy
+            case .deleted: return nil
+            default: throw unavailable
+            }
+        }
+        // The share plan validated that staged IDs match their source IDs.
+        let retiredIDs = Set(retired.map(\.id))
+        let unchanged = previous.allSatisfy { id, copy in
+            guard let original = source.nodes[id] else { return retiredIDs.contains(id) }
+            let parent = source.parent(of: id)
+            let expectedParent = id == node.id || parent == node.id ? nil : parent
+            return live.contains(id) && CopyPlan.matches(copy, source: original, in: expectedParent, as: original.name)
+        }
+        let settings = destination.snapshot.settings
+        guard policy != .personal, PublishableShare(destination) != nil,
+            settings?.name == node.name, settings?.file == (!node.isFolder), unchanged
+        else {
+            guard retired.isEmpty else { throw unavailable }
+            return .restart
+        }
+        return .proceed(retired: retired)
     }
 
     private static func verifiedCopies(_ originals: [Node], _ copies: [String: Node], in tree: DriveTree) -> Bool {
@@ -342,6 +355,11 @@ extension JoinedDrive {
     /// back into the drive as an ordinary file or folder. The private source and its keys
     /// stay recoverable in case an owner device writes after the final revision check.
     public func unshare(_ mount: Node) async throws {
+        let result = await attempt { try await revokeAndRestore(mount) }
+        try result.logged("Unshare drive item").get()
+    }
+
+    private func revokeAndRestore(_ mount: Node) async throws {
         let mount = try await current(mount)
         guard mount.isMount, let info = mount.record.mount else { throw SharingError.notShared(mount.name) }
         guard info.owner == owner else { throw SharingError.notYours(mount.name) }
@@ -371,7 +389,8 @@ extension JoinedDrive {
     /// back.
     func stopSharing(_ info: MountInfo) async throws {
         // Who has it, for taking their invites back: the member list goes with the policy.
-        let members = (try? await home.client.listMembers(info.space)) ?? []
+        let listed = await attempt { try await home.client.listMembers(info.space) }
+        let members = (try? listed.logged("List invitees before revoking access").get()) ?? []
         try await home.client.updateSpace(info.space, policy: .personal)
         await withdrawInvites(members.map(\.did), from: info.space)
         let share = Drive(client: home.client, owner: owner, space: info.space)
@@ -431,9 +450,15 @@ extension JoinedDrive {
         var shares: [OwnShare] = []
         for (id, state) in snapshot.mounts.sorted(by: { $0.key < $1.key }) where !state.readOnly {
             guard let mount = snapshot.tree.nodes[id] else { continue }
-            let policy = try? await home.client.getSpacePolicy(state.space)
-            var members: [SpaceMember] = []
-            if case .members? = policy { members = (try? await home.client.listMembers(state.space)) ?? [] }
+            let policyResult = await attempt { try await home.client.getSpacePolicy(state.space) }
+            let policy = try? policyResult.logged("Read share policy").get()
+            let members: [SpaceMember]
+            if case .members? = policy {
+                let listed = await attempt { try await home.client.listMembers(state.space) }
+                members = (try? listed.logged("List share members").get()) ?? []
+            } else {
+                members = []
+            }
             shares.append(
                 OwnShare(
                     mount: mount, path: snapshot.tree.path(of: mount), space: state.space, mode: state.mode,
@@ -493,36 +518,31 @@ extension JoinedDrive {
                 throw ATDriveError.mountUnavailable(path: mount.name, why: "the unfinished copy changed")
             }
         }
-        let plan: CopyPlan
-        if file == nil {
-            plan = try CopyPlan(.returnFolder(root: operation), existing: previous)
+        func joinedNode(_ node: Node) -> Node {
+            Node(id: NodeID.join(mount.id, node.id), cid: node.cid, record: node.record)
+        }
+        let root: Node
+        let copies: [String: Node]
+        if let file {
+            let plan = try CopyPlan(.returnFile(root: operation, mount: mount.id), existing: pending)
+            let request = CopyRequest(node: joinedNode(file), parent: parent, name: name)
+            copies = try await copy([request], in: joined, from: share, to: home, plan: plan)
+            guard let copied = copies[file.id] else { throw ATDriveError.integrity("missing restored file") }
+            root = copied
+        } else {
+            let plan = try CopyPlan(.returnFolder(root: operation), existing: previous)
             guard plan.previous.keys.allSatisfy({ source.tree.nodes[$0] != nil }) else {
                 throw ATDriveError.mountUnavailable(path: mount.name, why: "a copied item left the share")
             }
-        } else {
-            plan = try CopyPlan(.returnFile(root: operation, mount: mount.id), existing: pending)
-        }
-        var copies: [String: Node] = [:]
-        func copyBack(_ node: Node, into folder: String?, as name: String) async throws -> Node {
-            let global = Node(id: NodeID.join(mount.id, node.id), cid: node.cid, record: node.record)
-            return try await copy(
-                global, in: joined, from: share, to: home, parent: folder, as: name, plan: plan
-            ) { id, written in copies[id] = written }
-        }
-        let root: Node
-        if let file {
-            root = try await copyBack(file, into: parent, as: name)
-        } else {
             if let existing {
                 root = existing
             } else {
+                let origin = Drive.CopyOrigin(mount, operation: operation, source: mount.id)
                 root = try await home.writeCopy(
-                    of: .folder, in: parent, as: name,
-                    to: .create(id: operation, origin: Drive.CopyOrigin(mount, operation: operation, source: mount.id)))
+                    of: .folder, in: parent, as: name, to: .create(id: operation, origin: origin))
             }
-            for child in top {
-                _ = try await copyBack(child, into: root.id, as: child.name)
-            }
+            let roots = top.map { CopyRequest(node: joinedNode($0), parent: root.id, name: $0.name) }
+            copies = try await copy(roots, in: joined, from: share, to: home, plan: plan)
         }
 
         let destination = try await home.update(snapshot.home)

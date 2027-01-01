@@ -756,44 +756,40 @@ public final class JoinedDrive: Sendable {
     /// it.
     @discardableResult
     public func move(_ node: Node, to parent: String?, as name: String) async throws -> Node {
-        try await moveWithReplacements(node, to: parent, as: name) { self.latest.value?.tree ?? DriveTree([]) }.node
+        let result = await attempt { try await move(node, to: parent, as: name, scope: .allowCopy) }
+        return try result.logged("Move drive node").get()
     }
 
-    /// A sync move may never recursively copy a source tree. Its children
-    /// have separate decisions about their contents, visibility and deletion.
+    /// Sync handles each child independently. It must never recursively publish a source tree.
     func moveWithinSpace(_ node: Node, to parent: String?, as name: String) async throws -> Node {
-        try await moveWithReplacements(node, to: parent, as: name, currentTree: nil).node
+        try await move(node, to: parent, as: name, scope: .sameSpace)
     }
 
-    /// Supplying a tree permits a cross-space copy. Resolve it lazily, only
-    /// after checking both spaces and the type of the node.
-    func moveWithReplacements(
-        _ node: Node, to parent: String?, as name: String, currentTree: (() -> DriveTree)?
-    ) async throws -> (node: Node, replacements: [String: Node]) {
+    private enum MoveScope { case sameSpace, allowCopy }
+
+    private func move(_ node: Node, to parent: String?, as name: String, scope: MoveScope) async throws -> Node {
         if node.isMount, let info = node.record.mount, info.owner != owner {
             let shown = latest.value?.tree.nodes[node.id]?.name ?? node.name
             guard name == shown else { throw SharingError.notYoursToRename(shown) }
         }
-        let (source, local, sourceMount) = try self.local(node, writing: true)
+        let (source, local, _) = try self.local(node, writing: true)
         let (target, localParent, targetMount) = try place(parent, path: name)
         if source === target {
             let moved = global(try await source.move(local, to: localParent, as: name), in: targetMount)
             if node.isMount, node.record.mount?.owner == owner { await nameShare(node.id, name) }
-            return (node.isMount ? view(of: moved) : moved, [:])
+            return node.isMount ? view(of: moved) : moved
         }
-        guard let currentTree else { throw ATDriveError.integrity("a sync move cannot cross spaces") }
+        guard case .allowCopy = scope else { throw ATDriveError.integrity("a sync move cannot cross spaces") }
         guard !node.isMount else { throw SharingError.nested(name) }
-        let tree = node.isFolder ? currentTree() : DriveTree([node])
+        let tree = node.isFolder ? (latest.value?.tree ?? DriveTree([])) : DriveTree([node])
         let inside = node.isFolder ? tree.descendants(of: node.id) : []
         guard !inside.contains(where: \.isMount) else { throw SharingError.nested(name) }
         let doomed = try (inside + [node]).map { try self.local($0, writing: true).1 }
-        var replacements: [String: Node] = [:]
-        let copied = try await copy(node, in: tree, from: source, to: target, parent: localParent, as: name) {
-            original, written in
-            replacements[NodeID.join(sourceMount, original)] = self.global(written, in: targetMount)
-        }
+        let root = CopyRequest(node: node, parent: localParent, name: name)
+        let copies = try await copy([root], in: tree, from: source, to: target, plan: .move)
+        guard let copied = copies[local.id] else { throw ATDriveError.integrity("missing moved root") }
         try await source.delete(doomed)
-        return (global(copied, in: targetMount), replacements)
+        return global(copied, in: targetMount)
     }
 
     /// A share of this account's gets `name` in its space too, so everyone who has it sees it
@@ -805,37 +801,38 @@ public final class JoinedDrive: Sendable {
         else { return }
         if let file = JoinedSnapshot.sharedFile(state) {
             guard file.name != name else { return }
-            _ = try? await share.move(file, to: nil, as: name)
+            _ = await attempt { try await share.move(file, to: nil, as: name) }.logged("Rename shared file")
         } else if snapshot.settings?.name != name {
-            try? await share.rename(to: name)
+            _ = await attempt { try await share.rename(to: name) }.logged("Rename shared folder")
         }
     }
 
-    /// Copies a node (with everything in it) into another of the account's spaces, as new nodes.
-    /// Chunks are reused between spaces of the same mode; between an encrypted and a plain one,
-    /// files are downloaded and uploaded again in the target's form.
+    struct CopyRequest {
+        let node: Node
+        let parent: String?
+        let name: String
+    }
+
+    /// Return a complete index only after every write succeeds. Keep traversal state
+    /// local to this pass, never in a caller's callback or across retries.
     func copy(
-        _ node: Node, in tree: DriveTree, from source: Drive, to target: Drive, parent: String?, as name: String,
-        plan: CopyPlan = .move,
-        copied: (String, Node) -> Void = { _, _ in }
-    ) async throws -> Node {
-        let local = try self.local(node, writing: false).1
-        let written: Node
-        switch try plan.decide(local, in: parent, as: name, nextID: { target.tids.next() }) {
-        case .reuse(let previous):
-            written = previous
-        case .write(let destination):
-            written = try await target.writeCopy(of: .node(local, from: source), in: parent, as: name, to: destination)
-        }
-        if node.isFolder {
-            for child in tree.children(of: node.id) {
-                _ = try await copy(
-                    child, in: tree, from: source, to: target, parent: written.id, as: child.name,
-                    plan: plan, copied: copied)
+        _ roots: [CopyRequest], in tree: DriveTree, from source: Drive, to target: Drive, plan: CopyPlan
+    ) async throws -> [String: Node] {
+        var pending = Array(roots.reversed())
+        var copies: [String: Node] = [:]
+        while let request = pending.popLast() {
+            let original = try local(request.node, writing: false).1
+            let decision = try plan.decide(original, in: request.parent, as: request.name)
+            let written = try await target.perform(decision, copying: original, from: source, at: request)
+            copies[original.id] = written
+            if request.node.isFolder {
+                let children = tree.children(of: request.node.id)
+                pending.append(contentsOf: children.reversed().lazy.map {
+                    CopyRequest(node: $0, parent: written.id, name: $0.name)
+                })
             }
         }
-        copied(local.id, written)
-        return written
+        return copies
     }
 
     @discardableResult
@@ -967,5 +964,20 @@ public final class JoinedDrive: Sendable {
         let (mount, rkey) = NodeID.split(id)
         guard let mount else { return (home, rkey) }
         return opened.value[mount].map { ($0.drive, rkey) }
+    }
+}
+
+private extension Drive {
+    func perform(
+        _ decision: CopyPlan.Decision, copying original: Node, from source: Drive, at request: JoinedDrive.CopyRequest
+    ) async throws -> Node {
+        let write: CopyPlan.Write
+        switch decision {
+        case .reuse(let previous): return previous
+        case .write(let destination): write = destination
+        case .allocateChild(let origin): write = .create(id: tids.next(), origin: origin)
+        }
+        return try await writeCopy(
+            of: .node(original, from: source), in: request.parent, as: request.name, to: write)
     }
 }

@@ -436,9 +436,11 @@ struct Restoration {
             skip(id, .unreadable)
             return
         }
-        var name = target.name
-        if let holder = taken[parent]?[name], holder != id {
+        let name: String
+        if let holder = taken[parent]?[target.name], holder != id {
             name = ConflictName.make(for: target.name) { taken[parent]?[$0] != nil }
+        } else {
+            name = target.name
         }
         if let current = tree.nodes[id] {
             var record = current.record
@@ -479,8 +481,8 @@ struct Restoration {
     /// Writes the changes, folders first.
     func commit() async throws -> Drive.RestoreResult {
         let (written, raced) = try await drive.commit(changes)
-        var reasons = reasons
-        for change in raced { reasons[change.node] = .changedElsewhere }
-        return Drive.RestoreResult(restored: written, skipped: skipped + raced.map(\.node), reasons: reasons)
+        let conflicts = raced.map { ($0.node, Drive.RestoreResult.Skip.changedElsewhere) }
+        let outcomes = reasons.merging(conflicts) { _, conflict in conflict }
+        return Drive.RestoreResult(restored: written, skipped: skipped + raced.map(\.node), reasons: outcomes)
     }
 }

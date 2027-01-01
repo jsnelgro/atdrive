@@ -651,6 +651,44 @@ final class TestClock: @unchecked Sendable {
         }
     }
 
+    @Test func copyingStartsFreshHistoryWhileMovingKeepsTheContentVersion() throws {
+        let chunk = ChunkRef(blob: BlobRef(cid: "chunk", mimeType: "application/octet-stream", size: 4))
+        let original = NodeRecord(
+            name: "source", parent: "old", kind: .file, size: 4, sha256: "digest", chunks: [chunk],
+            createdAt: Self.start, modifiedAt: Self.start)
+        let (source, parts) = original.stamped(version: "prior", origin: nil, newContents: true, chunkLimit: 1)
+        let origin = Drive.CopyOrigin(Node(id: "source", cid: "cid", record: source), operation: "op", source: "s")
+        let (moved, reused) = source.stamped(version: "moved", origin: nil, newContents: false, chunkLimit: 1)
+        let copy = NodeRecord(copying: source, in: "new", as: "copy")
+        let (written, inline) = copy.stamped(version: "fresh", origin: origin, newContents: true, chunkLimit: 4096)
+        #expect(parts == [[chunk]])
+        #expect(moved.contentsFrom == "prior" && moved.continuations == 1 && reused.isEmpty)
+        #expect(copy.createdAt == original.createdAt && copy.modifiedAt == original.modifiedAt)
+        #expect(copy.version == nil && copy.contentsFrom == nil && copy.continuations == nil)
+        #expect(written.contentsFrom == "fresh" && written.continuations == nil && inline.isEmpty)
+        #expect(written.transfer == origin.receipt(version: "fresh"))
+        #expect(source.version == "prior" && source.transfer == nil)
+    }
+
+    @Test func retryingAMixedBatchOnlySkipsTheRacedChange() async throws {
+        let old = try await laptop.createFolder(named: "old", in: nil)
+        let gone = try await laptop.createFolder(named: "gone", in: nil)
+        try await phone.delete([gone])
+        let additions = ["first", "second"].map { name in
+            laptop.change(
+                .create, node: TID.next(), record: NodeRecord(name: name, parent: nil, kind: .folder), prev: nil)
+        }
+        let result = try await laptop.commit([
+            .write(additions[0]), laptop.removal(of: gone, recordedAs: .deleted),
+            laptop.removal(of: old, recordedAs: .deleted), .write(additions[1]),
+        ])
+        let tree = try await laptop.tree()
+        #expect(result.skipped.map(\.node) == [gone.id])
+        #expect(result.written.map(\.id) == additions.map(\.node))
+        #expect(result.written.allSatisfy { tree.nodes[$0.id] == $0 })
+        #expect(tree.nodes[old.id] == nil)
+    }
+
     @Test func mixedBatchReturnsOnlyLiveNodesAndPreservesRemovalReasons() async throws {
         let deleted = try await laptop.createFolder(named: "gone", in: nil)
         let shared = try await laptop.createFolder(named: "shared", in: nil)

@@ -144,7 +144,8 @@ extension JoinedDrive {
     /// Private spaces kept for reconciliation, including incomplete stages.
     /// No address, keys or public URL is needed to select one.
     public func privateShares() async throws -> [(id: String, name: String)] {
-        try await recoveries().map { ($0.id, $0.record.name) }
+        let result = await attempt { try await recoveries() }
+        return try result.logged("List private shares").get().map { ($0.id, $0.record.name) }
     }
 
     /// A restored or second mount has a different version and may have no
@@ -173,32 +174,39 @@ extension JoinedDrive {
 
     private func recoveries(in snapshot: DriveSnapshot) async throws -> [(id: String, record: ShareRecovery)] {
         guard snapshot.verified else { throw DriveAccessError.damaged("home drive") }
-        var expected = Set(
+        let expected = Set(
             snapshot.repo.records[Lexicon.settings]?.keys.filter { $0.hasPrefix(ShareRecovery.prefix) } ?? [])
         guard !expected.isEmpty else { return [] }
-        var records: [(id: String, record: ShareRecovery)] = []
+        var records: [String: ShareRecovery] = [:]
         var cursor: String?
         repeat {
             let page = try await home.client.listRawSpaceRecords(
                 space: home.space, repo: owner, collection: Lexicon.settings, cursor: cursor)
             for item in page.records where item.rkey.hasPrefix(ShareRecovery.prefix) {
-                guard expected.remove(item.rkey) != nil,
+                guard expected.contains(item.rkey), records[item.rkey] == nil,
                     item.cid == snapshot.repo.cid(Lexicon.settings, item.rkey),
                     let record = home.read(
                         item.value, as: ShareRecovery.self, collection: Lexicon.settings, rkey: item.rkey)
                 else { throw DriveAccessError.damaged("private share") }
-                records.append((String(item.rkey.dropFirst(ShareRecovery.prefix.count)), record))
+                records[item.rkey] = record
             }
             cursor = page.records.isEmpty ? nil : page.cursor
         } while cursor != nil
         // A truncated listing cannot prove that access is safe to grant.
-        guard expected.isEmpty else { throw DriveAccessError.damaged("private share") }
-        return records.sorted { $0.id < $1.id }
+        guard records.count == expected.count else { throw DriveAccessError.damaged("private share") }
+        return records.map { key, value in
+            (id: String(key.dropFirst(ShareRecovery.prefix.count)), record: value)
+        }.sorted { $0.id < $1.id }
     }
 
     /// Downloads into a new, private directory. Never re-grant access to an
     /// abandoned stage or overwrite the copy the user already has.
     public func recoverPrivateShare(_ id: String, into folder: URL) async throws -> URL {
+        let result = await attempt { try await restorePrivateShare(id, into: folder) }
+        return try result.logged("Recover private share").get()
+    }
+
+    private func restorePrivateShare(_ id: String, into folder: URL) async throws -> URL {
         guard let record = try await recoveries().first(where: { $0.id == id })?.record else {
             throw ATDriveError.notFound(id)
         }
@@ -219,15 +227,24 @@ extension JoinedDrive {
             at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         // Install cleanup only after exclusive creation succeeds. A failed
         // download never touches a pre-existing file in the chosen folder.
-        var complete = false
-        defer {
-            if !complete { try? FileManager.default.removeItem(at: destination) }
-        }
-        // Download only the exact snapshot checked above. Another owner may
-        // still be writing. Never collapse duplicate names on the local disk.
         let root = destination.appendingPathComponent(record.name)
+        let download = await attempt {
+            try await restoreContents(of: source, using: drive, singleFile: settings.file, to: root)
+        }
+        if case .failure = download {
+            Result { try FileManager.default.removeItem(at: destination) }.logged("Remove incomplete private recovery")
+        }
+        try download.get()
+        return root
+    }
+
+    /// Download only the checked snapshot. Another owner may still be writing.
+    /// Never collapse duplicate names on the local disk.
+    private func restoreContents(of source: CompleteSnapshot, using drive: Drive, singleFile: Bool, to root: URL)
+        async throws
+    {
         let top = source.tree.children(of: nil)
-        if settings.file, let file = top.first, !file.isFolder, source.tree.nodes.count == 1 {
+        if singleFile, let file = top.first, !file.isFolder, source.tree.nodes.count == 1 {
             try await drive.download(file, to: root)
         } else {
             func restore(_ nodes: [Node], to parent: URL) async throws {
@@ -247,7 +264,5 @@ extension JoinedDrive {
             }
             try await restore(top, to: root)
         }
-        complete = true
-        return root
     }
 }

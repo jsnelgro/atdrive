@@ -141,6 +141,39 @@ public struct NodeRecord: Codable, Sendable, Equatable {
         self.modifiedAt = modifiedAt.map(Timestamp.format)
     }
 
+    init(copying source: NodeRecord, in parent: String?, as name: String, converted: Drive.StoredContents? = nil) {
+        self.name = name
+        self.parent = parent
+        kind = source.kind
+        size = converted?.size ?? source.size
+        sha256 = converted?.sha256 ?? source.sha256
+        chunks = converted?.chunks ?? source.chunks
+        createdAt = source.createdAt
+        modifiedAt = source.modifiedAt
+        mount = source.mount
+    }
+
+    /// Derive the history pointer, receipt and continuation records together.
+    func stamped(version: String, origin: Drive.CopyOrigin?, newContents: Bool, chunkLimit: Int)
+        -> (Self, [[ChunkRef]])
+    {
+        var next = self
+        next.version = version
+        next.transfer = origin?.receipt(version: version) ?? transfer
+        guard kind == .file else {
+            next.contentsFrom = nil
+            next.continuations = nil
+            next.continuationsFrom = nil
+            return (next, [])
+        }
+        guard newContents || contentsFrom == nil else { return (next, []) }
+        let parts = Drive.continuationParts(of: chunks ?? [], limit: chunkLimit)
+        next.contentsFrom = version
+        next.continuations = parts.isEmpty ? nil : parts.count
+        next.continuationsFrom = nil
+        return (next, parts)
+    }
+
     public var modifiedDate: Date? { modifiedAt.flatMap(Timestamp.parse) }
     public var createdDate: Date? { Timestamp.parse(createdAt) }
 }
@@ -343,7 +376,7 @@ public struct DriveSettings: Codable, Sendable, Equatable {
     /// Shares only: it's one file (the space holds just that file), shown as the file rather than
     /// a folder (`JoinedSnapshot.join`).
     public enum ShareKind: Sendable { case file, folder, unspecified }
-    public private(set) var shareKind: ShareKind
+    public let shareKind: ShareKind
     public var file: Bool { shareKind == .file }
 
     public init(
