@@ -196,8 +196,13 @@ extension JoinedDrive {
     /// private, even if it turns out to belong in the folder.
     @discardableResult
     public func share(_ requested: Node, plain: Bool = false) async throws -> Node {
-        let result = await attempt { try await share(requested, plain: plain, mayRestart: true) }
-        return try result.logged("Share drive item").get()
+        do {
+            try Task.checkCancellation()
+            return try await share(requested, plain: plain, mayRestart: true)
+        } catch {
+            logFailure(error, during: "Share drive item")
+            throw error
+        }
     }
 
     private func share(_ requested: Node, plain: Bool, mayRestart: Bool) async throws -> Node {
@@ -351,8 +356,13 @@ extension JoinedDrive {
     /// back into the drive as an ordinary file or folder. The private source and its keys
     /// stay recoverable in case an owner device writes after the final revision check.
     public func unshare(_ mount: Node) async throws {
-        let result = await attempt { try await revokeAndRestore(mount) }
-        try result.logged("Unshare drive item").get()
+        do {
+            try Task.checkCancellation()
+            try await revokeAndRestore(mount)
+        } catch {
+            logFailure(error, during: "Unshare drive item")
+            throw error
+        }
     }
 
     private func revokeAndRestore(_ mount: Node) async throws {
@@ -384,16 +394,25 @@ extension JoinedDrive {
     /// drops members and `publicRead`), its member and link records gone, and its invites taken
     /// back.
     func stopSharing(_ info: MountInfo) async throws {
-        // Who has it, for taking their invites back: the member list goes with the policy.
-        let listed = await attempt { try await home.client.listMembers(info.space) }
-        let members = listed.optionalValue("List invitees before revoking access") ?? []
+        // Revocation takes priority over inbox cleanup. Changing the policy drops the list,
+        // so remember invitees first if available. A retry may already be personal.
+        try Task.checkCancellation()
+        let invitees: [String]?
+        do {
+            invitees = try await home.client.listMembers(info.space).map(\.did)
+        } catch {
+            try checkCancellation(error)
+            logFailure(error, during: "List invitees before revoking access")
+            invitees = nil
+        }
+        try Task.checkCancellation()
         try await home.client.updateSpace(info.space, policy: .personal)
-        await withdrawInvites(members.map(\.did), from: info.space)
         let share = Drive(client: home.client, owner: owner, space: info.space)
         let records = try await shareRecords(share)
         if !records.isEmpty {
             try await share.apply(records.map { .delete(collection: $0.collection, rkey: $0.rkey) })
         }
+        if let invitees { try await withdrawInvites(invitees, from: info.space) }
     }
 
     /// The member and link records in a share.
@@ -441,26 +460,41 @@ extension JoinedDrive {
         return drive
     }
 
-    /// This account's shares, with their members and whether they have a link.
+    /// Return only confirmed policies and membership. Callers use this to decide when a
+    /// share has no remaining readers, so a failed lookup must reach the caller.
     public func ownShares(in snapshot: JoinedSnapshot) async throws -> [OwnShare] {
-        var shares: [OwnShare] = []
-        for (id, state) in snapshot.mounts.sorted(by: { $0.key < $1.key }) where !state.readOnly {
-            guard let mount = snapshot.tree.nodes[id] else { continue }
-            let policyResult = await attempt { try await home.client.getSpacePolicy(state.space) }
-            let policy = policyResult.optionalValue("Read share policy")
-            let members: [SpaceMember]
-            if case .members? = policy {
-                let listed = await attempt { try await home.client.listMembers(state.space) }
-                members = listed.optionalValue("List share members") ?? []
-            } else {
-                members = []
+        try await ownShares(in: snapshot, matching: Set(snapshot.mounts.keys))
+    }
+
+    /// A command acting on one item should not depend on unrelated shares being reachable.
+    public func ownShares(in snapshot: JoinedSnapshot, matching ids: Set<String>) async throws -> [OwnShare] {
+        do {
+            try Task.checkCancellation()
+            var shares: [OwnShare] = []
+            for id in ids.sorted() {
+                guard let state = snapshot.mounts[id], !state.readOnly, let mount = snapshot.tree.nodes[id] else {
+                    continue
+                }
+                let path = snapshot.tree.path(of: mount)
+                let policy = try await home.client.getSpacePolicy(state.space)
+                try Task.checkCancellation()
+                let members: [SpaceMember]
+                switch policy {
+                case .personal: members = []
+                case .members:
+                    members = try await home.client.listMembers(state.space)
+                    try Task.checkCancellation()
+                case .other:
+                    throw ATDriveError.mountUnavailable(path: path.description, why: "unknown sharing policy")
+                }
+                shares.append(OwnShare(
+                    mount: mount, path: path, space: state.space, mode: state.mode, policy: policy, members: members))
             }
-            shares.append(
-                OwnShare(
-                    mount: mount, path: snapshot.tree.path(of: mount), space: state.space, mode: state.mode,
-                    policy: policy, members: members))
+            return shares
+        } catch {
+            logFailure(error, during: "Read share access")
+            throw error
         }
-        return shares
     }
 
     /// Ends all sharing, for switching the drive's encryption (PLAN.md, "Encrypted and plain

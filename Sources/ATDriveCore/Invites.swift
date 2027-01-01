@@ -156,7 +156,14 @@ extension JoinedDrive {
         }
 
         let sharingKeys = snapshot.settings?.sharingKeyPair(encrypted: home.mode == .encrypted)
-        let verified = (try? await verifiedKeys()) ?? [:]
+        let verified: [String: Data]
+        do {
+            verified = try await verifiedKeys()
+        } catch {
+            try checkCancellation(error)
+            logFailure(error, during: "Read verified invite keys")
+            verified = [:]
+        }
         var pending: [PendingShare] = []
         for (sender, invite) in invites {
             var share = PendingShare(
@@ -169,6 +176,8 @@ extension JoinedDrive {
                 share.isFile = opened.isFile
                 share.mode = opened.mode
             } catch {
+                try checkCancellation(error)
+                logFailure(error, during: "Open pending share")
                 if let problem = SpaceAccessProblem(error), problem == .notShared || problem == .deleted {
                     continue  // taken back, or gone: an invite left behind
                 }
@@ -206,6 +215,8 @@ extension JoinedDrive {
             do {
                 next.senders[writer.did] = (writer.rev, try await invites(from: writer.did, state.credentials, access))
             } catch {
+                try checkCancellation(error)
+                logFailure(error, during: "Read incoming invites")
                 readAll = false  // asked about again next time; what was read before stays
             }
         }
@@ -272,15 +283,18 @@ extension JoinedDrive {
     /// Tells people a share of this account's is waiting for them: an invite in each one's inbox.
     /// Sent again, it's written again (which tells their PDS again). Returns who couldn't be told:
     /// they're still members, and can open it from its link.
-    func invite(_ dids: [String], to space: String) async -> [InviteFailure] {
+    func invite(_ dids: [String], to space: String) async throws -> [InviteFailure] {
         guard let key = XRPCClient.spaceParts(space)?.key else { return [] }
         var failures: [InviteFailure] = []
         for did in dids {
+            try Task.checkCancellation()
             do {
                 try await home.client.putSpaceRecord(
                     space: XRPCClient.inbox(of: did), repo: owner, collection: Lexicon.invite, rkey: key,
                     record: InviteRecord(space: space))
             } catch {
+                logFailure(error, during: "Send share invite")
+                try checkCancellation(error)
                 failures.append(InviteFailure(did: did, reason: Self.describeInviteFailure(error)))
             }
         }
@@ -289,12 +303,18 @@ extension JoinedDrive {
 
     /// Takes invites back (people taken off a share, or it isn't shared any more). Best effort: an
     /// invite left behind names a share they can't open, which isn't shown.
-    func withdrawInvites(_ dids: [String], from space: String) async {
+    func withdrawInvites(_ dids: [String], from space: String) async throws {
         guard let key = XRPCClient.spaceParts(space)?.key else { return }
         for did in dids {
-            _ = try? await home.client.applySpaceWrites(
-                space: XRPCClient.inbox(of: did), repo: owner,
-                writes: [.delete(collection: Lexicon.invite, rkey: key)])
+            try Task.checkCancellation()
+            do {
+                _ = try await home.client.applySpaceWrites(
+                    space: XRPCClient.inbox(of: did), repo: owner,
+                    writes: [.delete(collection: Lexicon.invite, rkey: key)])
+            } catch {
+                logFailure(error, during: "Withdraw share invite")
+                try checkCancellation(error)
+            }
         }
     }
 

@@ -144,6 +144,23 @@ import Testing
         #expect(!pds.exists(space.space))
     }
 
+    @Test func cancellingAMountRefreshKeepsTheOpenDrive() async throws {
+        let (_, mount) = try await mountSpace("shared")
+        let snapshot = try await joined.update(nil)
+        let opened = try #require(joined.drive(ofMount: mount.id))
+        pds.resetCounts()
+        // The first change feed is home's. Cancel the second inside the transport.
+        pds.latency = .milliseconds(1)
+        pds.onRequest = { [weak pds] method in
+            guard method == "com.atproto.space.listRepoOps", pds?.count(method) == 1 else { return }
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let refresh = Task { [joined] in try await joined.update(snapshot) }
+        await #expect(throws: CancellationError.self) { _ = try await refresh.value }
+        #expect(joined.drive(ofMount: mount.id) === opened)
+        #expect(joined.latestSnapshot?.mounts[mount.id]?.problem == nil)
+    }
+
     @Test func eachSpaceFollowsItsOwnChangeFeed() async throws {
         let (space, mount) = try await mountSpace("shared")
         var snapshot = try await joined.update(nil)

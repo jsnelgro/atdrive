@@ -458,11 +458,13 @@ public final class JoinedDrive: Sendable {
         for node in mountNodes {
             guard let info = node.record.mount else { continue }
             let previous = snapshot?.mounts[node.id].flatMap { $0.space == info.space ? $0 : nil }
-            mounts[node.id] = await updateMount(
+            try Task.checkCancellation()
+            mounts[node.id] = try await updateMount(
                 node.id, info: info, previous: previous, sharingKeys: sharingKeys, now: now)
         }
         opened.update { $0 = $0.filter { mounts[$0.key] != nil } }
-        let spaces = await updateSpaces(snapshot?.spaces)
+        let spaces = try await updateSpaces(snapshot?.spaces)
+        try Task.checkCancellation()
         let joined = JoinedSnapshot(home: home, mounts: mounts, spaces: spaces)
         latest.update { $0 = joined }
         return joined
@@ -470,7 +472,7 @@ public final class JoinedDrive: Sendable {
 
     /// The Spaces folder now: read again, unless it just was. If it can't be, what was read
     /// before stays, with why.
-    private func updateSpaces(_ previous: SpacesFolder?) async -> SpacesFolder? {
+    private func updateSpaces(_ previous: SpacesFolder?) async throws -> SpacesFolder? {
         guard let settings = spacesSettings.value, let access else { return nil }
         var folder = previous ?? SpacesFolder(settings: settings)
         if folder.settings == settings, let readAt = folder.readAt, Date().timeIntervalSince(readAt) < Self.spacesReuse
@@ -490,6 +492,8 @@ public final class JoinedDrive: Sendable {
             folder.tree = read.tree
             folder.problem = nil
         } catch {
+            try checkCancellation(error)
+            logFailure(error, during: "Refresh Spaces folder")
             folder.problem = String(describing: error)
         }
         folder.readAt = Date()
@@ -509,7 +513,7 @@ public final class JoinedDrive: Sendable {
 
     private func updateMount(
         _ id: String, info: MountInfo, previous: MountState?, sharingKeys: SharingKeyPair?, now: Date
-    ) async -> MountState {
+    ) async throws -> MountState {
         let readOnly = info.owner != owner
         var state = previous ?? MountState(info: info, readOnly: readOnly)
         state.info = info
@@ -552,6 +556,8 @@ public final class JoinedDrive: Sendable {
             state.snapshot = snapshot
             state.problem = nil
         } catch {
+            try checkCancellation(error)
+            logFailure(error, during: "Refresh mounted space")
             opened.update { $0[id] = nil }
             if let access = SpaceAccessProblem(error) {
                 state.problem = .access(access)
@@ -613,7 +619,14 @@ public final class JoinedDrive: Sendable {
                 space: info.space, owner: info.owner, linkKey: linkKey.data, client: client)
         }
         guard let sharingKeys else { throw SharingError.linkKeyMissing }
-        let verified = try? await verifiedKeys()[info.owner]
+        let verified: Data?
+        do {
+            verified = try await verifiedKeys()[info.owner]
+        } catch {
+            try checkCancellation(error)
+            logFailure(error, during: "Read verified owner key")
+            verified = nil
+        }
         return try await MemberKeys.keyring(
             space: info.space, owner: info.owner, me: owner, keys: sharingKeys, client: client,
             resolver: access?.resolver, verifiedOwnerKey: verified)
@@ -756,8 +769,12 @@ public final class JoinedDrive: Sendable {
     /// it.
     @discardableResult
     public func move(_ node: Node, to parent: String?, as name: String) async throws -> Node {
-        let result = await attempt { try await move(node, to: parent, as: name, scope: .allowCopy) }
-        return try result.logged("Move drive node").get()
+        do {
+            return try await move(node, to: parent, as: name, scope: .allowCopy)
+        } catch {
+            logFailure(error, during: "Move drive node")
+            throw error
+        }
     }
 
     /// Sync handles each child independently. It must never recursively publish a source tree.
@@ -768,6 +785,7 @@ public final class JoinedDrive: Sendable {
     private enum MoveScope { case sameSpace, allowCopy }
 
     private func move(_ node: Node, to parent: String?, as name: String, scope: MoveScope) async throws -> Node {
+        try Task.checkCancellation()
         if node.isMount, let info = node.record.mount, info.owner != owner {
             let shown = latest.value?.tree.nodes[node.id]?.name ?? node.name
             guard name == shown else { throw SharingError.notYoursToRename(shown) }
@@ -796,14 +814,19 @@ public final class JoinedDrive: Sendable {
     /// under that name: the shared file's name, or a shared folder's (in its settings). If the
     /// share can't be written now, they see the old name until it's renamed again.
     private func nameShare(_ mount: String, _ name: String) async {
-        guard let share = opened.value[mount]?.drive, let state = latest.value?.mounts[mount],
+        guard !Task.isCancelled, let share = opened.value[mount]?.drive, let state = latest.value?.mounts[mount],
             let snapshot = state.snapshot, !state.readOnly
         else { return }
-        if let file = JoinedSnapshot.sharedFile(state) {
-            guard file.name != name else { return }
-            _ = await attempt { try await share.move(file, to: nil, as: name) }.logged("Rename shared file")
-        } else if snapshot.settings?.name != name {
-            _ = await attempt { try await share.rename(to: name) }.logged("Rename shared folder")
+        do {
+            if let file = JoinedSnapshot.sharedFile(state) {
+                guard file.name != name else { return }
+                try await share.move(file, to: nil, as: name)
+            } else if snapshot.settings?.name != name {
+                try await share.rename(to: name)
+            }
+        } catch {
+            // The mount move has committed. Retrying it cannot fix the secondary rename.
+            logFailure(error, during: "Rename share after moving mount")
         }
     }
 
@@ -821,6 +844,7 @@ public final class JoinedDrive: Sendable {
         var pending = Array(roots.reversed())
         var copies: [String: Node] = [:]
         while let request = pending.popLast() {
+            try Task.checkCancellation()
             let original = try local(request.node, writing: false).1
             let decision = try plan.decide(original, in: request.parent, as: request.name)
             let written = try await target.perform(decision, copying: original, from: source, at: request)

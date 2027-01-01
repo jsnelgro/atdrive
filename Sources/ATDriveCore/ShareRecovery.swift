@@ -141,8 +141,13 @@ extension JoinedDrive {
     /// Private spaces kept for reconciliation, including incomplete stages.
     /// No address, keys or public URL is needed to select one.
     public func privateShares() async throws -> [(id: String, name: String)] {
-        let result = await attempt { try await recoveries() }
-        return try result.logged("List private shares").get().map { ($0.id, $0.record.name) }
+        do {
+            try Task.checkCancellation()
+            return try await recoveries().map { ($0.id, $0.record.name) }
+        } catch {
+            logFailure(error, during: "List private shares")
+            throw error
+        }
     }
 
     /// A restored or second mount has a different version and may have no
@@ -177,6 +182,7 @@ extension JoinedDrive {
         var records: [String: ShareRecovery] = [:]
         var cursor: String?
         repeat {
+            try Task.checkCancellation()
             let page = try await home.client.listRawSpaceRecords(
                 space: home.space, repo: owner, collection: Lexicon.settings, cursor: cursor)
             for item in page.records where item.rkey.hasPrefix(ShareRecovery.prefix) {
@@ -199,8 +205,13 @@ extension JoinedDrive {
     /// Downloads into a new, private directory. Never re-grant access to an
     /// abandoned stage or overwrite the copy the user already has.
     public func recoverPrivateShare(_ id: String, into folder: URL) async throws -> URL {
-        let result = await attempt { try await restorePrivateShare(id, into: folder) }
-        return try result.logged("Recover private share").get()
+        do {
+            try Task.checkCancellation()
+            return try await restorePrivateShare(id, into: folder)
+        } catch {
+            logFailure(error, during: "Recover private share")
+            throw error
+        }
     }
 
     private func restorePrivateShare(_ id: String, into folder: URL) async throws -> URL {
@@ -220,19 +231,23 @@ extension JoinedDrive {
         guard let source = CompleteSnapshot(try await drive.update(nil)), let settings = source.snapshot.settings
         else { throw DriveAccessError.damaged("private share") }
         let destination = folder.appendingPathComponent("atdrive-recovery-\(UUID().uuidString)")
+        try Task.checkCancellation()
         try FileManager.default.createDirectory(
             at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         // Install cleanup only after exclusive creation succeeds. A failed
         // download never touches a pre-existing file in the chosen folder.
         let root = destination.appendingPathComponent(record.name)
-        let download = await attempt {
+        do {
             try await restoreContents(of: source, using: drive, singleFile: settings.file, to: root)
+            return root
+        } catch {
+            do {
+                try FileManager.default.removeItem(at: destination)
+            } catch {
+                logFailure(error, during: "Remove incomplete private recovery")
+            }
+            throw error
         }
-        if case .failure = download {
-            Result { try FileManager.default.removeItem(at: destination) }.logged("Remove incomplete private recovery")
-        }
-        try download.get()
-        return root
     }
 
     /// Download only the checked snapshot. Another owner may still be writing.
@@ -247,6 +262,7 @@ extension JoinedDrive {
             func restore(_ nodes: [Node], to parent: URL) async throws {
                 try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
                 for node in nodes {
+                    try Task.checkCancellation()
                     try DrivePath.validate(name: node.name)
                     let path = parent.appendingPathComponent(node.name)
                     guard !FileManager.default.fileExists(atPath: path.path) else {

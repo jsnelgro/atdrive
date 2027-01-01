@@ -499,7 +499,7 @@ struct Remove: AsyncParsableCommand {
         }
         // Deleting something you share stops sharing it: say who loses it, and ask.
         let ids = Set(targets.map { $0.1.last!.id })
-        let shared = try await drive.ownShares(in: snapshot).filter { ids.contains($0.mount.id) }
+        let shared = try await drive.ownShares(in: snapshot, matching: ids)
         if !shared.isEmpty, !yes {
             var lines: [String] = []
             for share in shared {

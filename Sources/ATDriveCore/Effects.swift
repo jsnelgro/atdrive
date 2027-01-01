@@ -1,20 +1,22 @@
 import Foundation
 
-/// Capture an effect at the point where the caller decides how to handle failure.
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
+/// Before a retry or fallback, let both Swift and transport cancellation escape.
+func checkCancellation(_ error: Error) throws {
+    if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+    try Task.checkCancellation()
+}
+
+/// Hold an outcome while another effect (such as closing a file) still has to run.
 func attempt<Value>(_ operation: () async throws -> Value) async -> Result<Value, Error> {
     do { return .success(try await operation()) }
     catch { return .failure(error) }
 }
 
 extension Result where Failure == Error {
-    /// For optional lookups whose caller can supply a safe default.
-    func optionalValue(_ operation: StaticString) -> Success? {
-        switch logged(operation) {
-        case .success(let value): return value
-        case .failure: return nil
-        }
-    }
-
     /// Preserve the original error for get(), recovery or a deliberate fallback.
     @discardableResult
     func logged(_ operation: StaticString) -> Self {
