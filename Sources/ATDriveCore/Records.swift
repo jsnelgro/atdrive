@@ -116,6 +116,16 @@ public struct NodeRecord: Codable, Sendable, Equatable {
     public var continuationsFrom: Int?
     /// Mounts only: the space that appears here.
     public var mount: MountInfo?
+    /// Present on a pending transfer root and its copies. Only an active root can
+    /// authorize a retry. The destination ID is the record key.
+    var transfer: Transfer?
+
+    struct Transfer: Codable, Sendable, Equatable {
+        let operation: String
+        let source: String
+        let sourceRevision: String
+        let writtenVersion: String
+    }
 
     public init(
         name: String, parent: String?, kind: Kind, size: Int? = nil, sha256: String? = nil,
@@ -129,6 +139,55 @@ public struct NodeRecord: Codable, Sendable, Equatable {
         self.chunks = chunks
         self.createdAt = Timestamp.format(createdAt)
         self.modifiedAt = modifiedAt.map(Timestamp.format)
+    }
+
+    init(mount: MountInfo, in parent: String?, as name: String) {
+        self.init(name: name, parent: parent, kind: .mount)
+        self.mount = mount
+    }
+
+    /// Publishing moves the staged root and clears just its transfer receipt.
+    /// A returned file still points to its original contents and continuations.
+    init(publishing staged: NodeRecord, in parent: String?, as name: String) {
+        self.init(copying: staged, in: parent, as: name)
+        version = staged.version
+        contentsFrom = staged.contentsFrom
+        continuations = staged.continuations
+        continuationsFrom = staged.continuationsFrom
+        transfer = nil
+    }
+
+    init(copying source: NodeRecord, in parent: String?, as name: String, converted: Drive.StoredContents? = nil) {
+        self.name = name
+        self.parent = parent
+        kind = source.kind
+        size = converted?.size ?? source.size
+        sha256 = converted?.sha256 ?? source.sha256
+        chunks = converted?.chunks ?? source.chunks
+        createdAt = source.createdAt
+        modifiedAt = source.modifiedAt
+        mount = source.mount
+    }
+
+    /// Derive the history pointer, receipt and continuation records together.
+    func stamped(version: String, origin: Drive.CopyOrigin?, newContents: Bool, chunkLimit: Int)
+        -> (Self, [[ChunkRef]])
+    {
+        var next = self
+        next.version = version
+        next.transfer = origin?.receipt(version: version) ?? transfer
+        guard kind == .file else {
+            next.contentsFrom = nil
+            next.continuations = nil
+            next.continuationsFrom = nil
+            return (next, [])
+        }
+        guard newContents || contentsFrom == nil else { return (next, []) }
+        let parts = Drive.continuationParts(of: chunks ?? [], limit: chunkLimit)
+        next.contentsFrom = version
+        next.continuations = parts.isEmpty ? nil : parts.count
+        next.continuationsFrom = nil
+        return (next, parts)
     }
 
     public var modifiedDate: Date? { modifiedAt.flatMap(Timestamp.parse) }
@@ -256,6 +315,14 @@ public struct MountInfo: Codable, Sendable, Equatable {
         self.encrypted = encrypted ?? (keyring != nil || linkKey != nil ? true : nil)
     }
 
+    /// Retain the owner's exact key material and mode, never the public link key.
+    init(privateCopyOf source: MountInfo) {
+        space = source.space
+        keyring = source.keyring
+        encrypted = source.encrypted
+        linkKey = nil
+    }
+
     /// Whether it must be encrypted: it was, or it holds keys for it.
     var mustBeEncrypted: Bool { encrypted == true || keyring != nil || linkKey != nil }
 
@@ -332,7 +399,9 @@ public struct DriveSettings: Codable, Sendable, Equatable {
     public var name: String?
     /// Shares only: it's one file (the space holds just that file), shown as the file rather than
     /// a folder (`JoinedSnapshot.join`).
-    public var file: Bool
+    public enum ShareKind: Sendable { case file, folder, unspecified }
+    public let shareKind: ShareKind
+    public var file: Bool { shareKind == .file }
 
     public init(
         retentionDays: Int = defaultRetentionDays, driveID: String? = DriveSettings.newDriveID(),
@@ -341,7 +410,7 @@ public struct DriveSettings: Codable, Sendable, Equatable {
     ) {
         self.sharingKey = sharingKey
         self.name = name
-        self.file = file
+        shareKind = file ? .file : (name == nil ? .unspecified : .folder)
         self.retentionDays = retentionDays
         self.driveID = driveID
         self.generation = generation
@@ -380,7 +449,8 @@ public struct DriveSettings: Codable, Sendable, Equatable {
         generation = try container.decodeIfPresent(Int.self, forKey: .generation) ?? 0
         sharingKey = try container.decodeIfPresent(Bytes.self, forKey: .sharingKey)
         name = try container.decodeIfPresent(String.self, forKey: .name)
-        file = try container.decodeIfPresent(Bool.self, forKey: .file) ?? false
+        let file = try container.decodeIfPresent(Bool.self, forKey: .file)
+        shareKind = file.map { $0 ? .file : .folder } ?? .unspecified
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -394,7 +464,7 @@ public struct DriveSettings: Codable, Sendable, Equatable {
         try container.encode(generation, forKey: .generation)
         try container.encodeIfPresent(sharingKey, forKey: .sharingKey)
         try container.encodeIfPresent(name, forKey: .name)
-        if file { try container.encode(file, forKey: .file) }
+        if shareKind != .unspecified { try container.encode(file, forKey: .file) }
     }
 
     /// Every key these settings name as having been the drive's, retired or former, by

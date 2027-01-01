@@ -139,7 +139,7 @@ extension JoinedDrive {
     public func addMembers(_ dids: [String], to mount: Node, allowingChangedKeys: Bool = false) async throws
         -> [InviteFailure]
     {
-        let (info, share) = try await ownShare(mount)
+        let (info, share) = try await publishedShare(mount)
         if case .members = try await home.client.getSpacePolicy(info.space) {
         } else {
             // Unshared since (`personalspace`): members again, link off.
@@ -151,7 +151,7 @@ extension JoinedDrive {
             }
         }
         try await home.client.putMembers(info.space, dids.map { SpaceMember(did: $0) })
-        guard let keyring = share.keyring else { return await invite(dids, to: info.space) }
+        guard let keyring = share.keyring else { return try await invite(dids, to: info.space) }
         guard let resolver = access?.resolver else { throw MountUnavailable() }
         let mine = try await ensureSharingKey()
         var writes: [SpaceWrite] = []
@@ -169,7 +169,7 @@ extension JoinedDrive {
                     : .update(collection: Lexicon.member, rkey: did, value: value))
         }
         for batch in share.transactions(writes) { try await share.apply(batch) }
-        return await invite(dids, to: info.space)
+        return try await invite(dids, to: info.space)
     }
 
     /// Removes people. Their member records go, and an encrypted share gets a new key for what's
@@ -177,13 +177,14 @@ extension JoinedDrive {
     public func removeMembers(_ dids: [String], from mount: Node) async throws {
         let (info, share) = try await ownShare(mount)
         try await home.client.removeMembers(info.space, dids: dids)
-        await withdrawInvites(dids, from: info.space)
         let existing = try await memberEntries(share)
         let doomed = dids.filter { existing[$0] != nil }
         if !doomed.isEmpty {
             try await share.apply(doomed.map { .delete(collection: Lexicon.member, rkey: $0) })
         }
         if share.keyring != nil { try await rotateAndRewrap(mount) }
+        // Cancellation of an inbox request must not skip key rotation.
+        try await withdrawInvites(dids, from: info.space)
     }
 
     /// A share's members, with what's known of their keys.
@@ -197,10 +198,18 @@ extension JoinedDrive {
         let verified = try await verifiedKeys()
         var members: [ShareMember] = []
         for member in listed {
-            var published: SharingKeyRecord?
-            if let resolver = access?.resolver {
-                published = try? await SharingKeyRecord.fetch(
-                    member.did, resolver: resolver, transport: home.client.transport)
+            let published: SharingKeyRecord?
+            do {
+                if let resolver = access?.resolver {
+                    published = try await SharingKeyRecord.fetch(
+                        member.did, resolver: resolver, transport: home.client.transport)
+                } else {
+                    published = nil
+                }
+            } catch {
+                logFailure(error, during: "Read member sharing key")
+                try checkCancellation(error)
+                published = nil
             }
             let wrappedFor = entries[member.did]?.publicKey
             members.append(

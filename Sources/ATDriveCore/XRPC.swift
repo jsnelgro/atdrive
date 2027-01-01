@@ -140,6 +140,8 @@ public final class XRPCClient: Sendable {
             } catch {
                 // Network hiccup: safe to retry reads; writes are left to the caller.
                 guard isQuery, attempt < 4 else { throw error }
+                try checkCancellation(error)
+                logFailure(error, during: "Retry network read")
                 try await Task.sleep(nanoseconds: Self.backoff(attempt))
                 continue
             }

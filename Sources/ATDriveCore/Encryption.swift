@@ -263,6 +263,8 @@ extension Drive {
                         value: try stored(settings, with: keyring))
                 ], generation: settings.generation, read: record)
         } catch DriveAccessError.settingsChanged {
+            try Task.checkCancellation()
+            logFailure(DriveAccessError.settingsChanged, during: "Set conversion status")
             return false
         }
         accept(keyring, as: me, settings: settings, deviceRecord: keys.value.deviceRecord, settingsRecord: cids[0])
@@ -286,6 +288,7 @@ extension Drive {
         /// Records to store again as they are, in the drive's form.
         var nodes: [Node] = []
         var versions: [Version] = []
+        var recoveries: [(key: String, record: ShareRecovery)] = []
         /// `chunks` records to store again as they are: their key, and the part they hold.
         var parts: [(key: String, chunks: [ChunkRef])] = []
         var unsealed = 0
@@ -295,7 +298,7 @@ extension Drive {
 
         var pending: Int {
             contents.reduce(0) { $0 + ($1.version == nil ? 0 : 1) + $1.nodes.count } + nodes.count + versions.count
-                + parts.count
+                + parts.count + recoveries.count
         }
 
         /// `keys`: how the drive reads its records now; `nil` for an estimate.
@@ -344,6 +347,17 @@ extension Drive {
         for record in listing {
             let form = { self.storedForm(of: record.value, collection: record.collection ?? "", rkey: record.rkey) }
             switch record.collection {
+            case Lexicon.settings where record.rkey.hasPrefix(ShareRecovery.prefix):
+                // On a plain drive, leave sealed references under the published
+                // retired keys. Never write a share keyring in the clear. Reseal
+                // before dropping retired keys on rotation or re-encryption.
+                if mode == .encrypted, !formConforms(form()) {
+                    guard
+                        let recovery = read(
+                            record.value, as: ShareRecovery.self, collection: Lexicon.settings, rkey: record.rkey)
+                    else { throw DriveAccessError.damaged("private share") }
+                    found.recoveries.append((record.rkey, recovery))
+                }
             case Lexicon.version:
                 switch readVersion(id: record.rkey, cid: record.cid, value: record.value, continuations: continuations)
                 {
@@ -421,45 +435,67 @@ extension Drive {
         guard (access.keyring != nil) == (mode == .encrypted) else { throw DriveAccessError.settingsChanged }
         var known = found.known
         for group in found.contents {
+            try Task.checkCancellation()
+            let uploaded: Set<String>
             do {
-                try await restore(group, known: &known, using: access)
-            } catch let error where Self.isMissingBlob(error) {
-                // A chunk we meant to reuse was deleted meanwhile: upload everything.
-                var none: Set<String> = []
-                try await restore(group, known: &none, using: access)
+                uploaded = try await restore(group, known: known, using: access)
+            } catch where Self.isMissingBlob(error) {
+                // A reused chunk was deleted meanwhile. Retry without reuse.
+                try checkCancellation(error)
+                logFailure(error, during: "Convert file contents with reused chunks")
+                uploaded = try await restore(group, known: [], using: access)
             }
+            known.formUnion(uploaded)
             for _ in 0..<((group.version == nil ? 0 : 1) + group.nodes.count) { step() }
         }
-        var writes: [SpaceWrite] = []
-        for version in found.versions {
-            writes.append(
-                .update(
-                    collection: Lexicon.version, rkey: version.id,
-                    value: try stored(version.record, id: version.id, using: access)))
-        }
-        for node in found.nodes {
-            writes.append(
-                .update(
-                    collection: Lexicon.node, rkey: node.id, value: try stored(node.record, id: node.id, using: access))
-            )
-        }
-        for part in found.parts {
-            writes.append(
-                .update(
-                    collection: Lexicon.chunks, rkey: part.key,
-                    value: try stored(part.chunks, key: part.key, using: access)))
-        }
+        let writes = try conversionWrites(for: found, using: access)
         for batch in transactions(writes) {
-            do {
-                try await apply(batch, using: access)
-            } catch let error as XRPCError where Self.isRace(error) {
-                // Something in it was deleted meanwhile (pruned, say): the rest, one by one.
-                for write in batch {
-                    do { try await apply([write], using: access) } catch let error as XRPCError where Self.isRace(error)
-                    {}
-                }
-            }
+            try await updateSurvivingRecords(batch, using: access)
             for _ in batch { step() }
+        }
+    }
+
+    /// Prepare and validate every record before sending the first batch.
+    private func conversionWrites(for found: Survey, using access: WritableDrive) throws -> [SpaceWrite] {
+        let recoveries = try found.recoveries.map { recovery in
+            let value = try stored(recovery.record, collection: Lexicon.settings, rkey: recovery.key, using: access)
+            guard SealedRecord.isSealed(value) else { throw DriveAccessError.settingsChanged }
+            return SpaceWrite.update(collection: Lexicon.settings, rkey: recovery.key, value: value)
+        }
+        let versions = try found.versions.map { version in
+            let value = try stored(version.record, id: version.id, using: access)
+            return SpaceWrite.update(collection: Lexicon.version, rkey: version.id, value: value)
+        }
+        let nodes = try found.nodes.map { node in
+            let value = try stored(node.record, id: node.id, using: access)
+            return SpaceWrite.update(collection: Lexicon.node, rkey: node.id, value: value)
+        }
+        let parts = try found.parts.map { part in
+            let value = try stored(part.chunks, key: part.key, using: access)
+            return SpaceWrite.update(collection: Lexicon.chunks, rkey: part.key, value: value)
+        }
+        return recoveries + versions + nodes + parts
+    }
+
+    /// Pruning or deletion may race conversion. Only that race permits a retry
+    /// and only the specific records that still race may be skipped.
+    private func updateSurvivingRecords(_ writes: [SpaceWrite], using access: WritableDrive) async throws {
+        try Task.checkCancellation()
+        do {
+            try await apply(writes, using: access)
+            return
+        } catch let error as XRPCError where Self.isRace(error) {
+            try checkCancellation(error)
+            logFailure(error, during: "Apply conversion batch")
+        }
+        for write in writes {
+            try Task.checkCancellation()
+            do {
+                try await apply([write], using: access)
+            } catch let error as XRPCError where Self.isRace(error) {
+                try checkCancellation(error)
+                logFailure(error, during: "Apply conversion record")
+            }
         }
     }
 
@@ -469,31 +505,21 @@ extension Drive {
     /// A list long enough for `chunks` records gets new ones, numbered after the old: the version
     /// and node switch to them in one write, and only then are the old ones deleted, so the list
     /// is whole at every moment.
-    private func restore(_ group: Survey.Contents, known: inout Set<String>, using access: WritableDrive) async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("atdrive-convert-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: file.path]) }
-        defer { try? FileManager.default.removeItem(at: file) }
-        let handle = try FileHandle(forWritingTo: file)
-        var hasher = SHA256()
-        var size = 0
-        do {
+    private func restore(_ group: Survey.Contents, known: Set<String>, using access: WritableDrive) async throws
+        -> Set<String>
+    {
+        let contents = try await withPrivateScratch { handle in
+            var hasher = SHA256()
             try await readChunks(group.chunks, of: group.name, local: nil) { data in
                 hasher.update(data: data)
-                size += data.count
                 try handle.write(contentsOf: data)
             }
-            try handle.close()
-        } catch {
-            try? handle.close()
-            throw error
+            if let expected = group.sha256, hasher.finalize().hexString != expected {
+                throw ATDriveError.integrity("\(group.name) doesn't match its SHA-256")
+            }
+        } use: { file in
+            try await store(file, known: known, progress: nil, using: access)
         }
-        if let expected = group.sha256, hasher.finalize().hexString != expected {
-            throw ATDriveError.integrity("\(group.name) doesn't match its SHA-256")
-        }
-        let contents = try await store(file, known: known, progress: nil, using: access)
-        known.formUnion(contents.uploaded)
-        known.formUnion(contents.reused)
 
         let parts = Self.continuationParts(of: contents.chunks, limit: transfers.chunkListLimit)
         let old = group.version?.record
@@ -507,42 +533,37 @@ extension Drive {
                 do {
                     try await apply([.create(collection: Lexicon.chunks, rkey: key, value: value)], using: access)
                 } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
+                    try checkCancellation(error)
+                    logFailure(error, during: "Create continuation during conversion")
                     try await apply([.update(collection: Lexicon.chunks, rkey: key, value: value)], using: access)
                 }
             }
         } else if !parts.isEmpty {
-            return  // a node alone can't hold a list this long: left as it is
+            return []  // a node alone can't hold a list this long: left as it is
         }
-        var writes: [SpaceWrite] = []
-        if let version = group.version {
+        let count = parts.isEmpty ? nil : parts.count
+        let start = parts.isEmpty || first == 1 ? nil : first
+        let history = try group.version.map { version -> SpaceWrite in
             var record = version.record
             record.chunks = contents.chunks
-            record.continuations = parts.isEmpty ? nil : parts.count
-            record.continuationsFrom = parts.isEmpty || first == 1 ? nil : first
-            writes.append(
-                .update(
-                    collection: Lexicon.version, rkey: version.id,
-                    value: try stored(record, id: version.id, using: access)))
+            record.continuations = count
+            record.continuationsFrom = start
+            let value = try stored(record, id: version.id, using: access)
+            return .update(collection: Lexicon.version, rkey: version.id, value: value)
         }
-        for node in group.nodes {
+        let nodes = try group.nodes.map { node in
             var record = node.record
             record.chunks = contents.chunks
-            record.continuations = parts.isEmpty ? nil : parts.count
-            record.continuationsFrom = parts.isEmpty || first == 1 ? nil : first
-            writes.append(
-                .update(collection: Lexicon.node, rkey: node.id, value: try stored(record, id: node.id, using: access)))
+            record.continuations = count
+            record.continuationsFrom = start
+            let value = try stored(record, id: node.id, using: access)
+            return SpaceWrite.update(collection: Lexicon.node, rkey: node.id, value: value)
         }
-        do {
-            try await apply(writes, using: access)
-        } catch let error as XRPCError where Self.isRace(error) {
-            // The version was pruned, or a node deleted, meanwhile: whichever are still there.
-            for write in writes {
-                do { try await apply([write], using: access) } catch let error as XRPCError where Self.isRace(error) {}
-            }
-        }
+        try await updateSurvivingRecords((history.map { [$0] } ?? []) + nodes, using: access)
         if let version = group.version, oldCount > 0 {
             let keys = (oldFirst..<first).map { Lexicon.continuationKey(of: version.id, $0) }
             _ = try await deleteRecords([keys.map { .delete(collection: Lexicon.chunks, rkey: $0) }])
         }
+        return contents.uploaded
     }
 }

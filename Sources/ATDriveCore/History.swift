@@ -82,7 +82,7 @@ extension Drive {
                 record.continuationsFrom = lost.continuationsFrom
                 record.modifiedAt = lost.modifiedAt
                 written = try await commit(
-                    [change(.update, node: race.node, record: record, .edited, prev: current?.record.version)]
+                    [.write(change(.edit, node: race.node, record: record, prev: current?.record.version))]
                 ).written.first
             case .conflictedCopy:
                 let copy = race.lost.id
@@ -97,7 +97,7 @@ extension Drive {
                 }
                 named[parent, default: []].insert(record.name)
                 written = try await commit(
-                    [change(.create, node: copy, record: record, .created, prev: nil, newContents: true)]
+                    [.write(change(.create, node: copy, record: record, prev: nil, newContents: true))]
                 ).written.first
             }
             if let written {
@@ -436,9 +436,11 @@ struct Restoration {
             skip(id, .unreadable)
             return
         }
-        var name = target.name
-        if let holder = taken[parent]?[name], holder != id {
+        let name: String
+        if let holder = taken[parent]?[target.name], holder != id {
             name = ConflictName.make(for: target.name) { taken[parent]?[$0] != nil }
+        } else {
+            name = target.name
         }
         if let current = tree.nodes[id] {
             var record = current.record
@@ -454,14 +456,15 @@ struct Restoration {
                 record.modifiedAt = target.modifiedAt
             }
             if record != current.record || place[id]?.parent != parent {
-                changes.append(drive.change(.update, node: id, record: record, .restored, prev: current.record.version))
+                changes.append(
+                    .write(drive.change(.restore(.update), node: id, record: record, prev: current.record.version)))
             }
         } else {
             var record = target
             record.parent = parent
             record.name = name
             let prev = lineages.of(id)?.head.id
-            changes.append(drive.change(.create, node: id, record: record, .restored, prev: prev))
+            changes.append(.write(drive.change(.restore(.create), node: id, record: record, prev: prev)))
             present.insert(id)
             if target.kind != .file { folders.insert(id) }
         }
@@ -478,8 +481,8 @@ struct Restoration {
     /// Writes the changes, folders first.
     func commit() async throws -> Drive.RestoreResult {
         let (written, raced) = try await drive.commit(changes)
-        var reasons = reasons
-        for change in raced { reasons[change.node] = .changedElsewhere }
-        return Drive.RestoreResult(restored: written, skipped: skipped + raced.map(\.node), reasons: reasons)
+        let conflicts = raced.map { ($0.node, Drive.RestoreResult.Skip.changedElsewhere) }
+        let outcomes = reasons.merging(conflicts) { _, conflict in conflict }
+        return Drive.RestoreResult(restored: written, skipped: skipped + raced.map(\.node), reasons: outcomes)
     }
 }

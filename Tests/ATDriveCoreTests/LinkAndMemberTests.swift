@@ -279,6 +279,75 @@ import Testing
         #expect(!removed.tree.nodes.values.contains { $0.name == "later.txt" })
     }
 
+    @Test func aFailedMemberLookupCannotLookLikeAnEmptyShare() async throws {
+        let mount = try await sharedPhotos()
+        let snapshot = try await owner.update(nil)
+        let info = try #require(mount.record.mount)
+        let empty = try await owner.ownShares(in: snapshot)
+        #expect(empty.count == 1 && empty.first?.members.isEmpty == true)
+
+        // The policy changes between the two reads, so the server rejects the member lookup.
+        let list = "com.atproto.memberspace.listMembers"
+        pds.meanwhile(before: list) { [pds] in
+            try await pds.client().updateSpace(info.space, policy: .personal)
+        }
+        do {
+            _ = try await owner.ownShares(in: snapshot)
+            Issue.record("Expected the lookup error, not an empty member list")
+        } catch let error as XRPCError {
+            #expect(error.method == list)
+            #expect(error.error == "PolicyMismatch")
+        }
+        let personal = try await owner.ownShares(in: snapshot)
+        #expect(personal.first?.policy == .personal)
+        #expect(personal.first?.members.isEmpty == true)
+    }
+
+    @Test func aMissingPolicyOnlyBlocksTheAffectedShare() async throws {
+        let photos = try await sharedPhotos()
+        let folder = try await owner.createFolder(named: "notes", in: nil)
+        let notes = try await owner.share(folder)
+        let snapshot = try await owner.update(nil)
+        let info = try #require(photos.record.mount)
+        try await pds.client().deleteSpace(info.space)
+
+        await #expect(throws: XRPCError.self) { _ = try await owner.ownShares(in: snapshot) }
+        let selected = try await owner.ownShares(in: snapshot, matching: [notes.id])
+        #expect(selected.map(\.mount.id) == [notes.id])
+    }
+
+    @Test func cancellingMemberLookupDoesNotReturnAPartialList() async throws {
+        _ = try await sharedPhotos()
+        let snapshot = try await owner.update(nil)
+        pds.meanwhile(before: "com.atproto.memberspace.listMembers") {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let lookup = Task { [owner] in try await owner.ownShares(in: snapshot) }
+        await #expect(throws: CancellationError.self) { _ = try await lookup.value }
+    }
+
+    @Test func cancellingInviteeLookupStopsBeforeChangingPolicy() async throws {
+        let mount = try await sharedPhotos()
+        let info = try #require(mount.record.mount)
+        let updates = pds.count("com.atproto.space.updateSpace")
+        pds.meanwhile(before: "com.atproto.memberspace.listMembers") {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let stop = Task { [owner] in try await owner.stopSharing(info) }
+        await #expect(throws: CancellationError.self) { try await stop.value }
+        #expect(pds.count("com.atproto.space.updateSpace") == updates)
+    }
+
+    @Test func anUnavailableInviteListDoesNotPreventExplicitRevocation() async throws {
+        let mount = try await sharedPhotos()
+        let info = try #require(mount.record.mount)
+        _ = try await owner.turnLinkOn(mount)
+        pds.failingAfter["com.atproto.memberspace.listMembers"] = 0
+        try await owner.unshare(mount)
+        let policy = try await pds.client().getSpacePolicy(info.space)
+        #expect(policy == .personal)
+    }
+
     /// Ending sharing takes every member and link record away, however many pages they fill (the
     /// fake serves two a page), listing their keys only.
     @Test func stoppingSharingTakesEveryShareRecordAway() async throws {
@@ -575,7 +644,7 @@ extension JSONValue {
     @Test func unsharingTakesItAwayAndItCanBeSharedAgain() async throws {
         let mount = try await sharedPhotos()
         try await owner.addMembers([bobDID], to: mount)
-        _ = try await bob.add(ShareLinkAddress(space: mount.record.mount!.space))
+        let old = try await bob.add(ShareLinkAddress(space: mount.record.mount!.space))
         #expect(try await contents(bob, "/photos/a.txt") == "aaa")
 
         try await owner.unshare(mount)
@@ -583,8 +652,12 @@ extension JSONValue {
         let folder = try #require(try await owner.tree().locate(DrivePath("/photos")))
         let again = try await owner.share(folder)
         try await owner.addMembers([bobDID], to: again)
-        _ = try await bob.add(ShareLinkAddress(space: again.record.mount!.space))
-        #expect(try await contents(bob, "/photos/a.txt") == "aaa")
+        // The first space remains private for recovery. Its held mount
+        // reserves the old name so the new one cannot replace local files.
+        let accepted = try await bob.add(ShareLinkAddress(space: again.record.mount!.space))
+        #expect(old.id != accepted.id)
+        #expect(try await bob.update(nil).mounts[old.id]?.problem == .access(.notShared))
+        #expect(try await contents(bob, "/\(accepted.name)/a.txt") == "aaa")
     }
 
     /// A shared file opened from its link is the file, in the recipient's drive too.

@@ -1,6 +1,10 @@
 import Foundation
 import Testing
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 @testable import ATDriveCore
 
 @Suite struct XRPCTests {
@@ -14,6 +18,26 @@ import Testing
 
     final class Saved: @unchecked Sendable {
         var sessions: [Session] = []
+    }
+
+    @Test func aCancelledTransportReadIsNeverRetried() async throws {
+        struct CancelledRead: HTTPTransport {
+            let requests = Locked(0)
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                requests.update { $0 += 1 }
+                throw URLError(.cancelled)
+            }
+        }
+        let transport = CancelledRead()
+        let client = XRPCClient(service: session.service, transport: transport)
+        do {
+            _ = try await client.queryBytes("com.example.cancelled")
+            Issue.record("Expected the transport cancellation")
+        } catch let error as URLError {
+            #expect(error.code == .cancelled)
+        }
+        #expect(transport.requests.value == 1)
     }
 
     @Test func refreshesExpiredTokenOnceAndRetries() async throws {

@@ -629,6 +629,114 @@ final class TestClock: @unchecked Sendable {
         #expect(old.allSatisfy(pds.hasBlob))
     }
 
+    @Test func liveWritesCannotEncodeADeletion() throws {
+        let access = try laptop.keys.value.writable()
+        let folder = NodeRecord(name: "live", parent: nil, kind: .folder)
+        let cases: [(Drive.NodeWrite.Intent, VersionRecord.Change, Bool)] = [
+            (.create, .created, true), (.edit, .edited, false), (.move, .moved, false),
+            (.restore(.create), .restored, true), (.restore(.update), .restored, false),
+        ]
+        for (intent, kind, creates) in cases {
+            let write = laptop.change(intent, node: TID.next(), record: folder, prev: nil)
+            let records = try laptop.writes(for: .write(write), using: access)
+            let first = try #require(records.first)
+            switch first {
+            case .create: #expect(creates)
+            case .update: #expect(!creates)
+            case .delete: Issue.record("live write emitted a deletion")
+            }
+            #expect(write.version.change == kind)
+            #expect(write.record.version == write.versionID)
+            #expect(write.version.name == folder.name)
+        }
+    }
+
+    @Test func copyingStartsFreshHistoryWhileMovingKeepsTheContentVersion() throws {
+        let chunk = ChunkRef(blob: BlobRef(cid: "chunk", mimeType: "application/octet-stream", size: 4))
+        let original = NodeRecord(
+            name: "source", parent: "old", kind: .file, size: 4, sha256: "digest", chunks: [chunk],
+            createdAt: Self.start, modifiedAt: Self.start)
+        let (source, parts) = original.stamped(version: "prior", origin: nil, newContents: true, chunkLimit: 1)
+        let origin = Drive.CopyOrigin(Node(id: "source", cid: "cid", record: source), operation: "op", source: "s")
+        let (moved, reused) = source.stamped(version: "moved", origin: nil, newContents: false, chunkLimit: 1)
+        let copy = NodeRecord(copying: source, in: "new", as: "copy")
+        let (written, inline) = copy.stamped(version: "fresh", origin: origin, newContents: true, chunkLimit: 4096)
+        #expect(parts == [[chunk]])
+        #expect(moved.contentsFrom == "prior" && moved.continuations == 1 && reused.isEmpty)
+        #expect(copy.createdAt == original.createdAt && copy.modifiedAt == original.modifiedAt)
+        #expect(copy.version == nil && copy.contentsFrom == nil && copy.continuations == nil)
+        #expect(written.contentsFrom == "fresh" && written.continuations == nil && inline.isEmpty)
+        #expect(written.transfer == origin.receipt(version: "fresh"))
+        #expect(source.version == "prior" && source.transfer == nil)
+    }
+
+    private static func cancelCurrentTask() {
+        withUnsafeCurrentTask { task in task?.cancel() }
+    }
+
+    @Test func cancelledDownloadKeepsTheOriginalAndRemovesItsPartial() async throws {
+        let node = try await upload("replacement", as: "note")
+        let destination = try file("original")
+        let before = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        let download = Task { [laptop] in
+            try await laptop.download(node, to: destination) { done, total in
+                if done == total { Self.cancelCurrentTask() }
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await download.value }
+        #expect(try Data(contentsOf: destination) == Data("original".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == before)
+    }
+
+    @Test func cancellationDuringARacedBatchPreventsSingleRecordRetries() async throws {
+        let kept = try await laptop.createFolder(named: "kept", in: nil)
+        let gone = try await laptop.createFolder(named: "gone", in: nil)
+        try await phone.delete([gone])
+        let requests = pds.count("com.atproto.space.applyWrites")
+        pds.meanwhile { Self.cancelCurrentTask() }
+        let deletion = Task { [laptop] in try await laptop.delete([kept, gone]) }
+        await #expect(throws: CancellationError.self) { try await deletion.value }
+        #expect(pds.count("com.atproto.space.applyWrites") == requests + 1)
+        #expect(try await laptop.tree().nodes[kept.id] == kept)
+    }
+
+    @Test func retryingAMixedBatchOnlySkipsTheRacedChange() async throws {
+        let old = try await laptop.createFolder(named: "old", in: nil)
+        let gone = try await laptop.createFolder(named: "gone", in: nil)
+        try await phone.delete([gone])
+        let additions = ["first", "second"].map { name in
+            laptop.change(
+                .create, node: TID.next(), record: NodeRecord(name: name, parent: nil, kind: .folder), prev: nil)
+        }
+        let result = try await laptop.commit([
+            .write(additions[0]), laptop.removal(of: gone, recordedAs: .deleted),
+            laptop.removal(of: old, recordedAs: .deleted), .write(additions[1]),
+        ])
+        let tree = try await laptop.tree()
+        #expect(result.skipped.map(\.node) == [gone.id])
+        #expect(result.written.map(\.id) == additions.map(\.node))
+        #expect(result.written.allSatisfy { tree.nodes[$0.id] == $0 })
+        #expect(tree.nodes[old.id] == nil)
+    }
+
+    @Test func mixedBatchReturnsOnlyLiveNodesAndPreservesRemovalReasons() async throws {
+        let deleted = try await laptop.createFolder(named: "gone", in: nil)
+        let shared = try await laptop.createFolder(named: "shared", in: nil)
+        let write = laptop.change(
+            .create, node: TID.next(), record: NodeRecord(name: "kept", parent: nil, kind: .folder), prev: nil)
+        let result = try await laptop.commit([
+            laptop.removal(of: deleted, recordedAs: .deleted), .write(write),
+            laptop.removal(of: shared, recordedAs: .shared),
+        ])
+        #expect(result.skipped.isEmpty)
+        #expect(result.written.map(\.id) == [write.node])
+        let after = try await snapshot()
+        #expect(after.tree.nodes[write.node] == result.written.first)
+        #expect(after.history.versions(of: deleted.id).last?.record.change == .deleted)
+        #expect(after.history.versions(of: shared.id).last?.record.change == .shared)
+        #expect(after.tree.nodes[deleted.id] == nil && after.tree.nodes[shared.id] == nil)
+    }
+
     // MARK: Deleting folders
 
     @Test func aFolderDeleteIsBatchedAndRecordsEveryItem() async throws {
@@ -637,9 +745,9 @@ final class TestClock: @unchecked Sendable {
         let inside = (0..<249).map { index in
             laptop.change(
                 .create, node: TID.next(), record: NodeRecord(name: "f\(index)", parent: top.id, kind: .folder),
-                .created, prev: nil)
+                prev: nil)
         }
-        _ = try await laptop.commit(inside)
+        _ = try await laptop.commit(inside.map(Drive.NodeChange.write))
         snapshot = try await laptop.update(snapshot)
         #expect(snapshot.tree.nodes.count == 250)
 

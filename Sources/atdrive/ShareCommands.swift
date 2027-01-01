@@ -2,6 +2,10 @@ import ATDriveCore
 import ArgumentParser
 import Foundation
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 struct Share: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Share a file or folder with people, or, naming nobody, with a public link.",
@@ -97,11 +101,15 @@ struct Unshare: AsyncParsableCommand {
         guard let mount = try snapshot.tree.locate(path), mount.isMount else {
             throw SharingError.notShared(path.description)
         }
-        guard let share = try await joined.ownShares(in: snapshot).first(where: { $0.mount.id == mount.id }) else {
-            throw SharingError.notYours(path.description)
+        func accessDetails() async throws -> OwnShare {
+            guard let share = try await joined.ownShares(in: snapshot, matching: [mount.id]).first else {
+                throw SharingError.notYours(path.description)
+            }
+            return share
         }
 
         if !people.isEmpty {
+            let share = try await accessDetails()
             var dids: [String] = []
             for person in people { dids.append(try await Handles.did(person)) }
             try await joined.removeMembers(dids, from: mount)
@@ -114,9 +122,13 @@ struct Unshare: AsyncParsableCommand {
             return
         }
 
-        let who = await Self.whoHasIt(share)
-        print("Stop sharing \(path)? \(who.isEmpty ? "Nobody has it yet." : "\(who) will lose it.")")
-        guard try yes || Output.confirm("Stop sharing it?") else { return }
+        // An explicit revocation needs no audience preview. The drive still checks ownership.
+        if !yes {
+            let share = try await accessDetails()
+            let who = await Self.whoHasIt(share)
+            print("Stop sharing \(path)? \(who.isEmpty ? "Nobody has it yet." : "\(who) will lose it.")")
+            guard try Output.confirm("Stop sharing it?") else { return }
+        }
         try await joined.unshare(mount)
         print("✓ \(path) isn't shared any more.")
     }
@@ -138,16 +150,48 @@ struct Shares: AsyncParsableCommand {
     @Argument(help: "One share (default: all of them).")
     var path: String?
 
+    @Flag(help: "List private recovery copies, including interrupted transfers.")
+    var privateCopies = false
+
+    @Option(help: "Download a private copy by ID into a new directory under the current directory.")
+    var recover: String?
+
+    func validate() throws {
+        if [path != nil, privateCopies, recover != nil].filter({ $0 }).count > 1 {
+            throw ValidationError("Choose a path, --private-copies or --recover <id>.")
+        }
+    }
+
     func run() async throws {
         let joined = try await Context.load().joined
+        if privateCopies {
+            let copies = try await joined.privateShares()
+            if copies.isEmpty { print("No private recovery copies.") }
+            for copy in copies { print("\(copy.id)  \(copy.name)") }
+            return
+        }
+        if let recover {
+            let file = try await joined.recoverPrivateShare(
+                recover, into: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+            print("Recovered to \(file.path)")
+            return
+        }
         let snapshot = try await joined.update(nil)
-        var mine = try await joined.ownShares(in: snapshot)
-        var theirs = joined.sharedWithMe(in: snapshot)
+        let requested = path.map { DrivePath($0) }
+        let ids = Set(snapshot.mounts.keys.filter { id in
+            guard let requested else { return true }
+            guard let node = snapshot.tree.nodes[id] else { return false }
+            return snapshot.tree.path(of: node) == requested
+        })
+        let mine = try await joined.ownShares(in: snapshot, matching: ids)
+        let theirs = joined.sharedWithMe(in: snapshot).filter { ids.contains($0.mount.id) }
         var waiting: [PendingShare] = []
         if path == nil {
             do {
                 waiting = try await joined.pendingShares()
             } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                try Task.checkCancellation()
                 Output.warn("couldn't check for shares waiting for you: \(error)")
             }
         }
@@ -158,11 +202,8 @@ struct Shares: AsyncParsableCommand {
             }
             print("")
         }
-        if let path {
-            let path = DrivePath(path)
-            mine = mine.filter { $0.path == path }
-            theirs = theirs.filter { snapshot.tree.path(of: $0.mount) == path }
-            if mine.isEmpty && theirs.isEmpty { throw SharingError.notShared(path.description) }
+        if let requested, mine.isEmpty, theirs.isEmpty {
+            throw SharingError.notShared(requested.description)
         }
 
         if path == nil || !mine.isEmpty {

@@ -316,26 +316,39 @@ public final class Drive: Sendable {
     public func download(_ node: Node, to destination: URL, previous: URL? = nil, progress: Progress? = nil)
         async throws
     {
+        // A short name even for a destination already at NAME_MAX. Keep the
+        // descriptor we exclusively created so overlapping downloads never
+        // truncate or remove one another's work.
         let partial = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).atdrive-partial")
-        guard FileManager.default.createFile(atPath: partial.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path])
-        }
-        var finished = false
-        defer { if !finished { try? FileManager.default.removeItem(at: partial) } }
-        let handle = try FileHandle(forWritingTo: partial)
-        do {
+            .appendingPathComponent(".\(UUID().uuidString)\(SyncIgnore.partialSuffix)")
+        let handle = try createPartial(at: partial)
+        // Close even if reading failed. When both fail, preserve the read error.
+        let download = await attempt {
             try await read(node, previous: previous, progress: progress) { try handle.write(contentsOf: $0) }
-            try handle.close()
+        }
+        let closed = Result { try handle.close() }
+        do {
+            try download.get()
+            try closed.get()
+            if let modified = node.record.modifiedDate {
+                do {
+                    try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: partial.path)
+                } catch {
+                    logFailure(error, during: "Restore downloaded file time")
+                }
+            }
+            try Task.checkCancellation()
+            try replace(destination, with: partial)
         } catch {
-            try? handle.close()
+            if case .failure = download, case .failure(let closeError) = closed {
+                logFailure(closeError, during: "Close incomplete download")
+            }
+            logFailure(error, during: "Download file")
+            if unlink(partial.path) != 0, errno != ENOENT {
+                logFailure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO), during: "Remove incomplete download")
+            }
             throw error
         }
-        if let modified = node.record.modifiedDate {
-            try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: partial.path)
-        }
-        try replace(destination, with: partial)
-        finished = true
     }
 
     /// The revision (TID) of the latest change to the drive, or `nil` if nothing has ever been
@@ -420,7 +433,7 @@ public final class Drive: Sendable {
     public func createFolder(named name: String, in parent: String?) async throws -> Node {
         try DrivePath.validate(name: name)
         let folder = NodeRecord(name: name, parent: parent, kind: .folder)
-        return try await commit(change(.create, node: tids.next(), record: folder, .created, prev: nil))!
+        return try await commit(change(.create, node: tids.next(), record: folder, prev: nil))
     }
 
     /// Uploads a local file as `name` inside `parent`. Pass `replacing` to overwrite an existing
@@ -450,7 +463,9 @@ public final class Drive: Sendable {
         let contents = try await store(file, known: known, progress: progress)
         do {
             return try await write(contents, as: name, in: parent, replacing: existing, modified: modified)
-        } catch  where Self.isMissingBlob(error) && !contents.reused.isEmpty {
+        } catch where Self.isMissingBlob(error) && !contents.reused.isEmpty {
+            try checkCancellation(error)
+            logFailure(error, during: "Upload with reused chunks")
             let known = known.subtracting(contents.reused).union(contents.uploaded)
             let again = try await store(file, known: known, progress: progress)
             return try await write(again, as: name, in: parent, replacing: existing, modified: modified)
@@ -466,19 +481,20 @@ public final class Drive: Sendable {
             chunks: contents.chunks, modifiedAt: modified)
         guard let existing else {
             return try await commit(
-                change(.create, node: tids.next(), record: record, .created, prev: nil, newContents: true),
-                using: contents.access)!
+                change(.create, node: tids.next(), record: record, prev: nil, newContents: true),
+                using: contents.access)
         }
         record.createdAt = existing.record.createdAt
-        var edit = change(
-            .update, node: existing.id, record: record, .edited, prev: existing.record.version, newContents: true)
+        let edit = change(
+            .edit, node: existing.id, record: record, prev: existing.record.version, newContents: true)
         do {
-            return try await commit(edit, using: contents.access)!
+            return try await commit(edit, using: contents.access)
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             // Deleted elsewhere meanwhile: an edit outlives a delete (`ConflictRules`), so it's
             // written back under its own ID. The delete's version lost the race.
-            edit.write = .create
-            return try await commit(edit, using: contents.access)!
+            try checkCancellation(error)
+            logFailure(error, during: "Update deleted node")
+            return try await commit(edit.retrying(as: .create), using: contents.access)
         }
     }
 
@@ -509,7 +525,7 @@ public final class Drive: Sendable {
         record.parent = parent
         record.name = name
         do {
-            return try await commit(change(.update, node: node.id, record: record, .moved, prev: node.record.version))!
+            return try await commit(change(.move, node: node.id, record: record, prev: node.record.version))
         } catch let error as XRPCError where error.error == "RecordNotFound" {
             throw ATDriveError.notFound(node.name)
         }
@@ -520,12 +536,13 @@ public final class Drive: Sendable {
     @discardableResult
     public func restore(_ node: Node) async throws -> Node {
         try DrivePath.validate(name: node.name)
-        var restore = change(.create, node: node.id, record: node.record, .restored, prev: node.record.version)
+        let restore = change(.restore(.create), node: node.id, record: node.record, prev: node.record.version)
         do {
-            return try await commit(restore)!
+            return try await commit(restore)
         } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
-            restore.write = .update
-            return try await commit(restore)!
+            try checkCancellation(error)
+            logFailure(error, during: "Restore existing node")
+            return try await commit(restore.retrying(as: .update))
         }
     }
 
@@ -534,133 +551,211 @@ public final class Drive: Sendable {
     /// interrupted delete leaves no orphans. Anything already deleted elsewhere is skipped.
     public func delete(_ nodes: [Node]) async throws {
         // All the versions first: one delete happens at one moment (see `DriveHistory.sameDeletion`).
-        let changes = nodes.map { change(.delete, node: $0.id, record: nil, .deleted, prev: $0.record.version) }
-        _ = try await commit(changes)
+        try await delete(nodes, recordedAs: .deleted)
     }
 
     var spaceKey: String { String(space.split(separator: "/").last!) }
 
-    /// Writes a copy of a node from another of the owner's spaces, as new: `id` (a new one unless
-    /// given), in `parent`, named `name`, with one `created` version. A file keeps the chunks it
-    /// has (its blobs are the account's, and an encrypted chunk's ID decrypts it wherever it's
-    /// written), so nothing is uploaded: only between spaces of the same mode (`copy` in
-    /// `Mounts.swift` transfers the rest). `RecordAlreadyExists` if `id` is taken.
-    @discardableResult
-    func writeCopy(of record: NodeRecord, id: String? = nil, in parent: String?, as name: String) async throws -> Node {
+    /// A copy is either a new container or a node read from a specific drive.
+    /// Callers cannot supply converted chunks stripped of their write access.
+    enum CopySource {
+        case folder
+        case node(Node, from: Drive)
+    }
+
+    /// A move creates a fresh node. A transfer can replace only a previous
+    /// copy validated by the plan. Its history and receipt are stamped together.
+    func writeCopy(of input: CopySource, in parent: String?, as name: String, to destination: CopyPlan.Write)
+        async throws -> Node
+    {
         try DrivePath.validate(name: name)
-        var copy = NodeRecord(
-            name: name, parent: parent, kind: record.kind, size: record.size, sha256: record.sha256,
-            chunks: record.chunks)
-        copy.createdAt = record.createdAt
-        copy.modifiedAt = record.modifiedAt
-        copy.mount = record.mount
-        return try await commit(
-            change(.create, node: id ?? tids.next(), record: copy, .created, prev: nil, newContents: true))!
+        let access = try keys.value.writable()
+        do {
+            let copy = try await prepareCopy(input, in: parent, as: name, using: access)
+            let write = copyWrite(copy, to: destination)
+            try Task.checkCancellation()
+            return try await commit(write, using: access)
+        } catch {
+            logFailure(error, during: "Copy drive node")
+            throw error
+        }
+    }
+
+    /// Copy only the payload and original timestamps. The destination supplies
+    /// its own history, transfer receipt and continuation keys.
+    private func prepareCopy(
+        _ input: CopySource, in parent: String?, as name: String, using access: WritableDrive
+    ) async throws -> NodeRecord {
+        guard case .node(let node, let source) = input else {
+            return NodeRecord(name: name, parent: parent, kind: .folder)
+        }
+        let reading = try source.keys.value.writable()
+        let converting = !node.isFolder && (reading.keyring == nil) != (access.keyring == nil)
+        guard converting else { return NodeRecord(copying: node.record, in: parent, as: name) }
+
+        let contents = try await source.withPrivateCopy(of: node) { file in
+            try source.keys.value.validate(reading)
+            return try await store(file, known: [], progress: nil, using: access)
+        }
+        try source.keys.value.validate(reading)
+        try keys.value.validate(contents.access)
+        return NodeRecord(copying: node.record, in: parent, as: name, converted: contents)
+    }
+
+    private func copyWrite(_ copy: NodeRecord, to destination: CopyPlan.Write) -> NodeWrite {
+        switch destination {
+        case .fresh:
+            return change(.create, node: tids.next(), record: copy, prev: nil, newContents: true)
+        case .create(let id, let origin):
+            return change(.create, node: id, record: copy, prev: nil, newContents: true, origin: origin)
+        case .replace(let prior):
+            return change(
+                .edit, node: prior.node.id, record: copy, prev: prior.node.record.version, newContents: true,
+                origin: prior.origin)
+        }
+    }
+
+    struct CopyOrigin {
+        let operation: String
+        let source: String
+        let revision: String
+
+        init(_ node: Node, operation: String, source: String) {
+            self.operation = operation
+            self.source = source
+            revision = node.record.version ?? node.cid
+        }
+
+        func receipt(version: String) -> NodeRecord.Transfer {
+            NodeRecord.Transfer(operation: operation, source: source, sourceRevision: revision, writtenVersion: version)
+        }
     }
 
     /// Deletes nodes that moved to another space: recorded as `kind` (`.shared` keeps them out of
     /// the trash), everything else as `delete` does.
-    func delete(_ nodes: [Node], recordedAs kind: VersionRecord.Change) async throws {
-        let changes = nodes.map { change(.delete, node: $0.id, record: nil, kind, prev: $0.record.version) }
+    func delete(_ nodes: [Node], recordedAs kind: Removal) async throws {
+        let changes = nodes.map { removal(of: $0, recordedAs: kind) }
         _ = try await commit(changes)
     }
 
     // MARK: Writing with history
 
-    /// A change to one node as it's written: the node record (or its deletion), and the version
-    /// that records the change, in the same transaction.
-    struct NodeChange: Sendable {
-        enum Write: Sendable { case create, update, delete }
+    /// Create/update always carry a record. A retry can change the required
+    /// existence of the node without changing the version or the history event.
+    struct NodeWrite: Sendable {
+        enum Method: Sendable { case create, update }
 
-        var write: Write
-        var node: String
-        /// The node as written, its `version` (and `contentsFrom`) filled in; `nil` for a delete.
-        var record: NodeRecord?
-        var versionID: String
-        var version: VersionRecord
-        /// The version's chunk list in `chunks` records, when it holds new contents too long for
-        /// one record: each record's part, in order. Empty otherwise.
-        var continuations: [[ChunkRef]] = []
-    }
+        enum Intent {
+            case create, edit, move
+            case restore(Method)
 
-    /// A change's writes, sealed: the node record (or its deletion), its version, then the
-    /// `chunks` records the version's chunk list continues in.
-    func writes(for change: NodeChange) throws -> [SpaceWrite] {
-        try writes(for: change, using: keys.value.writable())
-    }
-
-    private func writes(for change: NodeChange, using access: WritableDrive) throws -> [SpaceWrite] {
-        let nodeWrite: SpaceWrite
-        switch (change.write, change.record) {
-        case (.create, let record?):
-            nodeWrite = .create(
-                collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node, using: access))
-        case (.update, let record?):
-            nodeWrite = .update(
-                collection: Lexicon.node, rkey: change.node, value: try stored(record, id: change.node, using: access))
-        default:
-            nodeWrite = .delete(collection: Lexicon.node, rkey: change.node)
-        }
-        var writes: [SpaceWrite] = [
-            nodeWrite,
-            .create(
-                collection: Lexicon.version, rkey: change.versionID,
-                value: try stored(change.version, id: change.versionID, using: access)),
-        ]
-        for (index, part) in change.continuations.enumerated() {
-            let key = Lexicon.continuationKey(of: change.versionID, index + 1)
-            writes.append(
-                .create(collection: Lexicon.chunks, rkey: key, value: try stored(part, key: key, using: access)))
-        }
-        return writes
-    }
-
-    /// Stamps a change to `node` with a new version: it becomes `record` (`nil`: deleted), based
-    /// on `prev`. A file's version holds the chunk list if `newContents`; otherwise it points to
-    /// the version that does (`record.contentsFrom`), so a rename or move copies no chunks. A
-    /// chunk list too long for a record (`transfers.chunkListLimit`) goes in `chunks` records
-    /// of the version's, which the node points to as well (`NodeRecord.continuations`).
-    func change(
-        _ write: NodeChange.Write, node: String, record: NodeRecord?, _ kind: VersionRecord.Change, prev: String?,
-        newContents: Bool = false
-    ) -> NodeChange {
-        let versionID = tids.next()
-        var stamped = record
-        stamped?.version = versionID
-        var continuations: [[ChunkRef]] = []
-        if let state = stamped {
-            if state.kind != .file {
-                stamped?.contentsFrom = nil
-                stamped?.continuations = nil
-                stamped?.continuationsFrom = nil
-            } else if newContents || state.contentsFrom == nil {
-                stamped?.contentsFrom = versionID
-                continuations = Self.continuationParts(of: state.chunks ?? [], limit: transfers.chunkListLimit)
-                stamped?.continuations = continuations.isEmpty ? nil : continuations.count
-                stamped?.continuationsFrom = nil
+            var operation: (Method, VersionRecord.Change) {
+                switch self {
+                case .create: return (.create, .created)
+                case .edit: return (.update, .edited)
+                case .move: return (.update, .moved)
+                case .restore(let method): return (method, .restored)
+                }
             }
         }
-        let version = VersionRecord(
-            node: node, change: kind, device: device, prev: prev, state: stamped,
-            holdsContents: stamped?.contentsFrom == versionID)
-        return NodeChange(
-            write: write, node: node, record: stamped, versionID: versionID, version: version,
-            continuations: continuations)
+
+        fileprivate let method: Method
+        let record: NodeRecord
+        let versionID: String
+        let version: VersionRecord
+        let continuations: [[ChunkRef]]
+        var node: String { version.node }
+
+        fileprivate func retrying(as method: Method) -> Self {
+            Self(method: method, record: record, versionID: versionID, version: version, continuations: continuations)
+        }
+
+        fileprivate func saved(cid: String?) throws -> Node {
+            guard let cid else { throw ATDriveError.integrity("missing CID for written node") }
+            return Node(id: node, cid: cid, record: record)
+        }
     }
 
-    /// Writes one change. Returns the node as written (`nil` for a delete).
+    enum Removal: Sendable { case deleted, shared }
+
+    enum NodeChange: Sendable {
+        case write(NodeWrite)
+        case remove(node: String, versionID: String, previous: String?, reason: Removal)
+
+        var node: String {
+            switch self {
+            case .write(let write): return write.node
+            case .remove(let id, _, _, _): return id
+            }
+        }
+    }
+
+    func removal(of node: Node, recordedAs reason: Removal) -> NodeChange {
+        .remove(node: node.id, versionID: tids.next(), previous: node.record.version, reason: reason)
+    }
+
+    /// The node and its history entry are always submitted together. Only the
+    /// explicit removal case can produce a delete.
+    func writes(for change: NodeChange, using access: WritableDrive) throws -> [SpaceWrite] {
+        switch change {
+        case .remove(let id, let versionID, let previous, let reason):
+            let version = VersionRecord(
+                node: id, change: reason == .shared ? .shared : .deleted, device: device, prev: previous,
+                state: nil, holdsContents: false)
+            return [
+                .delete(collection: Lexicon.node, rkey: id),
+                .create(
+                    collection: Lexicon.version, rkey: versionID,
+                    value: try stored(version, id: versionID, using: access)),
+            ]
+        case .write(let write):
+            let record = try stored(write.record, id: write.node, using: access)
+            let node: SpaceWrite
+            switch write.method {
+            case .create: node = .create(collection: Lexicon.node, rkey: write.node, value: record)
+            case .update: node = .update(collection: Lexicon.node, rkey: write.node, value: record)
+            }
+            let version = try stored(write.version, id: write.versionID, using: access)
+            let history = SpaceWrite.create(collection: Lexicon.version, rkey: write.versionID, value: version)
+            let parts = try write.continuations.enumerated().map { index, part in
+                let key = Lexicon.continuationKey(of: write.versionID, index + 1)
+                return SpaceWrite.create(
+                    collection: Lexicon.chunks, rkey: key, value: try stored(part, key: key, using: access))
+            }
+            return [node, history] + parts
+        }
+    }
+
+    /// Stamp live content once, including any transfer receipt. Moves and
+    /// restores keep the existing pointer to the version holding the chunks.
+    func change(
+        _ intent: NodeWrite.Intent, node: String, record: NodeRecord, prev: String?,
+        newContents: Bool = false, origin: CopyOrigin? = nil
+    ) -> NodeWrite {
+        let versionID = tids.next()
+        let (stamped, continuations) = record.stamped(
+            version: versionID, origin: origin, newContents: newContents, chunkLimit: transfers.chunkListLimit)
+        let (method, kind) = intent.operation
+        let version = VersionRecord(
+            node: node, change: kind, device: device, prev: prev, state: stamped,
+            holdsContents: stamped.contentsFrom == versionID)
+        return NodeWrite(
+            method: method, record: stamped, versionID: versionID, version: version, continuations: continuations)
+    }
+
+    /// Writes a live node and returns it with its committed CID.
     ///
     /// Its records go in one transaction if they fit (`transfers.transactionLimit`). If they
     /// don't, the `chunks` records go first, a transaction at a time, then the node and version
     /// together: until the version exists nothing names those records, so an interrupted change
     /// leaves the drive as it was (and records that pruning deletes, see `orphanedContinuations`).
     @discardableResult
-    func commit(_ change: NodeChange) async throws -> Node? {
+    func commit(_ change: NodeWrite) async throws -> Node {
         try await commit(change, using: keys.value.writable())
     }
 
-    private func commit(_ change: NodeChange, using access: WritableDrive) async throws -> Node? {
-        let writes = try writes(for: change, using: access)
+    private func commit(_ change: NodeWrite, using access: WritableDrive) async throws -> Node {
+        let writes = try writes(for: .write(change), using: access)
         let together = fits(writes)
         if !together {
             for batch in transactions(Array(writes.dropFirst(2))) {
@@ -668,61 +763,110 @@ public final class Drive: Sendable {
                     try await apply(batch, using: access)
                 } catch let error as XRPCError where error.error == "RecordAlreadyExists" {
                     // Written by an earlier try of this same change: their keys are its version's.
+                    try checkCancellation(error)
+                    logFailure(error, during: "Retry existing continuation records")
                 }
             }
         }
         let cids = try await apply(together ? writes : Array(writes.prefix(2)), using: access)
-        return change.record.map { Node(id: change.node, cid: cids[0] ?? "", record: $0) }
+        return try change.saved(cid: cids.first ?? nil)
     }
 
-    /// Writes changes in order, as many to a transaction as fit (`fits`). A transaction that
-    /// fails because a record already exists, or doesn't exist, is tried again one change at a
-    /// time; the changes that fail that way on their own are left out (another device got
-    /// there first) and returned as `skipped`.
+    /// Each change occupies a contiguous range in the request and its response.
+    /// The end of the range includes the history entry and all continuations.
+    private struct BatchEntry {
+        let change: NodeChange
+        let records: [SpaceWrite]
+        let range: Range<Int>
+        let bytesThrough: Int
+
+        init(_ change: NodeChange, records: [SpaceWrite], after previous: BatchEntry?) {
+            let offset = previous?.range.upperBound ?? 0
+            self.change = change
+            self.records = records
+            range = offset..<(offset + records.count)
+            bytesThrough = (previous?.bytesThrough ?? 0) + Drive.size(of: records)
+        }
+
+        func fits(limit: Int) -> Bool {
+            // A single oversized change goes through the continuation writer.
+            range.lowerBound == 0 || (range.upperBound <= XRPCClient.maxWrites && bytesThrough <= limit)
+        }
+    }
+
+    private enum Outcome {
+        case written(Node), removed, skipped(NodeChange)
+
+        var savedNode: Node? {
+            guard case .written(let node) = self else { return nil }
+            return node
+        }
+
+        var skippedChange: NodeChange? {
+            guard case .skipped(let change) = self else { return nil }
+            return change
+        }
+    }
+
+    /// Stream changes in order. Only one transaction needs to be encoded at a time.
     func commit(_ changes: [NodeChange]) async throws -> (written: [Node], skipped: [NodeChange]) {
         let access = try keys.value.writable()
-        var written: [Node] = []
-        var skipped: [NodeChange] = []
-        var batch: [(change: NodeChange, writes: [SpaceWrite])] = []
-        var batchSize = 0
-        func flush() async throws {
-            defer {
-                batch = []
-                batchSize = 0
-            }
-            if batch.count > 1 {
-                do {
-                    let cids = try await apply(batch.flatMap(\.writes), using: access)
-                    var offset = 0
-                    for (change, writes) in batch {
-                        if let record = change.record {
-                            written.append(Node(id: change.node, cid: cids[offset] ?? "", record: record))
-                        }
-                        offset += writes.count
-                    }
-                    return
-                } catch let error as XRPCError where Self.isRace(error) {}
-            }
-            for (change, _) in batch {
-                do {
-                    if let node = try await commit(change, using: access) { written.append(node) }
-                } catch let error as XRPCError where Self.isRace(error) {
-                    skipped.append(change)
-                }
-            }
-        }
+        var batch: [BatchEntry] = []
+        var results: [(written: [Node], skipped: [NodeChange])] = []
         for change in changes {
-            let writes = try writes(for: change, using: access)
-            let size = Self.size(of: writes)
-            let count = batch.reduce(writes.count) { $0 + $1.writes.count }
-            if !batch.isEmpty, count > XRPCClient.maxWrites || batchSize + size > transfers.transactionLimit {
-                try await flush()
+            let records = try writes(for: change, using: access)
+            let entry = BatchEntry(change, records: records, after: batch.last)
+            if entry.fits(limit: transfers.transactionLimit) {
+                batch.append(entry)
+            } else {
+                results.append(try await commit(batch, using: access))
+                batch = [BatchEntry(change, records: records, after: nil)]
             }
-            batch.append((change, writes))
-            batchSize += size
         }
-        if !batch.isEmpty { try await flush() }
-        return (written, skipped)
+        if !batch.isEmpty { results.append(try await commit(batch, using: access)) }
+        return (results.flatMap { $0.written }, results.flatMap { $0.skipped })
+    }
+
+    private func commit(_ batch: [BatchEntry], using access: WritableDrive) async throws
+        -> (written: [Node], skipped: [NodeChange])
+    {
+        if batch.count > 1 {
+            try Task.checkCancellation()
+            let records = batch.flatMap(\.records)
+            do {
+                let cids = try await apply(records, using: access)
+                guard cids.count == records.count else { throw ATDriveError.integrity("missing write results") }
+                let written = try batch.compactMap { entry -> Node? in
+                    guard case .write(let write) = entry.change else { return nil }
+                    return try write.saved(cid: cids[entry.range.lowerBound])
+                }
+                return (written, [])
+            } catch let error as XRPCError where Self.isRace(error) {
+                try checkCancellation(error)
+                logFailure(error, during: "Commit node batch")
+            }
+        }
+
+        // A raced batch had no effect. Retry each entry independently in order.
+        var results: [Outcome] = []
+        for entry in batch {
+            try Task.checkCancellation()
+            do {
+                switch entry.change {
+                case .write(let write):
+                    let saved = try await commit(write, using: access)
+                    results.append(.written(saved))
+                case .remove:
+                    try await apply(entry.records, using: access)
+                    results.append(.removed)
+                }
+            } catch let error as XRPCError where Self.isRace(error) {
+                try checkCancellation(error)
+                logFailure(error, during: "Commit single node change")
+                results.append(.skipped(entry.change))
+            }
+        }
+        return (results.compactMap(\.savedNode), results.compactMap(\.skippedChange))
     }
 
     /// Whether writes fit in one transaction: at most `XRPCClient.maxWrites` of them, and
@@ -772,6 +916,8 @@ public final class Drive: Sendable {
             do {
                 return try await body()
             } catch DriveAccessError.settingsChanged where attempt < 3 {
+                try Task.checkCancellation()
+                logFailure(DriveAccessError.settingsChanged, during: "Change drive settings")
                 attempt += 1
                 if reopening { try await open() }
             }
@@ -826,4 +972,16 @@ public struct DriveChanges: Sendable {
     }
 
     public var revision: String? { commit?.rev }
+}
+
+/// Never opens a file that's already there. The partial becomes the download, so it's made with
+/// the permissions of any new file: 0666, less what the umask takes away.
+private func createPartial(at partial: URL) throws -> FileHandle {
+    let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
+    guard descriptor >= 0 else {
+        let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        logFailure(cause, during: "Create download partial")
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path, NSUnderlyingErrorKey: cause])
+    }
+    return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 }

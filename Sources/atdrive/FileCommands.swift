@@ -498,15 +498,15 @@ struct Remove: AsyncParsableCommand {
             targets.append((path, node.isFolder && !theirs ? tree.descendants(of: node.id) + [node] : [node]))
         }
         // Deleting something you share stops sharing it: say who loses it, and ask.
-        let ids = Set(targets.map { $0.1.last!.id })
-        let shared = try await drive.ownShares(in: snapshot).filter { ids.contains($0.mount.id) }
-        if !shared.isEmpty, !yes {
+        if !yes {
+            let ids = Set(targets.flatMap { $0.1.filter(\.isMount).map(\.id) })
+            let shared = try await drive.ownShares(in: snapshot, matching: ids)
             var lines: [String] = []
             for share in shared {
                 let who = await Unshare.whoHasIt(share)
                 lines.append("\(share.path): \(who.isEmpty ? "shared, with nobody yet" : "\(who) will lose it")")
             }
-            guard try Output.confirm("Deleting stops sharing these. Delete them?", about: lines) else {
+            guard try lines.isEmpty || Output.confirm("Deleting stops sharing these. Delete them?", about: lines) else {
                 print("Nothing was deleted.")
                 return
             }
